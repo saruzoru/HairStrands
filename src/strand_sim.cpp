@@ -1,0 +1,6085 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Saruzoru
+
+#include "strand_sim.h"
+#include "pose_lerp.h"
+#include "strand_hang.h"
+#include "scalp_islands.h"
+#include "head_sdf.h"
+#include <unordered_map>
+#include "helmet_shell.h"
+#include "wet_rules.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <execution>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <bit>
+#if defined(_M_X64) || (defined(__x86_64__) && defined(__SSE2__))
+#    include <emmintrin.h>
+#endif
+
+namespace hs {
+bool invertLinear(const M34& a, M3& out) {
+    const float a00 = a.m[0][0], a01 = a.m[0][1], a02 = a.m[0][2];
+    const float a10 = a.m[1][0], a11 = a.m[1][1], a12 = a.m[1][2];
+    const float a20 = a.m[2][0], a21 = a.m[2][1], a22 = a.m[2][2];
+    const float c00 = a11 * a22 - a12 * a21, c01 = a12 * a20 - a10 * a22, c02 = a10 * a21 - a11 * a20;
+    const float det = a00 * c00 + a01 * c01 + a02 * c02;
+    if (!std::isfinite(det) || std::fabs(det) < 1e-8f) return false;
+    const float k = 1.0f / det;
+    out.m[0][0] = c00 * k; out.m[0][1] = (a02 * a21 - a01 * a22) * k; out.m[0][2] = (a01 * a12 - a02 * a11) * k;
+    out.m[1][0] = c01 * k; out.m[1][1] = (a00 * a22 - a02 * a20) * k; out.m[1][2] = (a02 * a10 - a00 * a12) * k;
+    out.m[2][0] = c02 * k; out.m[2][1] = (a01 * a20 - a00 * a21) * k; out.m[2][2] = (a00 * a11 - a01 * a10) * k;
+    return true;
+}
+
+V3 TravelSmooth::take(const V3& travel, float dt, float tau) {
+    if (!(dt > 1e-5f) || !finite(travel)) return travel;
+    const V3 v = travel * (1.0f / dt);
+    if (!primed || !finite(v1) || !finite(v2)) { v1 = v2 = v; primed = true; return travel; }
+    const float a = 1.0f - std::exp(-std::min(dt, 0.25f) / std::max(tau, 1e-3f));
+    v1 = v1 + (v - v1) * a;
+    v2 = v2 + (v1 - v2) * a;
+    return v2 * dt;
+}
+
+V3 BodyFeel::take(const V3& travel, float dt, const V3* ahead) {
+    if (!(dt > 1e-6f) || !finite(travel)) return travel;
+    const V3 vp = travel * (1.0f / dt);
+    if (!primed) {
+        *this = BodyFeel{};
+        vel = vp;
+        vpPrev = vp;
+        primed = true;
+        return travel;
+    }
+    const V3 dv = vp - vel;
+
+    const float lim = kBodyFeelAcc * (dt > kBodyFeelLong ? dt : std::min(dt, kBodyFeelStep)), dl = len(dv);
+    V3 now = travel;
+
+    if (held > 0.0f) {
+        if (len(vp - velStart) <= limStart + lim || (dl <= lim && held <= kBodyFeelCatch)) {
+            const V3 extra = vel - vp;
+            vel = vp;
+            left += pend;
+            pend = V3{};
+            held = 0.0f;
+            const float ll = len(left);
+            if (ll > 1e-5f) {
+                const V3 u = left * (1.0f / ll);
+                const float cap = ll / kBodyFeelTime;
+                const float r0 = dot(rel, u);
+                const float add = std::clamp(dot(extra, u), 0.0f, std::max(cap - r0, 0.0f));
+                rel += u * add;
+            }
+        } else if (dl <= lim || held + dt > kBodyFeelHold ||
+                   (vp.z > 100.0f && vp.z < vpPrev.z - 2.0f && len(vp - vpPrev) <= lim &&
+                    (!ahead || ahead->z > 0.5f * vp.z))) {
+            vel = vp;
+            pend = V3{};
+            held = 0.0f;
+        } else {
+            vpPrev = vp;
+            vel += dv * (lim / dl);
+            now = vel * dt;
+            held += dt;
+            pend += travel - now;
+        }
+    } else if (dl > lim) {
+        if (vel.z < -80.0f && std::fabs(vp.z) < 0.35f * std::fabs(vel.z) && len(V3{vp.x - vel.x, vp.y - vel.y, 0.0f}) <= lim) {
+            vel = vp;
+            left += pend;
+            pend = V3{};
+        } else {
+            velStart = vel;
+            limStart = lim;
+            vpPrev = vp;
+            vel += dv * (lim / dl);
+            now = vel * dt;
+            held = dt;
+            pend += travel - now;
+        }
+    } else {
+        vel = vp;
+        left += pend;
+        pend = V3{};
+    }
+    if (left.x == 0.0f && left.y == 0.0f && left.z == 0.0f && rel.x == 0.0f && rel.y == 0.0f && rel.z == 0.0f) return now;
+    const float w = 1.0f / kBodyFeelTime;
+    const int n = std::clamp(int(std::ceil(dt * 240.0f)), 1, 240);
+    const float h = dt / float(n);
+    const float den = 1.0f / ((1.0f + w * h) * (1.0f + w * h));
+    V3 out{};
+    for (int k = 0; k < n; ++k) {
+        rel = (rel + left * (h * w * w)) * den;
+        left -= rel * h;
+        out += rel * h;
+    }
+    if (!finite(out) || !finite(left) || !finite(rel) || !finite(vel) || !finite(pend)) {
+        *this = BodyFeel{};
+        return travel;
+    }
+    if (dot(left, left) < 1e-8f && dot(rel, rel) < 1e-6f) {
+        out += left;
+        left = rel = V3{};
+    }
+    return now + out;
+}
+
+bool parseLayout(const std::string& s, Layout& out, std::string& err) {
+    out = {};
+    if (s.rfind("v1", 0) != 0) { err = "layout tag is not v1: " + s; return false; }
+    size_t pos = 0;
+    while (pos < s.size()) {
+        size_t end = s.find(';', pos);
+        if (end == std::string::npos) end = s.size();
+        const std::string kv = s.substr(pos, end - pos);
+        const size_t eq = kv.find('=');
+        if (eq != std::string::npos) {
+            const std::string k = kv.substr(0, eq);
+            const unsigned long v = std::strtoul(kv.c_str() + eq + 1, nullptr, 10);
+            if (k == "points") out.points = uint32_t(v);
+            else if (k == "strands") out.strands = uint32_t(v);
+            else if (k == "card") out.cardStrands = uint32_t(v);
+            else if (k == "extra") out.extra = uint32_t(v);
+            else if (k == "cap") out.cap = uint32_t(v);
+            else if (k == "headmob") out.headMob = int32_t(std::min<unsigned long>(v, 100));
+        }
+        pos = end + 1;
+    }
+    if (out.points < 3 || out.points > 64 || out.strands == 0 || out.strands > 100000) {
+        err = "layout tag has bad points/strands: " + s;
+        return false;
+    }
+    if (out.cap > out.extra) out.cap = 0;
+    if (out.cardStrands > out.strands) out.cardStrands = out.strands;
+    return true;
+}
+
+namespace {
+uint64_t splitmix(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+float unit01(uint64_t h) { return float(h >> 40) / float(1ull << 24); }
+
+V3 rotateMin(const V3& a, const V3& b, const V3& v) {
+    const float la = len(a), lb = len(b);
+    if (la < 1e-6f || lb < 1e-6f) return v;
+    const V3 an = a * (1.0f / la), bn = b * (1.0f / lb);
+    const V3 ax{an.y * bn.z - an.z * bn.y, an.z * bn.x - an.x * bn.z, an.x * bn.y - an.y * bn.x};
+    const float sn = len(ax), cs = dot(an, bn);
+    if (sn < 1e-6f) return cs > 0 ? v : v * -1.0f;
+    const V3 k = ax * (1.0f / sn);
+    const V3 kxv{k.y * v.z - k.z * v.y, k.z * v.x - k.x * v.z, k.x * v.y - k.y * v.x};
+    return v * cs + kxv * sn + k * (dot(k, v) * (1.0f - cs));
+}
+
+bool fitSphere(const std::vector<V3>& pts, V3& centre) {
+    double A[4][5] = {};
+    for (const V3& p : pts) {
+        const double row[4] = {2.0 * p.x, 2.0 * p.y, 2.0 * p.z, 1.0};
+        const double rhs = double(p.x) * p.x + double(p.y) * p.y + double(p.z) * p.z;
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 4; ++j) A[i][j] += row[i] * row[j];
+            A[i][4] += row[i] * rhs;
+        }
+    }
+    for (int c = 0; c < 4; ++c) {
+        int piv = c;
+        for (int r = c + 1; r < 4; ++r) if (std::fabs(A[r][c]) > std::fabs(A[piv][c])) piv = r;
+        if (std::fabs(A[piv][c]) < 1e-9) return false;
+        if (piv != c) for (int j = 0; j < 5; ++j) std::swap(A[c][j], A[piv][j]);
+        for (int r = 0; r < 4; ++r) {
+            if (r == c) continue;
+            const double f = A[r][c] / A[c][c];
+            for (int j = c; j < 5; ++j) A[r][j] -= f * A[c][j];
+        }
+    }
+    centre = {float(A[0][4] / A[0][0]), float(A[1][4] / A[1][1]), float(A[2][4] / A[2][2])};
+    return finite(centre);
+}
+}
+
+bool StrandSim::init(const Layout& layout, const std::vector<V3>& restVerts, const std::vector<PointSkin>& skin,
+                     uint32_t headBone, std::string& err) {
+    arc_ = {};
+    layout_ = layout;
+    tieCuts_.reset();
+    headBone_ = headBone;
+    const size_t P = layout.points, S = layout.strands, N = S * P;
+    if (restVerts.size() != N * 2) { err = "vertex count " + std::to_string(restVerts.size()) + " != 2*strands*points " + std::to_string(N * 2); return false; }
+    if (skin.size() != N) { err = "skin entries != strand points"; return false; }
+    rest_ = restVerts;
+    skin_ = skin;
+
+    headRows_.assign(S, 0);
+    for (size_t s = 0; s < S; ++s) {
+        for (size_t j = 0; j < P && j < 255; ++j) {
+            const auto& sk = skin_[s * P + j];
+            if (sk.bone[0] != headBone_ || sk.w[0] != 1.0f ||
+                sk.w[1] != 0 || sk.w[2] != 0 || sk.w[3] != 0) break;
+            ++headRows_[s];
+        }
+    }
+    restC_.resize(N);
+    size_t badPair = 0, badSeg = 0;
+    for (size_t i = 0; i < N; ++i) {
+        restC_[i] = (rest_[2 * i] + rest_[2 * i + 1]) * 0.5f;
+        if (len(rest_[2 * i] - rest_[2 * i + 1]) > 2.0f) ++badPair;
+    }
+    for (size_t s = 0; s < S; ++s)
+        for (size_t j = 1; j < P; ++j)
+            if (len(restC_[s * P + j] - restC_[s * P + j - 1]) > 6.0f) ++badSeg;
+
+    if (badPair > N / 100 || badSeg > N / 100) {
+        err = "vertex order does not look like strand ribbons (wide pairs " + std::to_string(badPair) + ", long segments " + std::to_string(badSeg) + ")";
+        return false;
+    }
+    rootDist_.assign(N, 0.0f);
+    for (size_t s = 0; s < S; ++s)
+        for (size_t j = 1; j < P; ++j)
+            rootDist_[s * P + j] = rootDist_[s * P + j - 1] + len(restC_[s * P + j] - restC_[s * P + j - 1]);
+    std::vector<V3> roots;
+    roots.reserve(S);
+    for (size_t s = 0; s < S; ++s) roots.push_back(restC_[s * P]);
+    if (!fitSphere(roots, headCentreSkin_)) {
+        V3 c{};
+        for (auto& r : roots) c += r;
+        headCentreSkin_ = c * (1.0f / float(S));
+    }
+
+    {
+        fragHide_.assign(N, 0);
+        reversed_.assign(S, 0);
+        auto restPtDrawn = [&](size_t s, size_t j) {
+            const size_t i = s * P + j;
+            const V3 w = rest_[2 * i + 1] - rest_[2 * i];
+            return dot(w, w) > 1e-12f;
+        };
+        auto headWeightAt = [&](size_t s, size_t j) {
+            const PointSkin& sk = skin_[s * P + j];
+            float w = 0.0f;
+            for (int k = 0; k < 4; ++k)
+                if (sk.w[k] > 0.0f && sk.bone[k] == headBone_) w += sk.w[k];
+            return w;
+        };
+
+        for (size_t s = 0; s < S; ++s) {
+            size_t fd = P;
+            for (size_t j = 0; j < P; ++j)
+                if (restPtDrawn(s, j)) { fd = j; break; }
+            if (fd >= P) continue;
+            if (fd >= 2) {
+                for (size_t j = 0; j < P; ++j) fragHide_[s * P + j] = 1;
+                continue;
+            }
+            bool gapFound = false;
+            size_t gapAt = P;
+            for (size_t j = fd + 1; j < P; ++j) {
+                if (!restPtDrawn(s, j)) { gapFound = true; gapAt = j; break; }
+            }
+            if (gapFound) {
+                bool anyAfter = false;
+                for (size_t j = gapAt + 1; j < P && !anyAfter; ++j) anyAfter = restPtDrawn(s, j);
+                if (anyAfter) {
+                    const size_t from = (gapAt <= fd + 1) ? 0 : gapAt;
+                    for (size_t j = from; j < P; ++j) fragHide_[s * P + j] = 1;
+                }
+            }
+        }
+
+        V3 hcSum{};
+        size_t hcCnt = 0;
+        for (size_t s = 0; s < S; ++s) {
+            if (!fragHide_[s * P] && restPtDrawn(s, 0) && headWeightAt(s, 0) > 0.9f) {
+                hcSum += restC_[s * P];
+                ++hcCnt;
+            }
+        }
+        const V3 hc = hcCnt ? (hcSum * (1.0f / float(hcCnt)) - V3{0.0f, 0.0f, 4.0f}) : headCentreSkin_;
+        for (size_t s = 0; s < S; ++s) {
+            size_t fd = P, ld = 0;
+            for (size_t j = 0; j < P; ++j) {
+                if (!fragHide_[s * P + j] && restPtDrawn(s, j)) {
+                    if (fd == P) fd = j;
+                    ld = j;
+                }
+            }
+            if (fd >= P || ld <= fd) continue;
+            const V3 r = restC_[s * P + fd], t = restC_[s * P + ld];
+            const float rise = t.z - r.z;
+            if (!(rise > 1.5f)) continue;
+            const float wh0 = headWeightAt(s, fd), wh1 = headWeightAt(s, ld);
+            if (!(wh0 < 0.35f)) continue;
+            if (wh1 > wh0 + 0.25f || (wh1 < 0.25f && len(r - hc) > len(t - hc) + 1.0f)) {
+                reversed_[s] = 1;
+            }
+        }
+    }
+
+    fillSupport_.clear();
+    fillAnchor_.assign(S, -1);
+    if (layout.cardStrands && layout.cardStrands < S) {
+        std::vector<size_t> pts;
+        for (size_t i = 0; i < size_t(layout.cardStrands) * P; ++i) {
+            const V3 w = rest_[2*i+1] - rest_[2*i];
+            if (!fragHide_[i] && dot(w,w) > 1e-12f && finite(restC_[i])) pts.push_back(i);
+        }
+        std::sort(pts.begin(), pts.end(), [&](size_t a, size_t b) { return restC_[a].x < restC_[b].x; });
+        for (size_t s = layout.cardStrands; s < S; ++s) {
+            const V3 root = restC_[s*P];
+            if (fragHide_[s*P] || reversed_[s] || !finite(root)) continue;
+            const auto& sk = skin_[s*P];
+            float head = 0;
+            for (int k = 0; k < 4; ++k) if (sk.bone[k] == headBone_) head += sk.w[k];
+            if (head < 0.9f) continue;
+            float best = 0.75f * 0.75f;
+            int32_t at = -1;
+            auto it = std::lower_bound(pts.begin(), pts.end(), root.x - 1.5f,
+                [&](size_t i, float x) { return restC_[i].x < x; });
+            for (; it != pts.end() && restC_[*it].x <= root.x + 1.5f; ++it) {
+                const size_t i = *it;
+                const V3 delta = root - restC_[i];
+                const float d2 = dot(delta, delta);
+                const size_t u = reversed_[i/P] ? P - 1 - i%P : i%P;
+                if (u == 0 && d2 < 2.25f) { at = -1; break; }
+                if (u >= 2 && d2 < best) { at = int32_t(i); best = d2; }
+            }
+            fillAnchor_[s] = at;
+        }
+    }
+    kScale_.resize(S);
+    iScale_.resize(S);
+    for (size_t s = 0; s < S; ++s) {
+        kScale_[s] = unit01(splitmix(s * 2 + 1));
+        iScale_[s] = unit01(splitmix(s * 2 + 2));
+    }
+
+    {
+        const size_t C = layout.cardStrands;
+        wisp_.assign(S, -1);
+        curlWisp_.assign(S, -1);
+        wispSeed_.clear(); wispCount_.clear();
+        lock_.assign(S, -1);
+        lockSeed_.clear(); lockCount_.clear();
+        if (C > 0) {
+            const size_t K = std::max<size_t>(1, C / 8);
+            auto feat = [&](size_t s, int k) -> float {
+                const V3& r = restC_[s * P];
+                const V3& t = restC_[s * P + P - 1];
+                const float v[6] = {r.x, r.y, r.z, t.x * 0.5f, t.y * 0.5f, t.z * 0.5f};
+                return v[k];
+            };
+            std::vector<float> cen(K * 6);
+            for (size_t w = 0; w < K; ++w)
+                for (int k = 0; k < 6; ++k) cen[w * 6 + k] = feat(std::min(C - 1, w * C / K), k);
+            std::vector<double> acc(K * 6);
+            std::vector<uint32_t> cnt(K);
+            for (int it = 0; it < 8; ++it) {
+                for (size_t s = 0; s < C; ++s) {
+                    float best = 1e30f; int32_t bw = 0;
+                    for (size_t w = 0; w < K; ++w) {
+                        float d2 = 0;
+                        for (int k = 0; k < 6; ++k) { const float d = feat(s, k) - cen[w * 6 + k]; d2 += d * d; }
+                        if (d2 < best) { best = d2; bw = int32_t(w); }
+                    }
+                    wisp_[s] = bw;
+                }
+                std::fill(acc.begin(), acc.end(), 0.0); std::fill(cnt.begin(), cnt.end(), 0u);
+                for (size_t s = 0; s < C; ++s) {
+                    ++cnt[wisp_[s]];
+                    for (int k = 0; k < 6; ++k) acc[wisp_[s] * 6 + k] += feat(s, k);
+                }
+                for (size_t w = 0; w < K; ++w)
+                    if (cnt[w]) for (int k = 0; k < 6; ++k) cen[w * 6 + k] = float(acc[w * 6 + k] / cnt[w]);
+            }
+            wispSeed_.assign(K, 0);
+            wispCount_.assign(K, 0);
+            std::vector<uint8_t> seeded(K, 0);
+            for (size_t s = 0; s < C; ++s) {
+                const auto w = size_t(wisp_[s]);
+                ++wispCount_[w];
+                if (!seeded[w]) { wispSeed_[w] = uint32_t(s); seeded[w] = 1; }
+            }
+            stats_.wisps = uint32_t(K);
+
+            const size_t KL = std::max<size_t>(1, K / 12);
+            std::vector<float> lc(KL * 6);
+            for (size_t l = 0; l < KL; ++l)
+                for (int k = 0; k < 6; ++k) lc[l * 6 + k] = cen[std::min(K - 1, l * K / KL) * 6 + k];
+            std::vector<int32_t> wl(K, 0);
+            std::vector<double> lacc(KL * 6);
+            std::vector<uint32_t> lcnt(KL);
+            for (int it = 0; it < 10; ++it) {
+                for (size_t w = 0; w < K; ++w) {
+                    if (!cnt[w]) continue;
+                    float best = 1e30f; int32_t bl = 0;
+                    for (size_t l = 0; l < KL; ++l) {
+                        float d2 = 0;
+                        for (int k = 0; k < 6; ++k) { const float d = cen[w * 6 + k] - lc[l * 6 + k]; d2 += d * d; }
+                        if (d2 < best) { best = d2; bl = int32_t(l); }
+                    }
+                    wl[w] = bl;
+                }
+                std::fill(lacc.begin(), lacc.end(), 0.0); std::fill(lcnt.begin(), lcnt.end(), 0u);
+                for (size_t w = 0; w < K; ++w) {
+                    if (!cnt[w]) continue;
+                    lcnt[wl[w]] += cnt[w];
+                    for (int k = 0; k < 6; ++k) lacc[wl[w] * 6 + k] += double(cen[w * 6 + k]) * cnt[w];
+                }
+                for (size_t l = 0; l < KL; ++l)
+                    if (lcnt[l]) for (int k = 0; k < 6; ++k) lc[l * 6 + k] = float(lacc[l * 6 + k] / lcnt[l]);
+            }
+            lock_.assign(S, -1);
+            lockSeed_.assign(KL, 0);
+            lockCount_.assign(KL, 0);
+            std::vector<uint8_t> lseeded(KL, 0);
+            for (size_t s = 0; s < C; ++s) {
+                const auto l = size_t(wl[size_t(wisp_[s])]);
+                lock_[s] = int32_t(l);
+                ++lockCount_[l];
+                if (!lseeded[l]) { lockSeed_[l] = uint32_t(s); lseeded[l] = 1; }
+            }
+            stats_.locks = uint32_t(KL);
+
+            for (size_t s = 0; s < S; ++s) {
+                if (s < C) { curlWisp_[s] = wisp_[s]; continue; }
+                float best = 1e30f;
+                for (size_t w = 0; w < K; ++w) {
+                    if (!cnt[w]) continue;
+                    float d2 = 0;
+                    for (int k = 0; k < 6; ++k) { const float d = feat(s, k) - cen[w * 6 + k]; d2 += d * d; }
+                    if (d2 < best) { best = d2; curlWisp_[s] = int32_t(w); }
+                }
+            }
+        }
+        wispMean_.assign(wispSeed_.size() * P, {});
+        lockMean_.assign(lockSeed_.size() * P, {});
+
+        patch_.assign(S, 1.0f);
+        for (size_t s = 0; s < S; ++s) {
+            const float own = unit01(splitmix(s * 977 + 41));
+            const float grp = wisp_[s] >= 0 ? unit01(splitmix(uint64_t(wisp_[s]) * 7919 + 13)) : own;
+            patch_[s] = 0.35f + 0.65f * (0.75f * grp + 0.25f * own);
+        }
+
+        edgeRank_.assign(S, 0.0f);
+        dWisp_.assign(S * P, {});
+        if (!wispSeed_.empty()) {
+            const size_t K = wispSeed_.size();
+            std::vector<V3> mean(K * P);
+            std::vector<uint32_t> cnt(K, 0);
+            for (size_t s = 0; s < layout.cardStrands; ++s) {
+                const int32_t w = wisp_[s];
+                if (w < 0) continue;
+                ++cnt[size_t(w)];
+                for (size_t j = 0; j < P; ++j) mean[size_t(w) * P + j] += restC_[s * P + j];
+            }
+            for (size_t w = 0; w < K; ++w) if (cnt[w]) for (size_t j = 0; j < P; ++j) mean[w * P + j] *= 1.0f / float(cnt[w]);
+            std::vector<float> dist(layout.cardStrands, 0.0f), wsum(K, 0.0f);
+            for (size_t s = 0; s < layout.cardStrands; ++s) {
+                const int32_t w = wisp_[s];
+                if (w < 0) continue;
+                for (size_t j = 0; j < P; ++j) dWisp_[s * P + j] = mean[size_t(w) * P + j] - restC_[s * P + j];
+                double d = 0;
+                for (size_t j = P / 2; j < P; ++j) d += len(dWisp_[s * P + j]);
+                dist[s] = float(d / double(P - P / 2));
+                wsum[size_t(w)] += dist[s];
+            }
+
+            std::vector<std::pair<float, uint32_t>> key;
+            key.reserve(layout.cardStrands);
+            for (size_t s = 0; s < layout.cardStrands; ++s) {
+                const int32_t w = wisp_[s];
+                if (w < 0) continue;
+                const float spread = cnt[size_t(w)] ? wsum[size_t(w)] / float(cnt[size_t(w)]) : 1.0f;
+                key.push_back({dist[s] / std::max(spread, 1e-3f) * (0.8f + 0.4f * unit01(splitmix(s * 31 + 5))), uint32_t(s)});
+            }
+
+            curlPh_.assign(K, 0.0f); curlLen_.assign(K, 7.0f); messW_.assign(K, {});
+            for (size_t w = 0; w < K; ++w) {
+                curlPh_[w] = 6.2831853f * unit01(splitmix(w * 131 + 3));
+                curlLen_[w] = 5.0f + 4.0f * unit01(splitmix(w * 131 + 4));
+                V3 r{2.0f * unit01(splitmix(w * 131 + 5)) - 1.0f, 2.0f * unit01(splitmix(w * 131 + 6)) - 1.0f, 2.0f * unit01(splitmix(w * 131 + 7)) - 1.0f};
+                const float rl = len(r);
+                messW_[w] = rl > 1e-4f ? r * (1.0f / rl) : V3{1, 0, 0};
+            }
+
+            {
+                std::vector<float> segW(K, 0.0f);
+                for (size_t s = 0; s < layout.cardStrands; ++s)
+                    if (wisp_[s] >= 0) segW[size_t(wisp_[s])] = std::max(segW[size_t(wisp_[s])], rootDist_[s * P + P - 1] / float(P - 1));
+                curlRMax_.assign(K, 1e30f);
+                for (size_t w = 0; w < K; ++w) {
+                    if (!(segW[w] > 1e-3f)) continue;
+                    curlLen_[w] = std::max(curlLen_[w], hs::wet::kCurlPtsPerTurn * segW[w]);
+                    curlRMax_[w] = hs::wet::CurlRadiusMax(segW[w], curlLen_[w]);
+                }
+            }
+
+            std::vector<V3> wRef(K, V3{1.0f, 0.0f, 0.0f});
+            {
+                std::vector<V3> wt(K, V3{});
+                for (size_t s = 0; s < layout.cardStrands; ++s) {
+                    const int32_t w = wisp_[s];
+                    if (w < 0 || P < 2) continue;
+                    wt[size_t(w)] += restC_[s * P + 1] - restC_[s * P];
+                }
+                for (size_t w = 0; w < K; ++w) {
+                    const float tl = len(wt[w]);
+                    if (tl > 1e-6f && std::fabs(wt[w].x) >= 0.85f * tl) wRef[w] = V3{0.0f, 1.0f, 0.0f};
+                }
+            }
+            curlA_.assign(S * P, {}); curlB_.assign(S * P, {});
+            for (size_t s = 0; s < S; ++s) {
+                V3 tPrev{0.0f, 0.0f, -1.0f}, a{1.0f, 0.0f, 0.0f};
+                const int32_t cw = s < curlWisp_.size() ? curlWisp_[s] : -1;
+                for (size_t j = 0; j < P; ++j) {
+                    const size_t i = s * P + j;
+                    V3 t = restC_[s * P + std::min(j + 1, P - 1)] - restC_[s * P + (j ? j - 1 : 0)];
+                    const float tl = len(t);
+                    t = tl > 1e-6f ? t * (1.0f / tl) : tPrev;
+                    if (j == 0) {
+                        const V3 ref = (cw >= 0 && size_t(cw) < K) ? wRef[size_t(cw)]
+                                                                   : (std::fabs(t.x) < 0.85f ? V3{1.0f, 0.0f, 0.0f} : V3{0.0f, 1.0f, 0.0f});
+                        a = ref - t * dot(ref, t);
+                    } else {
+                        const float c = dot(tPrev, t);
+                        if (c > -0.999f) a = a - (tPrev + t) * (dot(a, t) / (1.0f + c));
+                        a = a - t * dot(a, t);
+                    }
+                    float al = len(a);
+                    if (al < 1e-4f) {
+                        const V3 fb = std::fabs(t.x) < 0.85f ? V3{1.0f, 0.0f, 0.0f} : V3{0.0f, 1.0f, 0.0f};
+                        a = fb - t * dot(fb, t);
+                        al = len(a);
+                        if (al < 1e-4f) { a = {1.0f, 0.0f, 0.0f}; al = 1.0f; }
+                    }
+                    a *= 1.0f / al;
+                    curlA_[i] = a;
+                    curlB_[i] = V3{t.y * a.z - t.z * a.y, t.z * a.x - t.x * a.z, t.x * a.y - t.y * a.x};
+                    tPrev = t;
+                }
+            }
+            std::sort(key.begin(), key.end());
+            for (size_t r = 0; r < key.size(); ++r) edgeRank_[key[r].second] = key.size() > 1 ? float(r) / float(key.size() - 1) : 0.0f;
+        }
+
+        dLock_.assign(S * P, {});
+        if (!lockSeed_.empty()) {
+            const size_t KL2 = lockSeed_.size();
+            std::vector<V3> lm(KL2 * P);
+            std::vector<uint32_t> lc(KL2, 0);
+            for (size_t s = 0; s < layout.cardStrands; ++s) {
+                const int32_t l = lock_[s];
+                if (l < 0) continue;
+                ++lc[size_t(l)];
+                for (size_t j = 0; j < P; ++j) lm[size_t(l) * P + j] += restC_[s * P + j];
+            }
+            for (size_t l = 0; l < KL2; ++l) if (lc[l]) for (size_t j = 0; j < P; ++j) lm[l * P + j] *= 1.0f / float(lc[l]);
+            for (size_t s = 0; s < layout.cardStrands; ++s) {
+                const int32_t l = lock_[s];
+                if (l < 0) continue;
+                for (size_t j = 0; j < P; ++j) dLock_[s * P + j] = lm[size_t(l) * P + j] - restC_[s * P + j];
+            }
+        }
+        lockCoh_.assign(lockSeed_.size(), 0.0f);
+    }
+    noise_.resize(S);
+    for (size_t s = 0; s < S; ++s) {
+        Noise& z = noise_[s];
+        for (int k = 0; k < 6; ++k) {
+            z.f[k] = 0.6f + 0.9f * unit01(splitmix(s * 16 + 3 + k));
+            z.ph[k] = 6.2831853f * unit01(splitmix(s * 16 + 9 + k));
+        }
+        V3 l{2.0f * unit01(splitmix(s * 16 + 20)) - 1.0f, 2.0f * unit01(splitmix(s * 16 + 21)) - 1.0f,
+             (2.0f * unit01(splitmix(s * 16 + 22)) - 1.0f) * 0.5f};
+        const float ll = len(l);
+        z.lean = ll > 1e-4f ? l * (1.0f / ll) : V3{1, 0, 0};
+    }
+    time_ = 0;
+    messClock_ = 0;
+    messRate_ = 1.0f;
+    t_.assign(N, {}); tPrev_.assign(N, {}); tPrev2_.assign(N, {});
+    accF_.assign(N, {});
+    lastMats_.clear(); pendingDt_ = 0; staleRun_ = 0;
+    o_.assign(N, {}); oPrev_.assign(N, {});
+    handAllow_.assign(N, 0.0f);
+    bodyAllow_.assign(N, 0.0f);
+    sLo_.assign(S, {}); sHi_.assign(S, {});
+    inv_.assign(N, {});
+    tBone_.assign(N, {});
+    guideStart_.clear(); guideMembers_.clear(); strandGuide_.assign(S, {});
+    gRestDown_.clear(); gHangState_.clear(); gDrape_.clear();
+    helmetActive_ = false;
+    helmetWanted_ = false;
+    helmetOriginSkin_ = {};
+    helmetDelta_.clear();
+    helmetTuck_.clear();
+    helmetHide_.clear();
+    gHelmetTuck_.clear();
+    helmetDeltaFrom_.clear(); helmetDeltaTo_.clear(); helmetTuckFrom_.clear(); helmetTuckTo_.clear();
+    keptHelmetDelta_.clear(); keptHelmetTuck_.clear(); keptHelmetHide_.clear();
+    keptHelmetDeltaFrom_.clear(); keptHelmetDeltaTo_.clear(); keptHelmetTuckFrom_.clear(); keptHelmetTuckTo_.clear();
+    keptShellSide_.clear();
+    keptRestore_ = 0;
+    helmetEase_ = 1.0f;
+    clearHelmetShell();
+    needReset_ = true;
+    stats_ = {};
+    stats_.wisps = uint32_t(wispSeed_.size());
+    stats_.locks = uint32_t(lockSeed_.size());
+    computeMobility(mobB_, bendB_);
+    clearTangentRest();
+    return true;
+}
+
+void StrandSim::computeMobility(const std::vector<float>& mobB, const std::vector<float>& bendB) {
+    mobB_ = mobB;
+    bendB_ = bendB;
+    const size_t P = layout_.points, S = layout_.strands;
+
+    const float headMob = layout_.headMob >= 0 ? float(layout_.headMob) / 100.0f : 0.0f;
+    auto mobOf = [&](uint16_t b) { return b < mobB.size() && mobB[b] >= 0 ? std::clamp(mobB[b], 0.0f, 1.0f) : (b == headBone_ ? headMob : 1.0f); };
+    auto bendOf = [&](uint16_t b) { return b < bendB.size() && bendB[b] >= 0 ? std::clamp(bendB[b], 0.0f, 1.0f) : 1.0f; };
+    mob_.assign(S, 1.0f);
+    bendS_.assign(S, 1.0f);
+    uint32_t pinned = 0;
+    for (size_t s = 0; s < S; ++s) {
+        float best = 0;
+        double bw = 0, bsum = 0;
+        for (size_t j = 0; j < P; ++j) {
+            const PointSkin& sk = skin_[s * P + j];
+            float m = 0, w = 0;
+            for (int k = 0; k < 4; ++k) {
+                if (sk.w[k] <= 0) continue;
+                const float mb = mobOf(sk.bone[k]);
+                m += sk.w[k] * mb;
+                w += sk.w[k];
+                bw += double(sk.w[k]) * mb * bendOf(sk.bone[k]);
+                bsum += double(sk.w[k]) * mb;
+            }
+            if (w > 1e-6f) best = std::max(best, m / w);
+        }
+        mob_[s] = best;
+        bendS_[s] = bsum > 1e-9 ? float(bw / bsum) : 1.0f;
+        if (best <= 0.0f) ++pinned;
+    }
+
+    for (size_t s = 0; s < S && s < reversed_.size(); ++s) {
+        if (reversed_[s] && mob_[s] > 0.0f) {
+            mob_[s] = 0.0f;
+            ++pinned;
+        }
+    }
+
+    {
+        uint32_t maxBone = headBone_;
+        for (const PointSkin& sk : skin_)
+            for (int k = 0; k < 4; ++k)
+                if (sk.w[k] > 0.0f && sk.bone[k] > maxBone) maxBone = sk.bone[k];
+        if (maxBone < 512) {
+            std::vector<uint32_t> rootCnt(size_t(maxBone) + 1, 0);
+            for (size_t s = 0; s < S; ++s) {
+                if (s < reversed_.size() && reversed_[s]) continue;
+                if (fragHide_.size() == S * P && fragHide_[s * P]) continue;
+                const PointSkin& sk = skin_[s * P];
+                uint32_t b0 = headBone_;
+                float w0 = 0.0f;
+                for (int k = 0; k < 4; ++k)
+                    if (sk.w[k] > w0) { w0 = sk.w[k]; b0 = sk.bone[k]; }
+                if (b0 != headBone_ && w0 >= 0.8f && b0 < rootCnt.size()) ++rootCnt[b0];
+            }
+            bool anyTie = false;
+            for (uint32_t c : rootCnt) if (c >= 50) { anyTie = true; break; }
+            if (anyTie) {
+                for (size_t s = 0; s < S; ++s) {
+                    if (!(mob_[s] > 0.0f)) continue;
+                    const PointSkin& sk0 = skin_[s * P];
+                    float wh0 = 0.0f;
+                    for (int k = 0; k < 4; ++k)
+                        if (sk0.w[k] > 0.0f && sk0.bone[k] == headBone_) wh0 += sk0.w[k];
+                    if (wh0 < 0.8f) continue;
+                    size_t ld = P - 1;
+                    for (size_t j = P; j-- > 0;) {
+                        const size_t i = s * P + j;
+                        const V3 w = rest_[2 * i + 1] - rest_[2 * i];
+                        if (dot(w, w) > 1e-12f && !(fragHide_.size() == S * P && fragHide_[i])) { ld = j; break; }
+                    }
+                    const PointSkin& sk1 = skin_[s * P + ld];
+                    float wtie = 0.0f, wother = 0.0f;
+                    for (int k = 0; k < 4; ++k) {
+                        if (!(sk1.w[k] > 0.0f)) continue;
+                        if (sk1.bone[k] == headBone_) continue;
+                        else if (sk1.bone[k] < rootCnt.size() && rootCnt[sk1.bone[k]] >= 50) wtie += sk1.w[k];
+                        else wother += sk1.w[k];
+                    }
+                    if (wtie >= 0.25f && wother < 0.25f) {
+                        mob_[s] = 0.0f;
+                        ++pinned;
+                    }
+                }
+            }
+        }
+    }
+
+    if (layout_.extra > 0 && layout_.cardStrands > 0 && layout_.cardStrands < S && restC_.size() == S * P) {
+        float maxCardRootZ = -1e30f;
+        for (size_t s = 0; s < layout_.cardStrands; ++s) maxCardRootZ = std::max(maxCardRootZ, restC_[s * P].z);
+        for (size_t s = layout_.cardStrands; s < S; ++s) {
+            if (mob_[s] > 0.0f && restC_[s * P].z > maxCardRootZ + 0.5f) {
+                mob_[s] = 0.0f;
+                ++pinned;
+            }
+        }
+    }
+    stats_.pinned = pinned;
+    ++mobVersion_;
+    computeKeptMobility();
+    const size_t G = guideCount();
+    gMob_.assign(G, 1.0f);
+    gBend_.assign(G, 1.0f);
+    for (size_t g = 0; g < G; ++g) {
+        double m = 0, b = 0;
+        const uint32_t n = guideStart_[g + 1] - guideStart_[g];
+        for (uint32_t k = guideStart_[g]; k < guideStart_[g + 1]; ++k) { m += mob_[guideMembers_[k]]; b += bendS_[guideMembers_[k]]; }
+        if (n) { gMob_[g] = float(m / n); gBend_[g] = float(b / n); }
+    }
+}
+
+void StrandSim::setBoneMobility(const std::vector<float>& mobility, const std::vector<float>& bend) {
+    computeMobility(mobility, bend);
+}
+
+void StrandSim::rebuildGuideHelmetTuck() {
+    const size_t G = guideCount(), P = layout_.points;
+    if (!helmetActive_ || G == 0 || helmetTuck_.size() != size_t(layout_.strands) * P) {
+        gHelmetTuck_.clear();
+        return;
+    }
+    gHelmetTuck_.assign(G * P, 0.0f);
+    for (size_t g = 0; g < G; ++g) {
+        const uint32_t a = guideStart_[g], e = guideStart_[g + 1];
+        if (e <= a) continue;
+        const float inv = 1.0f / float(e - a);
+        for (size_t j = 0; j < P; ++j) {
+            float sum = 0.0f;
+            for (uint32_t k = a; k < e; ++k) sum += helmetTuck_[size_t(guideMembers_[k]) * P + j];
+            gHelmetTuck_[g * P + j] = sum * inv;
+        }
+    }
+}
+
+void StrandSim::setHelmetFit(const std::vector<V3>& deltaSkin, const std::vector<float>& tuck,
+                             const std::vector<uint8_t>& hide, const V3& originSkin) {
+    const size_t S = layout_.strands, P = layout_.points, N = S * P;
+    if (deltaSkin.size() != N || tuck.size() != N || hide.size() != N) return;
+    const bool had = helmetActive_ && helmetDelta_.size() == N && helmetTuck_.size() == N;
+    helmetDeltaFrom_ = had ? helmetDelta_ : std::vector<V3>(N);
+    helmetTuckFrom_ = had ? helmetTuck_ : std::vector<float>(N, 0.0f);
+    helmetDeltaTo_ = deltaSkin;
+    helmetTuckTo_.resize(N);
+    for (size_t i = 0; i < N; ++i) {
+        helmetTuckTo_[i] = std::clamp(std::isfinite(tuck[i]) ? tuck[i] : 0.0f, 0.0f, 1.0f);
+        if (!finite(helmetDeltaTo_[i])) helmetDeltaTo_[i] = {};
+    }
+    helmetHide_ = hide;
+    for (size_t s = 0; s < S; ++s) {
+        if (helmetHide_[s * P]) {
+            for (size_t j = 0; j < P; ++j) {
+                helmetHide_[s * P + j] = 1;
+                helmetTuckTo_[s * P + j] = 1.0f;
+            }
+        }
+    }
+    helmetOriginSkin_ = originSkin;
+    helmetActive_ = true;
+    helmetWanted_ = true;
+    keptRestore_ = 0;
+    helmetEase_ = needReset_ ? 1.0f : 0.0f;
+    easeHelmet(0.0f);
+}
+
+void StrandSim::setKeptHelmetFit(const std::vector<V3>& deltaSkin, const std::vector<float>& tuck,
+                                 const std::vector<uint8_t>& hide) {
+    const size_t K = keptRest_.size();
+    if (!helmetActive_ || K == 0 || deltaSkin.size() != K || tuck.size() != K || hide.size() != K) {
+        keptHelmetDelta_.clear(); keptHelmetTuck_.clear(); keptHelmetHide_.clear();
+        keptHelmetDeltaFrom_.clear(); keptHelmetDeltaTo_.clear(); keptHelmetTuckFrom_.clear(); keptHelmetTuckTo_.clear();
+        keptShellSide_.clear();
+        return;
+    }
+    keptHelmetDelta_.resize(K);
+    keptHelmetTuck_.resize(K);
+    for (size_t k = 0; k < K; ++k) {
+        keptHelmetDelta_[k] = finite(deltaSkin[k]) ? deltaSkin[k] : V3{};
+        keptHelmetTuck_[k] = std::clamp(std::isfinite(tuck[k]) ? tuck[k] : 0.0f, 0.0f, 1.0f);
+    }
+    keptHelmetHide_ = hide;
+
+    keptHelmetDeltaFrom_ = keptHelmetDelta_;
+    keptHelmetDeltaTo_ = keptHelmetDelta_;
+    keptHelmetTuckFrom_ = keptHelmetTuck_;
+    keptHelmetTuckTo_ = keptHelmetTuck_;
+    keptRestore_ = 0;
+    updateKeptShellSides();
+}
+
+void StrandSim::clearHelmetFit() {
+    clearHelmetShell();
+    if (!helmetWanted_) return;
+    helmetWanted_ = false;
+    const size_t N = size_t(layout_.strands) * layout_.points;
+    if (!helmetActive_ || helmetDelta_.size() != N || helmetTuck_.size() != N || needReset_) {
+        if (!keptHelmetDelta_.empty()) keptRestore_ = 2;
+        helmetActive_ = false;
+        helmetDelta_.clear(); helmetTuck_.clear(); helmetHide_.clear(); gHelmetTuck_.clear();
+        helmetDeltaFrom_.clear(); helmetDeltaTo_.clear(); helmetTuckFrom_.clear(); helmetTuckTo_.clear();
+        keptHelmetDelta_.clear(); keptHelmetTuck_.clear(); keptHelmetHide_.clear();
+        keptHelmetDeltaFrom_.clear(); keptHelmetDeltaTo_.clear(); keptHelmetTuckFrom_.clear(); keptHelmetTuckTo_.clear();
+        helmetEase_ = 1.0f;
+        return;
+    }
+
+    helmetDeltaFrom_ = helmetDelta_;
+    helmetTuckFrom_ = helmetTuck_;
+    helmetDeltaTo_.assign(N, V3{});
+    helmetTuckTo_.assign(N, 0.0f);
+    helmetHide_.assign(N, 0);
+    if (!keptRest_.empty() && keptHelmetDelta_.size() == keptRest_.size() && keptHelmetTuck_.size() == keptRest_.size()) {
+        keptHelmetDeltaFrom_ = keptHelmetDelta_;
+        keptHelmetTuckFrom_ = keptHelmetTuck_;
+        keptHelmetDeltaTo_.assign(keptRest_.size(), V3{});
+        keptHelmetTuckTo_.assign(keptRest_.size(), 0.0f);
+        keptHelmetHide_.assign(keptRest_.size(), 0);
+    } else {
+        if (!keptHelmetDelta_.empty()) keptRestore_ = 2;
+        keptHelmetDelta_.clear(); keptHelmetTuck_.clear(); keptHelmetHide_.clear();
+        keptHelmetDeltaFrom_.clear(); keptHelmetDeltaTo_.clear(); keptHelmetTuckFrom_.clear(); keptHelmetTuckTo_.clear();
+    }
+    helmetEase_ = 0.0f;
+    easeHelmet(0.0f);
+}
+
+void StrandSim::setHeadSDF(std::shared_ptr<const HeadSDF> sdf, const M34& sdfToHeadSkin) {
+    sdf_ = std::move(sdf);
+    sdfToSkin_ = sdfToHeadSkin;
+    sdfPrevOk_ = false;
+}
+
+void StrandSim::clearHeadSDF() {
+    sdf_.reset();
+    sdfPrevOk_ = false;
+}
+
+namespace {
+bool invertAffine(const M34& m, M34& out);
+
+constexpr float kEarNear = 0.3f;
+constexpr float kEarGraze = 0.1f;
+constexpr float kEarIsoReach0 = 1.0f;
+
+constexpr float kEarIsoExtra = 0.5f;
+constexpr float kEarCoverRay = 4.0f;
+
+constexpr float kEarCell = 0.1f;
+
+constexpr float kEarCurtain = 0.45f;
+constexpr float kEarIsoR = 0.35f;
+constexpr int kEarIsoN = 3;
+constexpr float kEarSearch = 2.0f;
+constexpr float kEarGridSlack = 0.4f;
+
+struct EarGeo {
+    const SdfMesh* m = nullptr;
+    const HeadSDF* grid = nullptr;
+    M34 toSdf{};
+    float inv = 1.0f;
+    V3 lo[2]{}, hi[2]{};
+    bool has[2]{false, false};
+
+    float overAll[2]{0.0f, 0.0f};
+    float isoReach[2]{kEarIsoReach0, kEarIsoReach0};
+    void setOver(int side, float oa) {
+        overAll[side] = std::max(oa, 0.0f);
+        isoReach[side] = overAll[side] > 0.0f ? std::max(kEarIsoReach0, overAll[side] + kEarIsoExtra) : kEarIsoReach0;
+    }
+    static int sideOf(const V3& p) { return p.x >= 0.0f ? 1 : 0; }
+    float maxReach() const { return std::max(isoReach[0], isoReach[1]); }
+    float maxOverAll() const { return std::max(overAll[0], overAll[1]); }
+    bool init(const HeadSDF& f, const M34& ts, float sc) {
+        const SdfMesh* mp = f.mesh();
+        if (!mp) return false;
+        const SdfMesh& mesh = *mp;
+        if (!mesh.hasEar() || !(sc > 1e-6f) || !std::isfinite(sc)) return false;
+        grid = &f;
+        m = &mesh;
+        toSdf = ts;
+        inv = 1.0f / sc;
+        bool any = false;
+        for (int s = 0; s < 2; ++s) { has[s] = mesh.earBox(s, lo[s], hi[s]); any |= has[s]; }
+        return any;
+    }
+
+    bool nearBox(const V3& p, float pad, float outX = 0.0f) const {
+        const float r = pad * inv, o = outX * inv;
+        for (int s = 0; s < 2; ++s) {
+            if (!has[s]) continue;
+            const float lx = lo[s].x - r - (s == 0 ? o : 0.0f), hx = hi[s].x + r + (s == 1 ? o : 0.0f);
+            if (p.x >= lx && p.x <= hx && p.y >= lo[s].y - r && p.y <= hi[s].y + r && p.z >= lo[s].z - r && p.z <= hi[s].z + r) return true;
+        }
+        return false;
+    }
+    bool segNearBox(const V3& a, const V3& b, float pad) const {
+        const float r = pad * inv;
+        for (int s = 0; s < 2; ++s) {
+            if (!has[s]) continue;
+            if (std::max(a.x, b.x) >= lo[s].x - r && std::min(a.x, b.x) <= hi[s].x + r && std::max(a.y, b.y) >= lo[s].y - r &&
+                std::min(a.y, b.y) <= hi[s].y + r && std::max(a.z, b.z) >= lo[s].z - r && std::min(a.z, b.z) <= hi[s].z + r)
+                return true;
+        }
+        return false;
+    }
+
+    uint8_t nearest(const V3& p, float& d, float thr) const {
+        float reach = kEarSearch * inv;
+        if (grid) {
+            const float gd = grid->distance(p);
+            if (gd > (thr + kEarGridSlack) * inv) return 0;
+
+            reach = std::min(reach, std::max(std::fabs(gd), thr * inv) + kEarGridSlack * inv);
+        }
+        uint32_t t = 0;
+        if (!m->nearestTri(p, reach, d, t)) return 0;
+        return m->earClass(t);
+    }
+
+    bool bad(const V3& p) const {
+        float d = 0.0f;
+        const uint8_t c = nearest(p, d, kEarNear);
+        return c && (d < 0.0f || (c == 1 && d < kEarNear * inv));
+    }
+
+    bool nearAny(const V3& p) const {
+        float d = 0.0f;
+        return nearest(p, d, kEarNear) && d < kEarNear * inv;
+    }
+
+    bool overDist(const V3& p, float len, float& dist) const {
+        if (!(len > 0.0f)) return false;
+        const V3 b = p - V3{(p.x >= 0.0f ? 1.0f : -1.0f) * len * inv, 0.0f, 0.0f};
+        float t = 0.0f;
+        uint32_t tri = 0;
+        if (!m->firstCross(p, b, t, tri)) return false;
+        if (!(m->earClass(tri) == 1 && dot(b - p, m->faceNormal(tri)) < 0.0f)) return false;
+        dist = t * len;
+        return true;
+    }
+
+    bool over(const V3& p, float& dist) const { return overDist(p, isoReach[sideOf(p)], dist); }
+
+    bool zone(const V3& p) const {
+        if (bad(p)) return true;
+        float od = 0.0f;
+        const float oa = overAll[sideOf(p)];
+        return oa > 0.0f && overDist(p, oa, od);
+    }
+    bool crosses(const V3& a, const V3& b) const { return m->segmentCrossesEar(a, b); }
+};
+
+bool EarGate(const EarGeo& g, const V3* Q, const uint8_t* vis, size_t P, bool graze) {
+    const float pad = 0.05f + (graze ? kEarNear : 0.0f);
+    const float outX = graze ? g.maxOverAll() : 0.0f;
+    for (size_t j = 0; j < P; ++j) {
+        if (!vis[j] || !g.nearBox(Q[j], pad, outX)) continue;
+        float d = 0.0f;
+        const uint8_t c = g.nearest(Q[j], d, graze ? kEarNear : 0.0f);
+        if (c && d < 0.0f) return true;
+        if (!graze) continue;
+        if (c == 1 && d < kEarNear * g.inv) return true;
+        float od = 0.0f;
+        const float oa = g.overAll[EarGeo::sideOf(Q[j])];
+        if (oa > 0.0f && g.overDist(Q[j], oa, od)) return true;
+    }
+    for (size_t j = 1; j < P; ++j) {
+        const bool drawnSeg = graze ? (vis[j] || vis[j - 1]) : (vis[j] && vis[j - 1]);
+        if (!drawnSeg || !g.segNearBox(Q[j - 1], Q[j], pad)) continue;
+        if (g.crosses(Q[j - 1], Q[j])) return true;
+        if (graze)
+            for (int k = 0; k < 8; ++k) {
+                float d = 0.0f;
+                const uint8_t c = g.nearest(Q[j - 1] + (Q[j] - Q[j - 1]) * (float(k) / 7.0f), d, kEarNear);
+
+                if (c && (d < kEarGraze * g.inv || (c == 1 && d < kEarNear * g.inv))) return true;
+            }
+    }
+    return false;
+}
+
+void EarHold(const EarGeo& g, const V3* Q, size_t P, uint8_t* hold) {
+    bool nearPt[64]{};
+    for (size_t j = 0; j < P; ++j) nearPt[j] = g.nearBox(Q[j], kEarNear + 0.05f) && g.nearAny(Q[j]);
+    for (size_t j = 1; j < P; ++j) {
+        bool h = nearPt[j] || nearPt[j - 1];
+        if (!h && g.segNearBox(Q[j - 1], Q[j], kEarNear + 0.05f)) {
+            h = g.crosses(Q[j - 1], Q[j]);
+            for (int k = 1; k < 8 && !h; ++k) h = g.nearAny(Q[j - 1] + (Q[j] - Q[j - 1]) * (float(k) / 8.0f));
+        }
+        hold[j] = h ? 1 : 0;
+    }
+}
+
+void EarRaw(const EarGeo& g, const V3* Q, size_t P, uint8_t* raw, uint8_t* overC) {
+    const float reach = g.maxReach();
+    for (size_t j = 0; j < P; ++j) {
+        raw[j] = 0;
+        overC[j] = 0;
+        float od = 0.0f;
+        if (g.nearBox(Q[j], kEarNear + 0.05f) && g.bad(Q[j])) raw[j] = 1;
+        else if (g.nearBox(Q[j], kEarNear + 0.05f, reach) && g.over(Q[j], od)) {
+            if (od <= g.overAll[EarGeo::sideOf(Q[j])]) raw[j] = 1;
+            else overC[j] = 1;
+        }
+    }
+    for (size_t j = 1; j < P; ++j) {
+        if (!g.segNearBox(Q[j - 1], Q[j], kEarNear + 0.05f)) continue;
+        bool s = g.crosses(Q[j - 1], Q[j]);
+        for (int k = 1; k < 8 && !s; ++k) s = g.bad(Q[j - 1] + (Q[j] - Q[j - 1]) * (float(k) / 8.0f));
+        if (s) { raw[j - 1] = 1; raw[j] = 1; }
+    }
+}
+
+void EarFinish(const uint8_t* rawIn, const uint8_t* vis, size_t P, uint8_t* hide, bool& whole, bool rev = false) {
+    bool hit = false;
+    size_t kept = 0;
+    for (size_t u = 0; u < P; ++u) {
+        const size_t j = rev ? P - 1 - u : u;
+        hit = hit || (rawIn[j] && vis[j]);
+        hide[j] = hit && vis[j];
+        if (!hit && vis[j]) ++kept;
+    }
+    whole = hit && kept < 2;
+    if (whole) std::copy_n(vis, P, hide);
+}
+
+void EarIsolate(const EarGeo& g, const std::vector<V3>& Q, size_t count, size_t P, const uint8_t* vis,
+                const std::vector<V3>& others, const std::vector<uint8_t>& overC, std::vector<uint8_t>& raw) {
+    bool anyC = false;
+    for (size_t i = 0; i < count * P && !anyC; ++i) anyC = overC[i] && vis[i];
+    if (!anyC) return;
+    struct Pt { V3 q; uint32_t c; };
+    std::vector<Pt> pts;
+    const float r = kEarIsoR * g.inv, r2 = r * r;
+    const float reach = g.maxReach();
+    for (size_t i = 0; i < count * P; ++i)
+        if (vis[i] && g.nearBox(Q[i], kEarNear + 0.05f + kEarIsoR, reach)) pts.push_back({Q[i], uint32_t(i / P)});
+    const uint32_t kOther = 0xFFFFFFFFu;
+    for (const V3& o : others)
+        if (g.nearBox(o, kEarNear + 0.05f + kEarIsoR, reach)) pts.push_back({o, kOther});
+
+    auto cell = [&](const V3& q) {
+        return std::array<int32_t, 3>{int32_t(std::floor(q.x / r)), int32_t(std::floor(q.y / r)), int32_t(std::floor(q.z / r))};
+    };
+    auto key = [](int32_t x, int32_t y, int32_t z) {
+        return (uint64_t(uint32_t(x) & 0x1FFFFF) << 42) | (uint64_t(uint32_t(y) & 0x1FFFFF) << 21) | uint64_t(uint32_t(z) & 0x1FFFFF);
+    };
+    std::unordered_map<uint64_t, std::vector<uint32_t>> cells;
+    cells.reserve(pts.size());
+    for (uint32_t k = 0; k < pts.size(); ++k) {
+        const auto c3 = cell(pts[k].q);
+        cells[key(c3[0], c3[1], c3[2])].push_back(k);
+    }
+    std::vector<uint32_t> ids;
+    for (size_t i = 0; i < count * P; ++i) {
+        if (!overC[i] || !vis[i]) continue;
+        const uint32_t c = uint32_t(i / P);
+        ids.clear();
+        const auto c3 = cell(Q[i]);
+        for (int dz = -1; dz <= 1 && ids.size() < size_t(kEarIsoN); ++dz)
+            for (int dy = -1; dy <= 1 && ids.size() < size_t(kEarIsoN); ++dy)
+                for (int dx = -1; dx <= 1 && ids.size() < size_t(kEarIsoN); ++dx) {
+                    const auto it = cells.find(key(c3[0] + dx, c3[1] + dy, c3[2] + dz));
+                    if (it == cells.end()) continue;
+                    for (uint32_t k : it->second) {
+                        const Pt& p = pts[k];
+                        if (p.c == c) continue;
+                        const V3 d = p.q - Q[i];
+                        if (dot(d, d) > r2) continue;
+                        if (std::find(ids.begin(), ids.end(), p.c) == ids.end()) {
+                            ids.push_back(p.c);
+                            if (ids.size() >= size_t(kEarIsoN)) break;
+                        }
+                    }
+                }
+        if (ids.size() < size_t(kEarIsoN)) raw[i] = 1;
+    }
+}
+
+uint32_t EarTaper(const EarGeo& g, const V3* Q, const uint8_t* vis, size_t P, uint8_t* hide) {
+    uint8_t add[64]{};
+    for (size_t j = 0; j < P && j < 64; ++j) {
+        if (!vis[j] || hide[j]) continue;
+        for (int dj = -1; dj <= 1 && !add[j]; dj += 2) {
+            const long long k = (long long)j + dj;
+            if (k < 0 || k >= (long long)P || !hide[size_t(k)]) continue;
+            const V3 a = Q[j], b = Q[size_t(k)];
+            if (!g.segNearBox(a, b, kEarNear + 0.05f + g.maxOverAll())) continue;
+            for (int t = 0; t < 5 && !add[j]; ++t)
+                if (g.zone(a + (b - a) * (0.125f * float(t)))) add[j] = 1;
+        }
+    }
+    uint32_t n = 0;
+    for (size_t j = 0; j < P && j < 64; ++j)
+        if (add[j]) { hide[j] = 1; ++n; }
+    return n;
+}
+
+void EarCoverage(const EarGeo& g, const std::vector<V3>& Q, const std::vector<float>& halfW, const std::vector<uint8_t>& vis,
+                 size_t count, size_t P, float cov[2]) {
+    const SdfMesh& m = *g.m;
+    const auto& V = m.vertices();
+    const auto& I = m.indices();
+    const size_t T = std::min(m.triCount(), I.size() / 3);
+    const float cell = kEarCell * g.inv;
+    for (int side = 0; side < 2; ++side) {
+        cov[side] = 0.0f;
+        if (!g.has[side] || !(cell > 0.0f)) continue;
+        const V3 lo = g.lo[side], hi = g.hi[side];
+        const int ny = int(std::ceil((hi.y - lo.y) / cell)) + 1, nz = int(std::ceil((hi.z - lo.z) / cell)) + 1;
+        if (ny < 1 || nz < 1 || size_t(ny) * size_t(nz) > 400000) continue;
+        std::vector<uint8_t> ear(size_t(ny) * nz, 0), hair(size_t(ny) * nz, 0);
+        auto cy = [&](int iy) { return lo.y + (float(iy) + 0.5f) * cell; };
+        auto cz = [&](int iz) { return lo.z + (float(iz) + 0.5f) * cell; };
+
+        for (size_t t = 0; t < T; ++t) {
+            if (m.earClass(uint32_t(t)) != 1) continue;
+            const V3& A = V[I[t * 3]];
+            const V3& B = V[I[t * 3 + 1]];
+            const V3& C = V[I[t * 3 + 2]];
+            if (EarGeo::sideOf((A + B + C) * (1.0f / 3.0f)) != side) continue;
+            const float y0 = std::min({A.y, B.y, C.y}), y1 = std::max({A.y, B.y, C.y});
+            const float z0 = std::min({A.z, B.z, C.z}), z1 = std::max({A.z, B.z, C.z});
+            const float den = (B.z - C.z) * (A.y - C.y) + (C.y - B.y) * (A.z - C.z);
+            if (std::fabs(den) < 1e-12f) continue;
+            const int iy0 = std::max(0, int(std::floor((y0 - lo.y) / cell))), iy1 = std::min(ny - 1, int(std::floor((y1 - lo.y) / cell)));
+            const int iz0 = std::max(0, int(std::floor((z0 - lo.z) / cell))), iz1 = std::min(nz - 1, int(std::floor((z1 - lo.z) / cell)));
+            for (int iz = iz0; iz <= iz1; ++iz)
+                for (int iy = iy0; iy <= iy1; ++iy) {
+                    const float py = cy(iy), pz = cz(iz);
+                    const float l1 = ((B.z - C.z) * (py - C.y) + (C.y - B.y) * (pz - C.z)) / den;
+                    const float l2 = ((C.z - A.z) * (py - C.y) + (A.y - C.y) * (pz - C.z)) / den;
+                    if (l1 >= 0.0f && l2 >= 0.0f && l1 + l2 <= 1.0f) ear[size_t(iz) * ny + iy] = 1;
+                }
+        }
+        size_t earCells = 0;
+        for (uint8_t e : ear) earCells += e;
+        if (!earCells) continue;
+
+        const float inner = side == 1 ? lo.x : -hi.x;
+        const float mrg = 0.5f * g.inv;
+        std::vector<uint8_t> lat(count * P, 0);
+        for (size_t i = 0; i < count * P; ++i) {
+            const V3& p = Q[i];
+            if (!vis[i] || EarGeo::sideOf(p) != side || std::fabs(p.x) < inner) continue;
+            if (p.y < lo.y - mrg || p.y > hi.y + mrg || p.z < lo.z - mrg || p.z > hi.z + mrg) continue;
+            float od = 0.0f;
+            lat[i] = g.overDist(p, kEarCoverRay, od) && od > kEarNear ? 1 : 0;
+        }
+        for (size_t c = 0; c < count; ++c)
+            for (size_t j = 1; j < P; ++j) {
+                const size_t i = c * P + j;
+                if (!vis[i] || !vis[i - 1] || !(lat[i] || lat[i - 1])) continue;
+                const V3& a = Q[i - 1];
+                const V3& b = Q[i];
+                const float r = std::max(0.5f * (halfW[i - 1] + halfW[i]), 0.5f * cell);
+                const float y0 = std::min(a.y, b.y) - r, y1 = std::max(a.y, b.y) + r, z0 = std::min(a.z, b.z) - r, z1 = std::max(a.z, b.z) + r;
+                const int iy0 = std::max(0, int(std::floor((y0 - lo.y) / cell))), iy1 = std::min(ny - 1, int(std::floor((y1 - lo.y) / cell)));
+                const int iz0 = std::max(0, int(std::floor((z0 - lo.z) / cell))), iz1 = std::min(nz - 1, int(std::floor((z1 - lo.z) / cell)));
+                const float ey = b.y - a.y, ez = b.z - a.z, ee = ey * ey + ez * ez;
+                for (int iz = iz0; iz <= iz1; ++iz)
+                    for (int iy = iy0; iy <= iy1; ++iy) {
+                        const size_t ci = size_t(iz) * ny + iy;
+                        if (!ear[ci] || hair[ci]) continue;
+                        const float py = cy(iy) - a.y, pz = cz(iz) - a.z;
+                        const float t = ee > 1e-12f ? std::clamp((py * ey + pz * ez) / ee, 0.0f, 1.0f) : 0.0f;
+                        const float dy = py - t * ey, dz = pz - t * ez;
+                        if (dy * dy + dz * dz <= r * r) hair[ci] = 1;
+                    }
+            }
+        size_t covered = 0;
+        for (size_t ci = 0; ci < ear.size(); ++ci) covered += ear[ci] && hair[ci];
+        cov[side] = float(covered) / float(earCells);
+    }
+}
+}
+
+void StrandSim::fittedRest(std::vector<V3>& cen, std::vector<uint8_t>& drawn) const {
+    const size_t S = layout_.strands, P = layout_.points, N = S * P;
+    cen.assign(N, V3{});
+    drawn.assign(N, 0);
+    if (restC_.size() != N || rest_.size() < 2 * N) return;
+    for (size_t i = 0; i < N; ++i) {
+        cen[i] = restC_[i] + (i < headFix_.size() ? headFix_[i] : V3{});
+        drawn[i] = len(rest_[2 * i + 1] - rest_[2 * i]) > 1e-6f && !(i < earHide_.size() && earHide_[i]) ? 1 : 0;
+    }
+    if (deepHide_.size() != N) return;
+    for (size_t s = 0; s < S; ++s) {
+        size_t first = P;
+        for (size_t j = 0; j < P; ++j) if (deepHide_[s * P + j]) { first = j; break; }
+        if (first >= P) continue;
+        const size_t keep = first <= 1 ? 0 : first - 1;
+        for (size_t j = (first <= 1 ? 0 : first); j < P; ++j) {
+            cen[s * P + j] = cen[s * P + keep];
+            drawn[s * P + j] = 0;
+        }
+    }
+}
+
+StrandSim::EarStats StrandSim::earHideCurves(const std::vector<V3>& centres, size_t P, const std::vector<uint8_t>& drawn,
+                                             const std::vector<V3>* others, std::vector<uint8_t>& hide) const {
+    EarStats st;
+    hide.clear();
+    if (!sdf_ || !sdf_->mesh() || P < 2 || P > 64 || centres.size() % P || drawn.size() != centres.size()) return st;
+    const auto t0 = std::chrono::steady_clock::now();
+    M34 toSdf;
+    if (!invertAffine(sdfToSkin_, toSdf)) return st;
+    const M34& A = sdfToSkin_;
+    EarGeo g;
+    if (!g.init(*sdf_, toSdf, len(V3{A.m[0][0], A.m[1][0], A.m[2][0]}))) return st;
+    st.on = true;
+
+    for (int s = 0; s < 2; ++s) {
+        g.setOver(s, earOverAll_[s]);
+        st.overAll[s] = earOverAll_[s];
+        st.coverage[s] = earStats_.coverage[s];
+    }
+    st.curtain = earStats_.curtain;
+    const size_t count = centres.size() / P;
+    std::vector<V3> Q(centres.size());
+    for (size_t i = 0; i < Q.size(); ++i) Q[i] = toSdf.point(centres[i]);
+    std::vector<V3> O;
+    if (others) { O.reserve(others->size()); for (const V3& o : *others) O.push_back(toSdf.point(o)); }
+    std::vector<uint8_t> gate(count, 0), raw(centres.size(), 0), overC(centres.size(), 0);
+    for (size_t c = 0; c < count; ++c) {
+        gate[c] = EarGate(g, &Q[c * P], &drawn[c * P], P, true) ? 1 : 0;
+        if (!gate[c]) continue;
+        ++st.gated;
+        EarRaw(g, &Q[c * P], P, &raw[c * P], &overC[c * P]);
+    }
+    EarIsolate(g, Q, count, P, drawn.data(), O, overC, raw);
+    hide.assign(centres.size(), 0);
+    for (size_t c = 0; c < count; ++c) {
+        if (!gate[c]) continue;
+        bool whole = false;
+        EarFinish(&raw[c * P], &drawn[c * P], P, &hide[c * P], whole);
+        st.tapered += EarTaper(g, &Q[c * P], &drawn[c * P], P, &hide[c * P]);
+        EarFinish(&hide[c * P], &drawn[c * P], P, &hide[c * P], whole);
+        uint32_t n = 0;
+        for (size_t j = 0; j < P; ++j) n += hide[c * P + j];
+        st.points += n;
+        st.strands += n > 0;
+        st.whole += whole;
+    }
+    st.ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return st;
+}
+
+void StrandSim::buildHeadFix(bool earRule, float earOverHide) {
+    capSeat_.clear();
+    const size_t S = layout_.strands, P = layout_.points, N = S * P;
+    headFix_.clear();
+    deepHide_.clear();
+    rootHide_.clear();
+    earHide_.clear();
+    earStats_ = {};
+    earOverAll_[0] = earOverAll_[1] = 0.0f;
+    ++headFixVersion_;
+    headFixStrands_ = headFixPoints_ = 0;
+    headFixMax_ = 0.0f;
+    if (!sdf_ || P < 2 || P > 64 || restC_.size() != N) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    struct Timer {
+        float& out; std::chrono::steady_clock::time_point t;
+        ~Timer() { out = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t).count(); }
+    } timer{headFixMs_, t0};
+    M34 toSdf;
+    if (!invertAffine(sdfToSkin_, toSdf)) return;
+
+    for (size_t f = 0; f < fillSupport_.size(); ++f) {
+        auto& q = fillSupport_[f];
+        if (q.point < 0) continue;
+        const size_t base = (S - fillSupport_.size() + f) * P;
+        const size_t knot = base + (q.peg ? q.peg - 1 : 0);
+        q.offScalp = sdf_->distance(toSdf.point(restC_[knot])) > 0.60f;
+    }
+    const M34& A = sdfToSkin_;
+    const float sc = len(V3{A.m[0][0], A.m[1][0], A.m[2][0]});
+    const HeadSDF& f = *sdf_;
+    const SdfMesh* mesh = f.mesh();
+    auto toSkinDir = [&](const V3& g, V3& n) -> bool {
+        const V3 w{A.m[0][0] * g.x + A.m[0][1] * g.y + A.m[0][2] * g.z, A.m[1][0] * g.x + A.m[1][1] * g.y + A.m[1][2] * g.z,
+                   A.m[2][0] * g.x + A.m[2][1] * g.y + A.m[2][2] * g.z};
+        const float wl = len(w);
+        if (!(wl > 1e-6f)) return false;
+        n = w * (1.0f / wl);
+        return true;
+    };
+    auto dn = [&](const V3& x, float& d, V3& n) -> bool {
+        const V3 q = toSdf.point(x);
+        if (!f.contains(q)) return false;
+        V3 g;
+        d = f.distanceGrad(q, g) * sc;
+
+        if (!std::isfinite(d)) return false;
+        return toSkinDir(g, n);
+    };
+
+    if (mesh && hasCapSkin_ && layout_.cap <= keptRest_.size() && sc > 1e-6f) {
+        capSeat_.assign(layout_.cap, V3{});
+        const size_t first = keptRest_.size() - layout_.cap;
+        for (size_t j = 0; j < layout_.cap; ++j) {
+            const V3 q = toSdf.point(keptRest_[first + j]);
+            V3 g, n;
+            float dist = 0;
+            if (!mesh->signedDistanceGrad(q, 1.6f / sc, dist, g)) continue;
+            const float excess = dist * sc - 0.40f;
+            if (excess > 0 && toSkinDir(g, n))
+                capSeat_[j] = n * -std::min(excess, 0.8f);
+        }
+    }
+
+    constexpr float kRestClear = 0.08f;
+
+    constexpr float kSampleT[8] = {0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.75f, 0.875f, 1.0f};
+    std::vector<V3> fix(N, V3{});
+    V3 Y[64];
+
+    const auto tEar0 = std::chrono::steady_clock::now();
+    EarGeo eg;
+    const bool earOn = earRule && mesh && eg.init(f, toSdf, sc);
+    std::vector<uint8_t> earGate, earHold, restDrawn;
+    const bool graze = layout_.headMob < 0;
+    if (earOn) {
+        earStats_.on = true;
+        earGate.assign(S, 0);
+        earHold.assign(N, 0);
+        restDrawn.assign(N, 0);
+        if (rest_.size() >= 2 * N)
+            for (size_t i = 0; i < N; ++i) restDrawn[i] = len(rest_[2 * i + 1] - rest_[2 * i]) > 1e-6f ? 1 : 0;
+        std::vector<V3> Qr(N);
+        for (size_t i = 0; i < N; ++i) Qr[i] = toSdf.point(restC_[i]);
+
+        if (earOverHide > 0.0f && graze) {
+            std::vector<float> halfW(N, 0.0f);
+            if (rest_.size() >= 2 * N)
+                for (size_t i = 0; i < N; ++i) halfW[i] = 0.5f * len(rest_[2 * i + 1] - rest_[2 * i]) * eg.inv;
+            float cov[2]{0.0f, 0.0f};
+            EarCoverage(eg, Qr, halfW, restDrawn, S, P, cov);
+            for (int sd = 0; sd < 2; ++sd) {
+                earStats_.coverage[sd] = cov[sd];
+                const bool curtain = eg.has[sd] && cov[sd] >= kEarCurtain;
+                if (curtain) earStats_.curtain |= uint8_t(1u << sd);
+                earOverAll_[sd] = curtain ? 0.0f : earOverHide;
+            }
+        }
+        for (int sd = 0; sd < 2; ++sd) {
+            eg.setOver(sd, earOverAll_[sd]);
+            earStats_.overAll[sd] = earOverAll_[sd];
+        }
+        for (size_t s = 0; s < S; ++s) {
+            const size_t b = s * P;
+            const V3* Q = &Qr[b];
+            if (!EarGate(eg, Q, &restDrawn[b], P, graze)) continue;
+            earGate[s] = 1;
+            ++earStats_.gated;
+            EarHold(eg, Q, P, &earHold[b]);
+            for (size_t j = 1; j < P; ++j)
+                if (earHold[b + j]) { ++earStats_.held; break; }
+        }
+    }
+    float earMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - tEar0).count();
+    const uint8_t* holdP = earOn ? earHold.data() : nullptr;
+
+    auto fitStrand = [&](size_t b, bool segments, uint32_t& moved, float& mx, size_t start = 0) {
+        for (size_t j = 0; j <= start && j < P; ++j) Y[j] = restC_[b + j];
+        moved = 0;
+        mx = 0.0f;
+        for (size_t j = start + 1; j < P; ++j) {
+            const V3 seg = restC_[b + j] - restC_[b + j - 1];
+            const float L = len(seg);
+            V3 y = Y[j - 1] + seg;
+            bool mv = false;
+            if (holdP && holdP[b + j]) {
+            } else if (segments) {
+                for (int it = 0; it < 6 && L > 1e-5f; ++it) {
+                    float dmin = 1e30f, tmin = 1.0f;
+                    V3 nmin;
+                    for (float t : kSampleT) {
+                        float d = 0.0f;
+                        V3 n;
+                        if (dn(Y[j - 1] + (y - Y[j - 1]) * t, d, n) && d < dmin) { dmin = d; tmin = t; nmin = n; }
+                    }
+                    if (!(dmin < kRestClear - 0.005f)) break;
+                    y += nmin * std::min((kRestClear - dmin) / tmin, L);
+                    const V3 e = y - Y[j - 1];
+                    const float el = len(e);
+                    if (el > 1e-6f) y = Y[j - 1] + e * (L / el);
+                    mv = true;
+                }
+
+                for (int it = 0; mesh && it < 4 && L > 1e-5f; ++it) {
+                    float th = 0.0f;
+                    V3 nS;
+                    if (!mesh->segmentEnter(toSdf.point(Y[j - 1]), toSdf.point(y), th, nS)) break;
+                    V3 nk;
+                    if (!toSkinDir(nS, nk)) break;
+                    const V3 hit = Y[j - 1] + (y - Y[j - 1]) * th;
+                    const float below = dot(hit - y, nk);
+                    y += nk * std::min(std::max(below, 0.0f) + kRestClear, L);
+                    const V3 e = y - Y[j - 1];
+                    const float el = len(e);
+                    if (el > 1e-6f) y = Y[j - 1] + e * (L / el);
+                    mv = true;
+                }
+            } else {
+                float d = 0.0f;
+                V3 n;
+                if (L > 1e-5f && dn(y, d, n) && d < -0.05f) {
+                    for (int it = 0; it < 4; ++it) {
+                        y += n * (0.03f - d);
+                        const V3 e = y - Y[j - 1];
+                        const float el = len(e);
+                        if (el > 1e-6f) y = Y[j - 1] + e * (L / el);
+                        if (!dn(y, d, n) || d >= 0.0f) break;
+                    }
+                    mv = true;
+                }
+            }
+            moved += mv;
+            Y[j] = y;
+            mx = std::max(mx, len(y - restC_[b + j]));
+        }
+    };
+    for (size_t s = 0; s < S; ++s) {
+        const size_t b = s * P;
+        uint32_t moved = 0;
+        float mx = 0.0f;
+
+        float deepest = 0.0f;
+        for (size_t j = 1; j < P; ++j) {
+            float d = 0.0f;
+            V3 n;
+            if (dn(restC_[b + j], d, n)) deepest = std::min(deepest, d);
+        }
+
+        auto hideDeepPoints = [&]() {
+            if (!hideDeep_) return;
+            if (deepHide_.size() != N) deepHide_.assign(N, 0);
+            for (size_t j = 0; j < P; ++j) {
+                float d = 0.0f;
+                V3 n;
+                if (dn(restC_[b + j], d, n) && d < -0.05f) deepHide_[b + j] = 1;
+            }
+        };
+
+        constexpr float kHideDeep = 0.25f;
+        if (hideDeep_) {
+            size_t first = P, inside = 0;
+            float dj[64];
+            for (size_t j = 1; j < P; ++j) {
+                float d = 1.0f;
+                V3 n;
+                if (!dn(restC_[b + j], d, n)) d = 1.0f;
+                dj[j] = d;
+                if (d < -kHideDeep && first == P) first = j;
+            }
+            if (first < P) {
+                for (size_t j = first; j < P; ++j) inside += dj[j] < -kHideDeep;
+                if (deepest < -1.0f || 2 * inside >= P - first) {
+                    if (deepHide_.size() != N) deepHide_.assign(N, 0);
+                    for (size_t j = first; j < P; ++j) deepHide_[b + j] = 1;
+                    continue;
+                }
+            }
+        }
+        if (deepest < -1.0f) { hideDeepPoints(); continue; }
+
+        constexpr bool kRootHide = false;
+        size_t lead = 0;
+        if (kRootHide && hideDeep_) {
+            for (size_t j = 0; j < P; ++j) {
+                float d = 1.0f;
+                V3 n;
+                if (!dn(restC_[b + j], d, n) || !(d < -0.1f)) break;
+                lead = j + 1;
+            }
+            if (lead >= P) {
+                if (deepHide_.size() != N) deepHide_.assign(N, 0);
+                for (size_t j = 0; j < P; ++j) deepHide_[b + j] = 1;
+                continue;
+            }
+            if (lead > 0) {
+                if (rootHide_.size() != S) rootHide_.assign(S, 0);
+                rootHide_[s] = uint8_t(lead);
+            }
+        }
+        const size_t start = lead > 0 ? lead : 0;
+        fitStrand(b, true, moved, mx, start);
+        if (moved && !(mx <= 1.5f)) fitStrand(b, false, moved, mx, start);
+        if (moved && !(mx <= 1.5f)) hideDeepPoints();
+        if (!moved || !(mx <= 1.5f)) continue;
+        for (size_t j = 1; j < P; ++j) fix[b + j] = Y[j] - restC_[b + j];
+        ++headFixStrands_;
+        headFixPoints_ += moved;
+        headFixMax_ = std::max(headFixMax_, mx);
+    }
+
+    if (S == 2696 && P == 12 && layout_.cardStrands == 2427 && layout_.extra >= 282 && layout_.extra - 282 == layout_.cap &&
+        keptRest_.size() == layout_.extra && guideStart_.size() == 21 && guideMembers_.size() == S &&
+        guideStart_[10] - guideStart_[9] == 19 && guideStart_[11] - guideStart_[10] == 34) {
+        V3 ring{};
+        for (size_t k = 117; k < 129; ++k) ring += keptRest_[k] * (1.0f / 12);
+        for (size_t k = guideStart_[9]; k < guideStart_[10]; ++k) {
+            const uint32_t strand = guideMembers_[k];
+            const size_t b = strand * P, root = b + P - 1;
+            if (fragHide_.size() != N || fragHide_[b] || len(restC_[root] - ring) > 2.8f ||
+                restC_[root].z - restC_[b].z < 3.0f) continue;
+            size_t guide = N;
+            float best = 0.65f;
+            for (size_t g = guideStart_[10]; g < guideStart_[11]; ++g) {
+                const size_t j = guideMembers_[g] * P;
+                const float diff = std::fabs(rootDist_[j+P-1] - rootDist_[root]);
+                if (diff < best && len(restC_[j] - ring) < 0.75f && restC_[j].z - restC_[j+P-1].z > 2.8f) {
+                    guide = j;
+                    best = diff;
+                }
+            }
+            if (guide == N) continue;
+            V3 path[12];
+            path[0] = restC_[guide] + fix[guide] + (restC_[root] - ring) * 0.04f;
+            bool valid = true;
+            for (size_t j = 1; j < P; ++j) {
+                const size_t i = guide + j, h = root - j;
+                const V3 tangent = (restC_[i] + fix[i]) - (restC_[i-1] + fix[i-1]);
+                const float l = len(tangent);
+                if (!(l > 1e-5f)) { valid = false; break; }
+                path[j] = path[j-1] + tangent * (len(restC_[h] - restC_[h+1]) / l);
+            }
+            if (!valid) continue;
+            for (size_t j = 0; j < P; ++j) fix[root-j] = path[j] - restC_[root-j];
+        }
+    }
+
+    headFix_ = std::move(fix);
+
+    if (earOn) {
+        const auto t1 = std::chrono::steady_clock::now();
+        std::vector<V3> cen;
+        std::vector<uint8_t> vis;
+        fittedRest(cen, vis);
+        std::vector<V3> Qa(N);
+        for (size_t i = 0; i < N; ++i) Qa[i] = toSdf.point(cen[i]);
+        std::vector<uint8_t> raw(N, 0), overC(N, 0);
+        for (size_t s = 0; s < S; ++s) {
+            if (!earGate[s] && EarGate(eg, &Qa[s * P], &vis[s * P], P, graze)) {
+                earGate[s] = 1;
+                ++earStats_.gated;
+                ++earStats_.gatedFit;
+            }
+            if (earGate[s]) EarRaw(eg, &Qa[s * P], P, &raw[s * P], &overC[s * P]);
+        }
+        static const std::vector<V3> kNoOthers;
+        EarIsolate(eg, Qa, S, P, vis.data(), kNoOthers, overC, raw);
+        earHide_.assign(N, 0);
+        for (size_t s = 0; s < S; ++s) {
+            if (!earGate[s]) continue;
+            bool whole = false;
+            EarFinish(&raw[s * P], &vis[s * P], P, &earHide_[s * P], whole, strandReversed(uint32_t(s)));
+            if (graze) earStats_.tapered += EarTaper(eg, &Qa[s * P], &vis[s * P], P, &earHide_[s * P]);
+            EarFinish(&earHide_[s * P], &vis[s * P], P, &earHide_[s * P], whole, strandReversed(uint32_t(s)));
+            uint32_t n = 0;
+            for (size_t j = 0; j < P; ++j) n += earHide_[s * P + j];
+            earStats_.points += n;
+            earStats_.strands += n > 0;
+            earStats_.whole += whole;
+        }
+        earMs += std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t1).count();
+    }
+    earStats_.ms = earMs;
+}
+
+namespace {
+bool invertAffine(const M34& m, M34& out) {
+    M3 inv;
+    if (!invertLinear(m, inv)) return false;
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c) out.m[r][c] = inv.m[r][c];
+    const V3 t = inv.mul(V3{m.m[0][3], m.m[1][3], m.m[2][3]}) * -1.0f;
+    out.m[0][3] = t.x; out.m[1][3] = t.y; out.m[2][3] = t.z;
+    return true;
+}
+inline void turnToReach(const V3& x0, V3& x1, float L, const V3& c, float r, bool inside);
+}
+
+void StrandSim::setHelmetShell(std::shared_ptr<const HelmetShell> shell, const M34& shellToHeadSkin) {
+    const size_t N = size_t(layout_.strands) * layout_.points;
+    M34 inv;
+    if (!shell || !invertAffine(shellToHeadSkin, inv) || restC_.size() != N) { clearHelmetShell(); return; }
+    shell_ = std::move(shell);
+    shellToSkin_ = shellToHeadSkin;
+    skinToShell_ = inv;
+    shellPrevOk_ = false;
+    const std::vector<V3>* d = helmetDeltaTo_.size() == N ? &helmetDeltaTo_ : (helmetDelta_.size() == N ? &helmetDelta_ : nullptr);
+    shellTgt_.assign(N, 0);
+
+    const size_t P = layout_.points;
+    std::vector<uint8_t> refit(N, 0);
+    for (size_t s = 0; s < layout_.strands; ++s) {
+        uint8_t above = 0;
+        for (size_t j = 0; j < P; ++j) {
+            const size_t i = s * P + j;
+            if (helmetHide_.size() == N && helmetHide_[i]) { above = 0; continue; }
+            const V3 q = skinToShell_.point(d ? restC_[i] + (*d)[i] : restC_[i]);
+            HelmetShell::Q sq;
+            if (!shell_->query(q, sq)) { above = 0; continue; }
+            uint8_t side = shell_->entersUnder(sq) ? 1 : 2;
+            if (sq.open && above) side = above;
+            if (side == 1 && sq.open) refit[i] = 1;
+            shellTgt_[i] = side;
+            above = side;
+        }
+    }
+    refitAlongStrands(refit);
+    shellSide_ = shellTgt_;
+    updateKeptShellSides();
+}
+
+void StrandSim::refitAlongStrands(const std::vector<uint8_t>& refit) {
+    constexpr float kRefitIn = 0.325f, kTuckSpan = 0.75f + 1.5f, kExitTurn = 1.05f, kExitSeek = 0.35f, kExitTuck = 0.8f,
+                    kExitFront = 0.342f;
+    constexpr int kExitSpread = 3;
+    const size_t N = size_t(layout_.strands) * layout_.points, P = layout_.points;
+    openRefit_ = exitRefit_ = 0;
+    if (!shell_ || refit.size() != N || !helmetActive_ || helmetDelta_.size() != N || helmetTuck_.size() != N || P > 64) return;
+    const bool easing = helmetDeltaTo_.size() == N && helmetTuckTo_.size() == N && helmetDeltaFrom_.size() == N && helmetTuckFrom_.size() == N;
+    std::vector<V3> dlNew;
+    std::vector<float> tkNew;
+    if (!easing) { dlNew = helmetDelta_; tkNew = helmetTuck_; }
+    std::vector<V3>& dl = easing ? helmetDeltaTo_ : dlNew;
+    std::vector<float>& tk = easing ? helmetTuckTo_ : tkNew;
+    const HelmetShell& sh = *shell_;
+    const HeadSDF* sdf = sdf_.get();
+    auto ceiling = [&](const HelmetShell::Q& q) { return std::min(q.lim, q.out - sh.outClear() - 0.04f); };
+    auto turn = [](const V3& v, const V3& ax, float a) {
+        const float c = std::cos(a), sn = std::sin(a);
+        const V3 x{ax.y * v.z - ax.z * v.y, ax.z * v.x - ax.x * v.z, ax.x * v.y - ax.y * v.x};
+        return v * c + x * sn + ax * (dot(ax, v) * (1.0f - c));
+    };
+    uint32_t n = 0, nx = 0;
+
+    for (size_t s = 0; s < layout_.strands; ++s) {
+        for (size_t j = 1; j + 1 < P; ++j) {
+            const size_t i = s * P + j;
+            if (refit[i] || shellTgt_[i - 1] != 1 || shellTgt_[i + 1] != 1) continue;
+            if (helmetHide_.size() == N && (helmetHide_[i - 1] || helmetHide_[i] || helmetHide_[i + 1])) continue;
+            const float a = len(dl[i - 1]), b = len(dl[i]), c = len(dl[i + 1]);
+            if (!(b * 2.0f < std::min(a, c))) continue;
+            dl[i] = (dl[i - 1] + dl[i + 1]) * 0.5f;
+            tk[i] = std::max(tk[i], 0.5f * (tk[i - 1] + tk[i + 1]));
+            HelmetShell::Q gq;
+            if (sh.query(skinToShell_.point(restC_[i] + dl[i]), gq)) shellTgt_[i] = 1;
+            ++nx;
+        }
+    }
+    for (size_t s = 0; s < layout_.strands; ++s) {
+        int under = 0;
+        bool out = false;
+        V3 prevG{}, prevR{}, prev2G{}, prev2R{}, ax{};
+        float ang = 0.0f;
+        int k = 0;
+        uint8_t prevSide = 0;
+        for (size_t j = 0; j < P; ++j) {
+            const size_t i = s * P + j;
+            if (helmetHide_.size() == N && helmetHide_[i]) { under = 0; out = false; continue; }
+            const V3 R = skinToShell_.point(restC_[i]);
+            V3 G = skinToShell_.point(restC_[i] + dl[i]);
+            HelmetShell::Q sq;
+            const bool covered = sh.query(G, sq);
+            HelmetShell::Q rq;
+            if (refit[i] && sh.query(R, rq) && rq.open && rq.r > 1e-3f) {
+                const float want = std::max(rq.lim - kRefitIn, rq.flr);
+                const V3 g = rq.r > want ? rq.ro + (R - rq.ro) * (want / rq.r) : R;
+                const V3 fitted = shellToSkin_.point(g);
+                if (finite(fitted)) {
+                    dl[i] = fitted - restC_[i];
+                    tk[i] = std::clamp((rq.r - want) / kTuckSpan, 0.0f, 1.0f);
+                    G = g;
+                    ++n;
+                }
+            }
+            if (!out) {
+                const V3 od = G - sh.origin();
+                const bool front = od.y > kExitFront * std::sqrt(od.x * od.x + od.y * od.y);
+                if (covered && shellTgt_[i] == 1) under = std::min(under + 1, 2);
+                else if (covered || !under || !front) under = 0;
+                else {
+                    out = true;
+                    k = 0;
+                    ang = 0.0f;
+
+                    const V3 a = prevR - prev2R, b = prevG - prev2G;
+                    const float la = len(a), lb = len(b);
+                    if (under >= 2 && la > 1e-4f && lb > 1e-4f && len(prevG - prevR) > 0.05f && len(prev2G - prev2R) > 0.05f) {
+                        const V3 an = a * (1.0f / la), bn = b * (1.0f / lb);
+                        const V3 c{an.y * bn.z - an.z * bn.y, an.z * bn.x - an.x * bn.z, an.x * bn.y - an.y * bn.x};
+                        const float cl = len(c);
+                        if (cl > 1e-5f) { ax = c * (1.0f / cl); ang = std::min(std::atan2(cl, dot(an, bn)), kExitTurn); }
+                    }
+                }
+            }
+            if (out) {
+                V3 seg = R - prevR;
+                const float L = len(seg);
+                if (k < kExitSpread) {
+                    if (ang > 1e-4f) seg = turn(seg, ax, ang * (1.0f - float(k) / float(kExitSpread)));
+                } else if (L > 1e-4f) {
+                    const V3 to = R - prevG;
+                    const V3 c{seg.y * to.z - seg.z * to.y, seg.z * to.x - seg.x * to.z, seg.x * to.y - seg.y * to.x};
+                    const float cl = len(c), tl = len(to);
+                    if (cl > 1e-6f && tl > 1e-5f) seg = turn(seg, c * (1.0f / cl), std::min(std::atan2(cl, dot(seg, to)), kExitSeek));
+                }
+                ++k;
+                V3 g = prevG + seg;
+                HelmetShell::Q gq;
+                if (sh.query(g, gq)) {
+                    const uint8_t side = shellTgt_[i] == 1 ? 1 : (prevSide ? prevSide : ((gq.open || sh.entersUnder(gq)) ? 1 : 2));
+                    shellTgt_[i] = side;
+                    const float Lg = len(g - prevG);
+                    for (int round = 0; round < 3 && Lg > 1e-4f && sh.query(g, gq); ++round) {
+                        if (side == 1 ? gq.r <= ceiling(gq) + 1e-4f : gq.r >= gq.out - 1e-4f) break;
+                        turnToReach(prevG, g, Lg, gq.ro, side == 1 ? ceiling(gq) : gq.out, side == 1);
+                    }
+                } else if (shellTgt_[i] != 1) {
+                    shellTgt_[i] = 0;
+                }
+                if (sdf) {
+                    V3 nrm;
+                    if (sdf->distance(g) < 0.03f) {
+                        const float sd = sdf->distanceGrad(g, nrm);
+                        if (std::isfinite(sd) && finite(nrm)) g += nrm * (0.03f - sd);
+                    }
+                    const V3 m = (prevG + g) * 0.5f;
+                    if (sdf->distance(m) < 0.03f) {
+                        const float sd = sdf->distanceGrad(m, nrm);
+                        if (std::isfinite(sd) && finite(nrm)) g += nrm * (2.0f * (0.03f - sd));
+                    }
+                }
+                const V3 fitted = shellToSkin_.point(g);
+                if (finite(fitted)) {
+                    dl[i] = fitted - restC_[i];
+                    tk[i] = std::clamp(len(g - R) / kTuckSpan, 0.0f, kExitTuck);
+                    ++nx;
+                    G = g;
+                }
+            }
+            prev2G = prevG; prev2R = prevR;
+            prevG = G; prevR = R;
+            HelmetShell::Q pq;
+            prevSide = sh.query(G, pq) ? shellTgt_[i] : uint8_t(0);
+        }
+    }
+    openRefit_ = n;
+    exitRefit_ = nx;
+    if (!n && !nx) return;
+    if (!easing) {
+        helmetDeltaFrom_ = helmetDelta_;
+        helmetTuckFrom_ = helmetTuck_;
+        helmetDeltaTo_ = std::move(dlNew);
+        helmetTuckTo_ = std::move(tkNew);
+        helmetEase_ = needReset_ ? 1.0f : 0.0f;
+        easeHelmet(0.0f);
+    }
+    rebuildGuideHelmetTuck();
+}
+
+void StrandSim::updateKeptShellSides() {
+    keptShellSide_.clear();
+    const size_t K = keptRest_.size();
+    if (!shell_ || K == 0) return;
+    const std::vector<V3>* kd = keptHelmetDeltaTo_.size() == K ? &keptHelmetDeltaTo_ : (keptHelmetDelta_.size() == K ? &keptHelmetDelta_ : nullptr);
+    keptShellSide_.assign(K, 0);
+    for (size_t k = 0; k < K; ++k) {
+        if (keptHelmetHide_.size() == K && keptHelmetHide_[k]) continue;
+        const V3 q = skinToShell_.point(kd ? keptRest_[k] + (*kd)[k] : keptRest_[k]);
+        HelmetShell::Q sq;
+        if (shell_->query(q, sq)) keptShellSide_[k] = shell_->entersUnder(sq) ? 1 : 2;
+    }
+}
+
+void StrandSim::clearHelmetShell() {
+    shell_.reset();
+    shellPrevOk_ = false;
+    shellTgt_.clear();
+    shellSide_.clear();
+    keptShellSide_.clear();
+}
+
+void StrandSim::easeHelmet(float dt) {
+    if (!helmetActive_ || helmetDeltaTo_.empty()) return;
+    const size_t N = helmetDeltaTo_.size();
+    if (helmetDeltaFrom_.size() != N || helmetTuckFrom_.size() != N || helmetTuckTo_.size() != N) return;
+
+    helmetEase_ = std::min(helmetEase_ + std::max(dt, 0.0f) / (helmetWanted_ ? 0.3f : 0.6f), 1.0f);
+    const float e = helmetEase_ * helmetEase_ * (3.0f - 2.0f * helmetEase_);
+    helmetDelta_.resize(N);
+    helmetTuck_.resize(N);
+    for (size_t i = 0; i < N; ++i) {
+        helmetDelta_[i] = helmetDeltaFrom_[i] + (helmetDeltaTo_[i] - helmetDeltaFrom_[i]) * e;
+        helmetTuck_[i] = helmetTuckFrom_[i] + (helmetTuckTo_[i] - helmetTuckFrom_[i]) * e;
+    }
+    const size_t K = keptHelmetDeltaTo_.size();
+    if (K > 0 && keptHelmetDeltaFrom_.size() == K && keptHelmetTuckFrom_.size() == K && keptHelmetTuckTo_.size() == K) {
+        keptHelmetDelta_.resize(K);
+        keptHelmetTuck_.resize(K);
+        for (size_t k = 0; k < K; ++k) {
+            keptHelmetDelta_[k] = keptHelmetDeltaFrom_[k] + (keptHelmetDeltaTo_[k] - keptHelmetDeltaFrom_[k]) * e;
+            keptHelmetTuck_[k] = keptHelmetTuckFrom_[k] + (keptHelmetTuckTo_[k] - keptHelmetTuckFrom_[k]) * e;
+        }
+    }
+    if (helmetEase_ >= 1.0f) {
+        helmetDeltaFrom_.clear(); helmetTuckFrom_.clear();
+        keptHelmetDeltaFrom_.clear(); keptHelmetTuckFrom_.clear();
+        if (!helmetWanted_) {
+            if (!keptHelmetDelta_.empty()) keptRestore_ = 1;
+            helmetActive_ = false;
+            helmetDelta_.clear(); helmetTuck_.clear(); helmetHide_.clear(); gHelmetTuck_.clear();
+            helmetDeltaTo_.clear(); helmetTuckTo_.clear();
+            keptHelmetDelta_.clear(); keptHelmetTuck_.clear(); keptHelmetHide_.clear();
+            keptHelmetDeltaTo_.clear(); keptHelmetTuckTo_.clear();
+            keptShellSide_.clear();
+            return;
+        }
+        helmetDeltaTo_.clear(); helmetTuckTo_.clear();
+        keptHelmetDeltaTo_.clear(); keptHelmetTuckTo_.clear();
+    }
+    rebuildGuideHelmetTuck();
+}
+
+bool StrandSim::setCards(const std::vector<uint16_t>& strandCard, uint32_t cards, std::string& err) {
+    const size_t S = layout_.strands, P = layout_.points;
+    if (strandCard.size() != S) { err = "card list has " + std::to_string(strandCard.size()) + " strands, the hair " + std::to_string(S); return false; }
+    if (cards == 0 || cards > 4096) { err = "bad card count"; return false; }
+    std::vector<uint32_t> cnt(cards, 0);
+    for (uint16_t c : strandCard) {
+        if (c >= cards) { err = "card id out of range"; return false; }
+        ++cnt[c];
+    }
+
+    std::vector<int32_t> g(cards, -1);
+    uint32_t G = 0;
+    for (uint32_t c = 0; c < cards; ++c) if (cnt[c]) g[c] = int32_t(G++);
+    guideStart_.assign(G + 1, 0);
+    for (uint32_t c = 0; c < cards; ++c) if (g[c] >= 0) guideStart_[size_t(g[c]) + 1] = cnt[c];
+    for (size_t k = 1; k <= G; ++k) guideStart_[k] += guideStart_[k - 1];
+    guideMembers_.assign(S, 0);
+    std::vector<uint32_t> fill(guideStart_.begin(), guideStart_.end() - 1);
+    strandGuide_.assign(S, {});
+    for (size_t s = 0; s < S; ++s) {
+        const int32_t gg = g[strandCard[s]];
+        strandGuide_[s].root = int16_t(gg);
+        guideMembers_[fill[size_t(gg)]++] = uint32_t(s);
+    }
+
+    if (sdf_) headFixFor_ = nullptr;
+    fillSupport_.assign(S - std::min(S, size_t(layout_.cardStrands)), {});
+    for (size_t s = layout_.cardStrands; s < S; ++s) {
+        const size_t b = s * P;
+        if (!layout_.cardStrands || P < 4 || fragHide_.size() != S * P || reversed_.size() != S) break;
+        if (fragHide_[b] || reversed_[s]) continue;
+        const PointSkin& sk = skin_[b];
+        float head = 0;
+        for (int k = 0; k < 4; ++k)
+            if (sk.bone[k] == headBone_) head += sk.w[k];
+        if (head > 0.995f) continue;
+
+        if (head < 0.50f) {
+            float pin = 0;
+            for (int k = 0; k < 4; ++k)
+                if (skin_[b + 1].bone[k] == headBone_) pin += skin_[b + 1].w[k];
+            if (pin > 0.90f) continue;
+        }
+        const V3 root = restC_[b];
+        const uint32_t gg = uint32_t(strandGuide_[s].root);
+        float best = 0.42f * 0.42f;
+        FillSupport support;
+        for (uint32_t k = guideStart_[gg]; k < guideStart_[gg + 1]; ++k) {
+            const size_t strand = guideMembers_[k];
+            if (strand >= layout_.cardStrands || reversed_[strand]) continue;
+            const size_t first = strand * P;
+            const V3 d = root - restC_[first];
+            if (dot(d, d) < 0.65f * 0.65f) { support = {}; break; }
+            for (size_t j = 1; j + 1 < P; ++j) {
+                const size_t i = first + j;
+                const V3 v = restC_[i + 1] - restC_[i], u = root - restC_[i];
+                const float vv = dot(v, v);
+                if (fragHide_[i] || fragHide_[i + 1] || !(vv > 1e-6f)) continue;
+                const float t = std::clamp(dot(u, v) / vv, 0.0f, 1.0f);
+                const V3 e = u - v * t;
+                const float d2 = dot(e, e);
+                if (!(d2 < best)) continue;
+                const V3 w0 = rest_[2*i] - rest_[2*i+1], w1 = rest_[2*i+2] - rest_[2*i+3];
+                if (!(dot(w0,w0) > 1e-12f && dot(w1,w1) > 1e-12f)) continue;
+                float common = 0;
+                for (int h = 0; h < 4; ++h) {
+                    if (sk.w[h] <= 0) continue;
+                    float weight = 0;
+                    for (int m = 0; m < 4; ++m) {
+                        if (skin_[i].bone[m] == sk.bone[h]) weight += (1.0f - t) * skin_[i].w[m];
+                        if (skin_[i+1].bone[m] == sk.bone[h]) weight += t * skin_[i+1].w[m];
+                    }
+                    common += std::min(weight, sk.w[h]);
+                }
+                if (common < 0.95f) continue;
+                support = {int32_t(i), t};
+                best = d2;
+            }
+        }
+        fillSupport_[s - layout_.cardStrands] = support;
+    }
+
+    struct Tie {
+        uint32_t signature;
+        uint16_t strands, primary, child, card, start, parent, peer, segment;
+    };
+    static constexpr Tie ties[] = {
+        {0x2396fa51u, 2708, 2438, 2628, 19, 0, 1905, 19, 9},
+        {0x26ca7c85u, 2708, 2438, 2649, 20, 0, 2373, 20, 6},
+        {0xfe22d219u, 2705, 2435, 2443, 15, 0, 582, 0, 3},
+        {0x08cd90a4u, 2705, 2435, 2674, 15, 0, 378, 15, 3},
+        {0xf2ba7d31u, 2662, 2396, 2655, 18, 0, 1909, 27, 5},
+        {0xa5a77b40u, 2689, 2421, 2654, 23, 0, 315, 23, 3},
+        {0x9534a300u, 2689, 2421, 2654, 23, 0, 50, 23, 2},
+        {0x48571afdu, 2689, 2421, 2654, 23, 0, 315, 23, 2},
+        {0x1564493eu, 2669, 2403, 2511, 34, 0, 45, 21, 3},
+        {0x445129a7u, 2708, 2438, 2517, 14, 0, 1454, 14, 5},
+        {0x74a27142u, 2708, 2438, 1001, 20, 0, 293, 47, 3},
+        {0x70e63eddu, 2687, 2419, 2455, 22, 1, 2054, 22, 6},
+        {0x7de79817u, 2669, 2403, 2585, 70, 1, 2200, 70, 6},
+        {0x0923c7e9u, 2669, 2403, 2408, 6, 0, 1683, 6, 0},
+        {0xa25d2415u, 2669, 2403, 2456, 69, 0, 1845, 69, 4},
+        {0xc9fafe8cu, 2669, 2403, 2563, 28, 1, 49, 28, 4},
+        {0xc6d95ac6u, 2669, 2403, 2609, 39, 0, 472, 39, 7},
+        {0xc294b41eu, 2662, 2396, 2446, 61, 1, 1364, 61, 1},
+        {0xce22bf51u, 2669, 2403, 2581, 25, 0, 312, 25, 3},
+        {0x67e90f75u, 2669, 2403, 2644, 43, 0, 739, 43, 7},
+        {0x7740a5abu, 2708, 2438, 2446, 13, 2, 1577, 13, 3},
+        {0x0eef89a7u, 2708, 2438, 819, 20, 0, 2221, 20, 2},
+        {0x2a40c075u, 2708, 2438, 2682, 18, 0, 2087, 18, 4},
+        {0xdc503747u, 2669, 2403, 2656, 44, 0, 403, 44, 0},
+        {0x200e0e36u, 2708, 2438, 2698, 11, 0, 211, 11, 5},
+        {0x1f4c2209u, 2708, 2438, 2513, 7, 0, 1451, 7, 5},
+        {0x2e545bd4u, 2708, 2438, 2698, 11, 0, 1047, 11, 4},
+    };
+    auto signature = [&](size_t a, size_t b, size_t c) {
+        uint32_t sig = 2166136261u;
+        for (size_t k : {a, b, c}) {
+            const V3& p = restC_[k];
+            for (float x : {p.x, p.y, p.z}) {
+                uint32_t word;
+                std::memcpy(&word, &x, sizeof(word));
+                sig = (sig ^ word) * 16777619u;
+            }
+        }
+        return sig;
+    };
+
+    if (S == 2688 && P == 12 && layout_.cardStrands == 2420 && cards == 51 &&
+        strandCard[2442] == 45 && fragHide_.size() == S * P && restC_.size() == S * P) {
+        constexpr size_t root = 2442 * 12;
+        const auto sig = signature(root, root + 4, root + 11);
+        if ((layout_.cap == 532 && sig == 0x8fb0e661u) || (layout_.cap == 487 && sig == 0x17820f8du)) {
+            std::fill_n(fragHide_.begin() + root, P, uint8_t(1));
+
+            for (size_t s = 0; s < layout_.cardStrands; ++s) {
+                const auto id = strandCard[s];
+                strandGuide_[s].fringe = id <= 3 || (id >= 8 && id <= 13);
+            }
+        }
+    }
+    for (const auto& r : ties) {
+        if (P != 12 || S != r.strands || layout_.cardStrands != r.primary || fragHide_.size() != S * P ||
+            r.child >= S || r.parent >= r.primary || r.start >= P || r.segment + 1u >= P ||
+            strandCard[r.child] != r.card || strandCard[r.parent] != r.peer) continue;
+        const size_t root = r.child * P, i = r.parent * P + r.segment;
+        if (signature(root, root + P - 1, i) != r.signature || fragHide_[root + r.start]) continue;
+        const size_t base = S - fillSupport_.size();
+
+        if (r.child < base) fillSupport_.insert(fillSupport_.begin(), base - r.child, FillSupport{});
+        fillSupport_[r.child - (S - fillSupport_.size())] = {int32_t(i), 0.0f, false, uint8_t(r.start + 1)};
+    }
+
+    if (P == 12 && S == 2708 && layout_.cardStrands == 2438 && restC_.size() == S * P) {
+        struct Sweep { uint32_t signature; uint16_t strand, card, adjacent; uint8_t first, count; };
+        static constexpr Sweep sweeps[] = {
+            {0x0dac999bu, 563, 14, 27, 4, 8},
+            {0xb80a3d39u, 1245, 11, 17, 5, 7},
+            {0xb64904b2u, 368, 17, 5, 3, 9},
+            {0x10d81ca4u, 1287, 4, 3, 3, 9},
+            {0x6a884fafu, 2348, 17, 5, 5, 1},
+            {0xf4ab3f01u, 2323, 30, 37, 5, 7},
+            {0x98743725u, 2387, 37, 23, 5, 7},
+        };
+        for (const auto& r : sweeps) {
+            if (r.strand >= layout_.cardStrands || strandCard[r.strand] != r.card ||
+                r.adjacent >= g.size() || g[r.adjacent] < 0 || r.first + r.count > P) continue;
+            const size_t b = r.strand * P;
+            if (signature(b, b + P / 3, b + P - 1) != r.signature) continue;
+            auto& ref = strandGuide_[r.strand];
+            ref.adjacent = int16_t(g[r.adjacent]);
+            ref.first = r.first;
+            ref.count = r.count;
+        }
+    }
+    const size_t GP = size_t(G) * P;
+    gT_.assign(GP, {}); gTPrev_.assign(GP, {}); gTPrev2_.assign(GP, {}); gAcc_.assign(GP, {});
+    gD_.assign(GP, {}); gDPrev_.assign(GP, {}); gX_.assign(GP, {}); gSegB_.assign(GP, {}); gSegS_.assign(GP, {});
+    gTFrom_.assign(GP, {});
+    gDrape_.assign(GP, {});
+    gRestDown_.assign(G, 0.0f);
+    gHangState_.assign(G, 0.0f);
+    for (size_t gg = 0; gg < G; ++gg) {
+        const uint32_t a = guideStart_[gg], e = guideStart_[gg + 1];
+        if (e <= a) continue;
+        V3 r0{}, r1{};
+        for (uint32_t k = a; k < e; ++k) {
+            const size_t sb = size_t(guideMembers_[k]) * P;
+            r0 += restC_[sb];
+            r1 += restC_[sb + P - 1];
+        }
+        const float inv = 1.0f / float(e - a);
+        const V3 rc = (r1 - r0) * inv;
+        const float rl = len(rc);
+        gRestDown_[gg] = rl > 1e-4f ? std::clamp(dot(rc * (1.0f / rl), V3{0, 0, -1}), 0.0f, 1.0f) : 0.0f;
+    }
+    stats_.guides = G;
+    computeMobility(mobB_, bendB_);
+    rebuildGuideHelmetTuck();
+    needReset_ = true;
+    return true;
+}
+
+float StrandSim::freedom(uint32_t s, uint32_t j, const Params& p) const {
+    const float u = float(j) / float(layout_.points - 1);
+    float r = p.freedomTip * std::pow(u, p.freedomGamma);
+    if (s >= layout_.cardStrands) r *= p.fillFreedomScale;
+    if (s < mob_.size()) r *= mob_[s];
+    if (s < waterK_.size()) r *= 1.0f + (std::clamp(p.waterFreedom, 1.0f, 10.0f) - 1.0f) * waterK_[s];
+    return r * (1.0f + std::max(p.flyawayFreedom, 0.0f) * looseness(s, p));
+}
+
+float StrandSim::looseness(uint32_t s, const Params& p) const {
+    const float share = std::clamp(p.flyaway, 0.0f, 0.5f);
+    if (share <= 0 || s >= edgeRank_.size()) return 0.0f;
+    const float loose = std::clamp((edgeRank_[s] - (1.0f - share)) / share, 0.0f, 1.0f);
+
+    constexpr float kSweepLoose = 0.15f;
+    if (loose <= kSweepLoose || s >= strandGuide_.size() || strandGuide_[s].root < 0) return loose;
+    const size_t g = size_t(strandGuide_[s].root);
+    if (g + 1 >= guideStart_.size() || guideStart_[g + 1] - guideStart_[g] < 6) return loose;
+    const size_t P = layout_.points, b = size_t(s) * P;
+    const V3& root = restC_[b];
+    const V3& arc = restC_[b + P / 3];
+
+    const bool fitted = helmetActive_;
+    if (root.z < 8.0f || root.y < (fitted ? 1.0f : 0.0f) || std::fabs(root.x) > (fitted ? 3.0f : 3.5f) ||
+        std::fabs(arc.x - root.x) < (fitted ? 4.0f : 3.0f) || root.z - arc.z > (fitted ? 3.5f : 4.75f) ||
+        root.z - restC_[b + P - 1].z < (fitted ? 6.0f : 5.0f)) return loose;
+    const PointSkin& sk = skin_[b + P / 3];
+    for (int k = 0; k < 4; ++k)
+        if (sk.bone[k] == headBone_ && sk.w[k] >= 0.8f) return kSweepLoose;
+    return loose;
+}
+
+void StrandSim::step(const std::vector<M34>& mats, float dt, const Params& p, const FrameInput& in) {
+    plan_ = StepPlan{};
+    stepCols_ = in.colliders;
+    aheadK_ = 0.0f;
+    if (mats.size() <= headBone_) return;
+    if (!std::isfinite(dt) || dt <= 0) return;
+
+    {
+        const float fd = std::min(dt, 0.1f);
+        const float a = 1.0f - std::exp(-dt / 0.3f);
+        fixAvgDt_ = fixAvgDt_ > 0.0f ? fixAvgDt_ + (fd - fixAvgDt_) * a : fd;
+        fixDevDt_ += (std::fabs(fd - fixAvgDt_) - fixDevDt_) * a;
+        fixDts_[fixDtI_] = fd;
+        fixDtI_ = (fixDtI_ + 1) % kFixDtRing;
+        fixDtN_ = std::min(fixDtN_ + 1, kFixDtRing);
+    }
+    const float base = p.fixedStep;
+    if (!(base >= 1.0f / 480.0f && base <= 0.1f)) {
+        fixHave_ = false;
+        fixStepCols_ = 0;
+        plan_.mode = StepPlan::kFrame;
+        plan_.dt = dt;
+        stepFrame(mats, dt, p, in);
+        return;
+    }
+    {
+        static constexpr float kLevels[] = {2.0f, 5.0f / 3.0f, 1.5f, 4.0f / 3.0f, 1.2f, 1.0f, 5.0f / 6.0f, 2.0f / 3.0f, 0.5f};
+        constexpr int kN = int(sizeof(kLevels) / sizeof(kLevels[0]));
+        float s[kFixDtRing];
+        const int n = std::max(fixDtN_, 1);
+        std::copy(fixDts_, fixDts_ + n, s);
+        std::nth_element(s, s + n / 5, s + n);
+        const float shortDt = s[n / 5];
+        auto fits = [&](int l, float slack) { return base * kLevels[l] <= shortDt * slack; };
+        int want = kN - 1;
+        for (int l = 0; l < kN; ++l)
+            if (fits(l, 1.02f)) { want = l; break; }
+        if (fixLevel_ < 0 || fixLevel_ >= kN) { fixLevel_ = want; fixUpWait_ = 0.0f; }
+        else if (want > fixLevel_) { fixLevel_ = want; fixUpWait_ = 0.0f; }
+        else if (want < fixLevel_ && fits(fixLevel_ - 1, 0.95f)) {
+            fixUpWait_ += dt;
+            if (fixUpWait_ >= 1.0f) { --fixLevel_; fixUpWait_ = 0.0f; }
+        } else {
+            fixUpWait_ = 0.0f;
+        }
+        fixH_ = base * kLevels[fixLevel_];
+    }
+    const float H = fixH_;
+    const V3 hc = mats[headBone_].point(headCentreSkin_);
+    bool restart = needReset_ || !fixHave_ || fixFromMats_.size() != mats.size();
+    if (!restart) {
+        const V3 hp = fixFromMats_[headBone_].point(headCentreSkin_);
+        restart = !(len(hc - hp) <= p.teleportDistance);
+    }
+    auto takeFrame = [&](float frameDt) {
+        fixLag_ = 0.0f;
+        fixElapsed_ = 0.0f;
+        fixStale_ = 0;
+        fixFromMats_ = mats;
+        if (in.colliders) fixFromCols_ = *in.colliders; else fixFromCols_.clear();
+        fixStepCols_ = 1;
+        fixHave_ = true;
+        plan_.mode = StepPlan::kFrame;
+        plan_.dt = frameDt;
+        Params q = p;
+        q.holdRepeatedPoses = false;
+        stepFrame(mats, frameDt, q, in);
+    };
+    if (restart) { takeFrame(dt); return; }
+
+    auto keepCols = [&]() {
+        const std::vector<Capsule>* kept = fixStepCols_ == 1 ? &fixFromCols_ : (fixStepCols_ == 2 ? &fixCols_ : nullptr);
+        if (kept && !kept->empty() && in.colliders) stepCols_ = kept;
+    };
+
+    if (p.holdRepeatedPoses) {
+        bool same = true;
+        for (size_t b = 0; b < mats.size() && same; ++b)
+            for (int r = 0; r < 3 && same; ++r)
+                for (int k = 0; k < 4; ++k)
+                    if (std::fabs(mats[b].m[r][k] - fixFromMats_[b].m[r][k]) > 1e-6f) { same = false; break; }
+        if (same) {
+            if (++fixStale_ <= 2) {
+                fixElapsed_ = std::min(fixElapsed_ + dt, 0.25f);
+                ++stats_.repeatedPoses;
+
+                aheadK_ = H > 0.0f ? std::clamp(fixLag_ / H, 0.0f, 1.0f) : 0.0f;
+                keepCols();
+                return;
+            }
+        } else {
+            fixStale_ = 0;
+        }
+    }
+    fixElapsed_ += dt;
+    const float span = fixLag_ + fixElapsed_;
+    constexpr int kMaxSub = 8;
+    if (span > std::min(float(kMaxSub) * H, 0.25f) + 1e-4f) {
+        takeFrame(std::min(fixElapsed_, 0.25f));
+        return;
+    }
+    const int k = int(std::floor(span / H + 1e-3f));
+    if (k <= 0) {
+        aheadK_ = std::clamp(span / H, 0.0f, 1.0f);
+        keepCols();
+        return;
+    }
+    float lag = span - float(k) * H;
+    if (lag < 1e-5f) lag = 0.0f;
+    const float f = std::clamp(1.0f - lag / std::max(fixElapsed_, 1e-6f), 0.0f, 1.0f);
+
+    Params q = p;
+    q.holdRepeatedPoses = false;
+    q.maxDt = H * 1.001f;
+    q.minDt = std::min(q.minDt, H);
+    plan_.mode = StepPlan::kFixed;
+    plan_.k = k;
+    plan_.h = H;
+    plan_.f = f;
+    plan_.dt = float(k) * H;
+    plan_.span = fixElapsed_;
+
+    feelAhead_ = (hc - fixFromMats_[headBone_].point(headCentreSkin_)) * (1.0f / std::max(fixElapsed_, 1e-4f));
+    feelAheadOn_ = finite(feelAhead_);
+    const std::vector<Capsule>* now = in.colliders;
+    const bool colsSame = now && fixFromCols_.size() == now->size();
+    fixMats_.resize(mats.size());
+    for (int i = 1; i <= k; ++i) {
+        const float fi = i == k ? f : std::clamp((float(i) * H - fixLag_) / std::max(fixElapsed_, 1e-6f), 0.0f, 1.0f);
+        for (size_t bn = 0; bn < mats.size(); ++bn) fixMats_[bn] = lerpPose(fixFromMats_[bn], mats[bn], fi);
+        FrameInput vin = in;
+        if (now) {
+            fixCols_.resize(now->size());
+            for (size_t c = 0; c < now->size(); ++c) {
+                const Capsule& c1 = (*now)[c];
+                const bool match = colsSame && fixFromCols_[c].flags == c1.flags && len(fixFromCols_[c].a - c1.a) < 30.0f;
+                fixCols_[c] = match ? lerpCapsule(fixFromCols_[c], c1, fi) : c1;
+            }
+            vin.colliders = &fixCols_;
+            stepCols_ = &fixCols_;
+        }
+        stepFrame(fixMats_, H, q, vin);
+    }
+    feelAheadOn_ = false;
+    fixStepCols_ = now ? 2 : 0;
+    fixFromMats_ = mats;
+    if (in.colliders) fixFromCols_ = *in.colliders; else fixFromCols_.clear();
+    fixElapsed_ = 0.0f;
+    fixLag_ = lag;
+
+    aheadK_ = H > 0.0f ? std::clamp(lag / H, 0.0f, 1.0f) : 0.0f;
+}
+
+void StrandSim::stepFrame(const std::vector<M34>& mats, float dt, const Params& p, const FrameInput& in) {
+    const size_t S = layout_.strands;
+    if (mats.size() <= headBone_) return;
+    if (!std::isfinite(dt) || dt <= 0) return;
+
+    if (p.holdRepeatedPoses && !needReset_ && lastMats_.size() == mats.size()) {
+        bool same = true;
+        for (size_t b = 0; b < mats.size() && same; ++b)
+            for (int r = 0; r < 3 && same; ++r)
+                for (int k = 0; k < 4; ++k)
+                    if (std::fabs(mats[b].m[r][k] - lastMats_[b].m[r][k]) > 1e-6f) { same = false; break; }
+        if (same) {
+            ++staleRun_;
+            if (staleRun_ <= 2) {
+                pendingDt_ = std::min(pendingDt_ + dt, 0.25f);
+                ++stats_.repeatedPoses;
+                return;
+            }
+
+        } else {
+            staleRun_ = 0;
+        }
+    }
+    const float dtAll = dt + pendingDt_;
+    dt = std::min(dtAll, 0.25f);
+    pendingDt_ = 0;
+    lastMats_ = mats;
+    if (keptRestore_) --keptRestore_;
+    easeHelmet(needReset_ ? 1.0f : dt);
+
+    if (headFixFor_ != sdf_.get() || (sdf_ && headFix_.size() != restC_.size()) || earRuleFor_ != p.earRule ||
+        earOverFor_ != p.earOverHide) {
+        const bool had = headFixPoints_ > 0;
+        buildHeadFix(p.earRule, p.earOverHide);
+        headFixFor_ = sdf_.get();
+        earRuleFor_ = p.earRule;
+        earOverFor_ = p.earOverHide;
+        headFixK_ = (needReset_ || had) ? 1.0f : 0.0f;
+    }
+    headFixK_ = std::min(1.0f, headFixK_ + std::max(dt, 0.0f) / 0.5f);
+
+    const V3 hc = mats[headBone_].point(headCentreSkin_);
+    const bool teleport = !needReset_ && len(hc - headCentre_) > p.teleportDistance;
+    if (teleport) ++stats_.resets;
+    const bool reset = needReset_ || teleport;
+    headCentrePrev_ = reset ? hc : headCentre_;
+    headCentre_ = hc;
+
+    V3 feltTravel = hc - headCentrePrev_;
+    feelRigid_ = V3{};
+    if (reset) {
+        feel_.reset();
+        travelSmooth_.reset();
+        travelSmoothZ_.reset();
+    } else {
+        const V3 travel = feltTravel;
+
+        const V3 f = feel_.take(travel, dtAll, feelAheadOn_ ? &feelAhead_ : nullptr);
+        const V3 lv = travelSmooth_.take(V3{f.x, f.y, 0.0f}, dtAll, 0.06f);
+        const V3 up = travelSmoothZ_.take(V3{0.0f, 0.0f, f.z}, dtAll);
+        feltTravel = V3{lv.x, lv.y, up.z};
+        feelRigid_ = travel - feltTravel;
+    }
+
+    {
+        const V3 v = reset ? V3{} : feltTravel * (1.0f / std::max(dt, 1e-4f));
+        const float a = reset ? 1.0f : 1.0f - std::exp(-std::min(dt, 0.25f) / 0.05f);
+        if (finite(v)) headVel_ = headVel_ + (v - headVel_) * a;
+        if (!finite(headVel_)) headVel_ = {};
+    }
+
+    const float clamped = std::min(dt, 0.25f);
+    const float nominal = clamped / std::max(p.maxDt, 1e-3f);
+    const int n = reset ? 1 : std::clamp(int(std::ceil(nominal)), 1, 8);
+    const float h = std::max(clamped / float(n), p.minDt);
+
+    if (order_.size() != S) { order_.resize(S); for (size_t i = 0; i < S; ++i) order_[i] = i; }
+    if (tip_.size() != S) { tip_.assign(S, 0); bad_.assign(S, 0); wetCount_.assign(S, 0); }
+    if (tgtClamp_.size() != S) tgtClamp_.assign(S, 0);
+    if (submerged_.size() != S) submerged_.assign(S, 0);
+    if (waterK_.size() != S) waterK_.assign(S, 0.0f);
+    if (handAllow_.size() != S * layout_.points) handAllow_.assign(S * layout_.points, 0.0f);
+    if (bodyAllow_.size() != S * layout_.points) bodyAllow_.assign(S * layout_.points, 0.0f);
+    if (sLo_.size() != S) { sLo_.assign(S, {}); sHi_.assign(S, {}); }
+    if (pushMax_.size() != S * 4) pushMax_.assign(S * 4, 0.0f);
+    if (sdfPushMax_.size() != S) sdfPushMax_.assign(S, 0.0f);
+
+    Ctx c;
+
+    if (!reset && lastSubDt_ > 0 && std::fabs(h - lastSubDt_) > 1e-6f)
+        c.historyScale = std::clamp(h / lastSubDt_, 0.25f, 4.0f);
+    lastSubDt_ = h;
+    const float wet = std::clamp(finite(V3{in.wetness, 0, 0}) ? in.wetness : 0.0f, 0.0f, 1.0f);
+
+    const float grease = std::clamp(std::isfinite(in.grease) ? in.grease : 0.0f, 0.0f, 1.0f);
+    const float look = hs::wet::LookWet(wet, grease);
+    const float calm = 1.0f - std::clamp(p.wetCalmer, 0.0f, 1.0f) * wet;
+    const float calmLock = 1.0f + 0.5f * wet;
+    c.weight = std::clamp(p.weight, 0.0f, 2.0f) * (1.0f + std::max(p.wetHeavier, 0.0f) * wet);
+    c.mess = std::clamp(p.messiness, 0.0f, 1.0f) * calm;
+
+    c.windResp = p.windResponse * calm / (1.0f + 2.0f * std::max(p.wetSag, 0.0f) * wet);
+    c.var = std::clamp(p.variation, 0.0f, 1.0f) * calm;
+    c.damping = std::max(p.damping, 0.0f) * (1.0f + wet);
+    c.wet = wet;
+    c.look = look;
+    wet_ = wet;
+    look_ = look;
+    wetThin_ = std::clamp(p.wetThin, 0.0f, 0.8f) * look;
+    wetCollapse_ = std::clamp(p.wetCollapse, 0.0f, 1.0f) * look;
+
+    wetCurl_ = hs::wet::CurlAmount(p.wetCurl, wet, std::isfinite(in.curl) ? in.curl : 0.0f);
+    wetMess_ = std::clamp(p.wetMess, 0.0f, 3.0f) * wet;
+    wetTwist_ = std::clamp(p.wetTwist, 0.0f, 3.0f) * look;
+    wetLockC_ = std::clamp(p.wetLockClump, 0.0f, 1.0f) * look;
+
+    if (wetKey_[0] != p.wetHang || wetKey_[1] != p.wetFlatten || wetKey_[2] != p.wetScalpGap || wetMobVersion_ != mobVersion_ ||
+        wetFull_.size() != S * layout_.points) {
+        buildWetShape(p);
+        wetKey_[0] = p.wetHang; wetKey_[1] = p.wetFlatten; wetKey_[2] = p.wetScalpGap;
+        wetMobVersion_ = mobVersion_;
+    }
+    if (wkS_.size() != S) wkS_.assign(S, 0.0f);
+    if (wetEff_.size() != S * layout_.points) wetEff_.assign(S * layout_.points, V3{});
+    const float wq = std::min(wet / 0.7f, 1.0f);
+    float wetK = 1.0f - (1.0f - wq) * (1.0f - wq);
+
+    if (grease > 0.0f) wetK = 1.0f - (1.0f - wetK) * (1.0f - hs::wet::kGreaseLook * grease);
+    const float wkRate = std::min(1.0f, clamped * 2.0f);
+
+    V3 travelWind = headVel_;
+    if (travelWind.z < 0.0f) travelWind.z *= 0.20f;
+    V3 air = (finite(in.wind) ? in.wind : V3{}) - travelWind * std::max(p.moveWind, 0.0f);
+    const float al = len(air);
+    if (al > p.maxAirSpeed && al > 1e-4f) air *= (p.maxAirSpeed / al);
+    c.air = air;
+    stats_.airSpeed = len(air);
+
+    {
+        const float stillShare = std::clamp(p.messStillAir, 0.0f, 1.0f);
+        messRate_ = stillShare + (1.0f - stillShare) * std::clamp(stats_.airSpeed / 60.0f, 0.0f, 1.0f);
+    }
+
+    {
+        const M34& hm = mats[headBone_];
+        V3 cardDown{-hm.m[0][2], -hm.m[1][2], -hm.m[2][2]};
+        const float cl = len(cardDown);
+        if (cl > 1e-6f) {
+            cardDown *= (1.0f / cl);
+            const float downAlign = dot(cardDown, V3{0, 0, -1});
+            const float tiltRaw = std::clamp((0.965f - downAlign) / 0.965f, 0.0f, 1.0f);
+            c.tiltS = tiltRaw * tiltRaw * (3.0f - 2.0f * tiltRaw);
+            c.tiltGravW = std::clamp(std::max(p.guideWeight, p.weight), 0.0f, 1.5f);
+            if (c.weight > 0) c.gravAcc = (V3{0, 0, -1} - cardDown) * (686.0f * c.weight);
+            const float gw = std::clamp(p.guideWeight, 0.0f, 2.0f) * (1.0f + std::max(p.wetHeavier, 0.0f) * wet);
+            if (gw > 0) c.guideGrav = (V3{0, 0, -1} - cardDown) * (686.0f * gw);
+
+            const float sag = std::clamp(p.wetSag, 0.0f, 2.0f) * wet;
+            c.wetSag = V3{0, 0, -686.0f * sag};
+            c.guideWetSag = c.wetSag * 0.3f;
+            if (p.buoyancy > 0) c.floatAcc = (V3{0, 0, 1} - cardDown) * (686.0f * std::clamp(p.buoyancy, 0.0f, 2.0f));
+        }
+    }
+
+    cols_.clear();
+    if (in.colliders) {
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const Capsule& cap : *in.colliders) {
+                if (((cap.flags & (kColHand | kColExternal)) != 0) != (pass == 0)) continue;
+                if (!finite(cap.a) || !finite(cap.b) || !(cap.r > 0) || !std::isfinite(cap.r)) continue;
+                Ctx::Col col{cap, (cap.a + cap.b) * 0.5f, 0, {}, {}};
+                const float reach = len(cap.b - cap.a) * 0.5f + cap.r + p.colliderMargin;
+                col.reach2 = reach * reach;
+                const float g = cap.r + p.colliderMargin;
+                col.lo = {std::min(cap.a.x, cap.b.x) - g, std::min(cap.a.y, cap.b.y) - g, std::min(cap.a.z, cap.b.z) - g};
+                col.hi = {std::max(cap.a.x, cap.b.x) + g, std::max(cap.a.y, cap.b.y) + g, std::max(cap.a.z, cap.b.z) + g};
+                cols_.push_back(col);
+            }
+        }
+    }
+    planes_.clear();
+    if (in.planes) {
+        for (const Plane& pl : *in.planes) {
+            if (!finite(pl.p) || !finite(pl.n) || !(pl.radius > 0.0f)) continue;
+            const float nl = len(pl.n);
+            if (nl < 1e-4f) continue;
+            planes_.push_back({pl.p, pl.n * (1.0f / nl), pl.radius});
+        }
+    }
+    c.planes = planes_.empty() ? nullptr : &planes_;
+    c.waterZ = std::isfinite(in.waterZ) ? in.waterZ : -1e30f;
+    c.kick = reset ? V3{} : pendingKick_ * std::max(p.impulseScale, 0.0f);
+    pendingKick_ = {};
+    if (dot(c.kick, c.kick) > 0.0f) { lastKick_ = c.kick; ++kickSerial_; }
+
+    c.sdf = nullptr;
+    if (sdf_ && p.headSDF && headBone_ < mats.size()) {
+        const M34 W = mats[headBone_] * sdfToSkin_;
+        M34 W0 = (reset || !sdfPrevOk_) ? W : sdfWPrev_;
+        if (!reset && sdfPrevOk_) { W0.m[0][3] += feelRigid_.x; W0.m[1][3] += feelRigid_.y; W0.m[2][3] += feelRigid_.z; }
+        bool ok = finite(V3{W.m[0][3], W.m[1][3], W.m[2][3]});
+        for (int k = 1; k <= n && ok; ++k) {
+            const float a = float(k) / float(n);
+            M34 Wk;
+            for (int r = 0; r < 3; ++r)
+                for (int q = 0; q < 4; ++q) Wk.m[r][q] = W0.m[r][q] + (W.m[r][q] - W0.m[r][q]) * a;
+            M3 inv;
+            if (!invertLinear(Wk, inv)) { ok = false; break; }
+            SdfFrame& f = sdfSub_[k - 1];
+            for (int r = 0; r < 3; ++r)
+                for (int q = 0; q < 3; ++q) { f.toSdf.m[r][q] = inv.m[r][q]; f.nrm.m[r][q] = inv.m[q][r]; }
+            const V3 nt = inv.mul(V3{Wk.m[0][3], Wk.m[1][3], Wk.m[2][3]}) * -1.0f;
+            f.toSdf.m[0][3] = nt.x; f.toSdf.m[1][3] = nt.y; f.toSdf.m[2][3] = nt.z;
+            const float det = Wk.m[0][0] * (Wk.m[1][1] * Wk.m[2][2] - Wk.m[1][2] * Wk.m[2][1]) -
+                              Wk.m[0][1] * (Wk.m[1][0] * Wk.m[2][2] - Wk.m[1][2] * Wk.m[2][0]) +
+                              Wk.m[0][2] * (Wk.m[1][0] * Wk.m[2][1] - Wk.m[1][1] * Wk.m[2][0]);
+            f.scale = std::cbrt(std::fabs(det));
+            const V3 glo = sdf_->lo(), ghi = sdf_->hi();
+            f.lo = {1e30f, 1e30f, 1e30f};
+            f.hi = {-1e30f, -1e30f, -1e30f};
+            for (int cnr = 0; cnr < 8; ++cnr) {
+                const V3 w = Wk.point({(cnr & 1) ? ghi.x : glo.x, (cnr & 2) ? ghi.y : glo.y, (cnr & 4) ? ghi.z : glo.z});
+                f.lo = {std::min(f.lo.x, w.x), std::min(f.lo.y, w.y), std::min(f.lo.z, w.z)};
+                f.hi = {std::max(f.hi.x, w.x), std::max(f.hi.y, w.y), std::max(f.hi.z, w.z)};
+            }
+            ok = std::isfinite(f.scale) && f.scale > 1e-3f && finite(f.lo) && finite(f.hi);
+        }
+        if (ok) {
+            c.sdf = sdfSub_;
+            c.sdfMargin = std::clamp(p.colliderMargin, 0.0f, std::max(std::min(sdf_->pad(), sdf_->band()) - 0.5f, 0.0f));
+        }
+        sdfWPrev_ = W;
+        sdfPrevOk_ = ok;
+        sdfLastN_ = ok ? n : 0;
+    } else {
+        sdfPrevOk_ = false;
+        sdfLastN_ = 0;
+    }
+
+    c.shell = nullptr;
+    if (shell_ && headBone_ < mats.size() && shellSide_.size() == S * layout_.points) {
+        const M34 W = mats[headBone_] * shellToSkin_;
+        M34 W0 = (reset || !shellPrevOk_) ? W : shellWPrev_;
+        if (!reset && shellPrevOk_) { W0.m[0][3] += feelRigid_.x; W0.m[1][3] += feelRigid_.y; W0.m[2][3] += feelRigid_.z; }
+        bool ok = finite(V3{W.m[0][3], W.m[1][3], W.m[2][3]});
+        for (int k = 1; k <= n && ok; ++k) {
+            const float a = float(k) / float(n);
+            ShellFrame& f = shellSub_[k - 1];
+            for (int r = 0; r < 3; ++r)
+                for (int q = 0; q < 4; ++q) f.fromHead.m[r][q] = W0.m[r][q] + (W.m[r][q] - W0.m[r][q]) * a;
+            ok = invertAffine(f.fromHead, f.toHead);
+        }
+        if (ok) c.shell = shellSub_;
+        shellWPrev_ = W;
+        shellPrevOk_ = ok;
+        if (shellPushMax_.size() != S) { shellPushMax_.assign(S, 0.0f); shellMovedN_.assign(S, 0u); shellUs_.assign(S, 0.0f); }
+    } else {
+        shellPrevOk_ = false;
+    }
+
+    using clk = std::chrono::steady_clock;
+    auto msSince = [](clk::time_point a) { return std::chrono::duration<float, std::milli>(clk::now() - a).count(); };
+    const auto tSetup = clk::now();
+
+    if (!wispSeed_.empty()) {
+        const size_t P = layout_.points;
+        std::fill(wispMean_.begin(), wispMean_.end(), V3{});
+        for (size_t s = 0; s < layout_.cardStrands; ++s) {
+            const int32_t w = wisp_[s];
+            if (w < 0) continue;
+            for (size_t j = 0; j < P; ++j) wispMean_[size_t(w) * P + j] += o_[s * P + j];
+        }
+        for (size_t w = 0; w < wispSeed_.size(); ++w)
+            if (wispCount_[w]) for (size_t j = 0; j < P; ++j) wispMean_[w * P + j] *= 1.0f / float(wispCount_[w]);
+    }
+    stats_.wisps = uint32_t(wispSeed_.size());
+
+    if (!lockSeed_.empty()) {
+        const size_t P = layout_.points;
+        std::fill(lockMean_.begin(), lockMean_.end(), V3{});
+        for (size_t s = 0; s < layout_.cardStrands; ++s) {
+            const int32_t l = lock_[s];
+            if (l < 0) continue;
+            for (size_t j = 0; j < P; ++j) lockMean_[size_t(l) * P + j] += o_[s * P + j];
+        }
+        const float lc = std::min(std::clamp(p.lockClumping, 0.0f, 1.0f) * calmLock, 1.0f);
+        const float lv = std::clamp(p.lockVariation, 0.0f, 1.0f);
+        for (size_t l = 0; l < lockSeed_.size(); ++l) {
+            if (lockCount_[l]) for (size_t j = 0; j < P; ++j) lockMean_[l * P + j] *= 1.0f / float(lockCount_[l]);
+            const Noise& q = noise_[lockSeed_[l]];
+            const double ph = 6.283185307 * std::max(p.lockSpeed, 0.0f) * q.f[1] * time_ + q.ph[1];
+            float sw = 0.5f + 0.5f * float(std::sin(ph));
+            sw = sw * sw * (3.0f - 2.0f * sw);
+            lockCoh_[l] = lc * (1.0f - lv + lv * sw);
+        }
+    }
+    stats_.locks = uint32_t(lockSeed_.size());
+
+    {
+        float f = 0;
+        if (p.fadeAmount > 0 && in.cameraDist > 0 && p.fadeEnd > p.fadeStart)
+            f = std::clamp((in.cameraDist - p.fadeStart) / (p.fadeEnd - p.fadeStart), 0.0f, 1.0f);
+        drawScale_ = 1.0f - std::clamp(p.fadeAmount, 0.0f, 1.0f) * f;
+
+        if (in.tailBundle && !helmetActive_) tieCuts_ = std::atomic_load(&tailTrim_);
+        else tieCuts_.reset();
+        stats_.drawScale = drawScale_;
+    }
+    c.turb = std::clamp(p.windTurbulence, 0.0f, 1.0f);
+    c.damp = std::exp(-c.damping * h);
+    c.accBlend = p.accSmoothing > 1e-4f ? 1.0f - std::exp(-h / p.accSmoothing) : 1.0f;
+    c.waterDamp = 1.0f - std::exp(-std::max(p.waterDrag, 0.0f) * h);
+    c.wavesF = 1.0f - std::pow(1.0f - 0.35f * std::clamp(p.keepWaves, 0.0f, 1.0f), h * 60.0f);
+    parallelWrite_ = p.parallel;
+
+    if (rBase_.size() != S * layout_.points || rKey_[0] != p.freedomTip || rKey_[1] != p.freedomGamma ||
+        rKey_[2] != p.fillFreedomScale || rKey_[3] != p.flyaway || rKey_[4] != p.flyawayFreedom || rMobVersion_ != mobVersion_) {
+        const size_t P = layout_.points;
+        rBase_.resize(S * P);
+        rMax_ = 0.0f;
+        for (size_t s = 0; s < S; ++s)
+            for (size_t j = 0; j < P; ++j) { rBase_[s * P + j] = freedom(uint32_t(s), uint32_t(j), p); rMax_ = std::max(rMax_, rBase_[s * P + j]); }
+        if (!std::isfinite(rMax_)) rMax_ = 0.0f;
+        rKey_[0] = p.freedomTip; rKey_[1] = p.freedomGamma; rKey_[2] = p.fillFreedomScale;
+        rKey_[3] = p.flyaway; rKey_[4] = p.flyawayFreedom;
+        rMobVersion_ = mobVersion_;
+    }
+
+    waveVals_.resize(S * 7);
+    const double tmFrame = time_ + double(h) * n;
+    const double msFrame = messClock_ + double(h) * n * messRate_;
+    const float gsF = p.gustSpeed, msF = p.messSpeed;
+    static constexpr float kFreqMul[7] = {1.0f, 1.9f, 1.3f, 0.9f, 1.0f, 1.0f, 0.7f};
+    static constexpr int kNoiseK[7] = {0, 1, 2, 3, 4, 5, 0};
+
+    const float headSc = len(V3{mats[headBone_].m[0][0], mats[headBone_].m[1][0], mats[headBone_].m[2][0]});
+    if (arc_.span > 0) stepTieArc(mats[headBone_], air, in, clamped, reset);
+    M34 headTarget = M34::zero();
+    headTarget.addScaled(mats[headBone_], 1.0f);
+    M3 headInv;
+    if (!invertLinear(headTarget, headInv)) headInv = M3{};
+    auto boneTargets = [&](size_t s) {
+        const size_t P = layout_.points;
+        const bool tied = arc_.active && followsTie(s);
+        float wk = 0.0f;
+        if (!wetFull_.empty()) {
+            const float target = (s < submerged_.size() && submerged_[s]) ? 0.0f : wetK;
+            float& ws = wkS_[s];
+            ws = reset ? target : ws + (target - ws) * wkRate;
+            wk = ws;
+        }
+
+        M34 mRoot;
+        for (size_t j = 0; j < P; ++j) {
+            const size_t i = s * P + j;
+            M34 m;
+            if (j < headRows_[s]) {
+                m = headTarget;
+                inv_[i] = headInv;
+            } else {
+                m = M34::zero();
+                const PointSkin& sk = skin_[i];
+                float wsum = 0;
+                const size_t nm = mats.size();
+                for (int k = 0; k < 4; ++k) {
+                    const float w = sk.w[k];
+                    if (w <= 0 || sk.bone[k] >= nm) continue;
+                    const float* src = &mats[sk.bone[k]].m[0][0];
+                    float* dst = &m.m[0][0];
+                    for (int e = 0; e < 12; ++e) dst[e] += src[e] * w;
+                    wsum += w;
+                }
+                if (wsum < 1e-4f) m = mats[headBone_];
+                if (!invertLinear(m, inv_[i])) inv_[i] = M3{};
+            }
+            if (j == 0) mRoot = m;
+            V3 rp = restC_[i] + headFixAt(i);
+            if (helmetActive_) rp += helmetDelta_[i];
+            V3 tb = m.point(rp);
+            const float wkk = wk > 1e-4f ? wk * (helmetActive_ ? (1.0f - helmetTuck_[i]) : 1.0f) : 0.0f;
+            if (wkk > 1e-4f) {
+                const V3 tw = mRoot.point(rp + wetFull_[i]);
+                const V3 dW = (tw - tb) * wkk;
+                tb += dW;
+                wetEff_[i] = inv_[i].mul(dW);
+            } else if (!wetEff_.empty()) {
+                wetEff_[i] = {};
+            }
+            if (tied) {
+                V3 shift;
+                if (arc_.highBand) {
+                    const V3 q = restC_[i] - restC_[s*P];
+                    const float d = dot(q, arc_.axis), e = dot(q, arc_.side);
+                    shift = arc_.axis * ((arc_.cs-1)*d - arc_.sn*e) +
+                            arc_.side * ((arc_.cs-1)*e + arc_.sn*d);
+                } else shift = arc_.offset(arc_.shortBraid ? rp : restC_[i]);
+                tb += V3{m.m[0][0]*shift.x + m.m[0][1]*shift.y + m.m[0][2]*shift.z,
+                         m.m[1][0]*shift.x + m.m[1][1]*shift.y + m.m[1][2]*shift.z,
+                         m.m[2][0]*shift.x + m.m[2][1]*shift.y + m.m[2][2]*shift.z};
+                wetEff_[i] += shift;
+            }
+            tBone_[i] = tb;
+        }
+
+        if (s < strandGuide_.size() && strandGuide_[s].fringe && !helmetActive_ &&
+            headSc > 1e-4f && !wetEff_.empty()) {
+            const auto& head = mats[headBone_];
+            const size_t tip = (s + 1) * P - 1;
+            const float dist = len(tBone_[tip] - head.point(restC_[tip] + headFixAt(tip))) / headSc;
+            if (dist > 1.25f) {
+                const float excess = dist - 1.25f;
+                const float k = (excess / (1.25f + excess)) * (excess / dist);
+                for (size_t i = s * P + 1; i <= tip; ++i) {
+                    const V3 rest = restC_[i] + headFixAt(i);
+                    const V3 goal = head.point(wk > 1e-4f ? rest + wetFull_[i] * wk : rest);
+                    const V3 shift = (goal - tBone_[i]) * k;
+                    wetEff_[i] += inv_[i].mul(shift);
+                    tBone_[i] += shift;
+                }
+            }
+        }
+
+        uint32_t nClamp = 0;
+        if (P <= 64 && headSc > 1e-4f && !wetEff_.empty()) {
+            for (size_t j = 1; j < P; ++j) {
+                const size_t i = s * P + j;
+
+                const float rs = len(restC_[i] - restC_[i - 1]) * headSc;
+                const float Lr = std::max(rs * 1.15f, rs + 0.06f);
+                const V3 e = tBone_[i] - tBone_[i - 1];
+                const float el = len(e);
+                if (!(el > Lr) || Lr < 1e-5f) continue;
+                const V3 t2 = tBone_[i - 1] + e * (Lr / el);
+                wetEff_[i] += inv_[i].mul(t2 - tBone_[i]);
+                tBone_[i] = t2;
+                ++nClamp;
+            }
+        }
+        tgtClamp_[s] = nClamp;
+
+        {
+            V3 lo = tBone_[s * P], hi = lo;
+            if (!reset && finite(sLo_[s]) && finite(sHi_[s])) { lo = {std::min(lo.x, sLo_[s].x), std::min(lo.y, sLo_[s].y), std::min(lo.z, sLo_[s].z)};
+                                                                hi = {std::max(hi.x, sHi_[s].x), std::max(hi.y, sHi_[s].y), std::max(hi.z, sHi_[s].z)}; }
+            for (size_t j = 1; j < P; ++j) {
+                const V3& q = tBone_[s * P + j];
+                lo = {std::min(lo.x, q.x), std::min(lo.y, q.y), std::min(lo.z, q.z)};
+                hi = {std::max(hi.x, q.x), std::max(hi.y, q.y), std::max(hi.z, q.z)};
+            }
+            sLo_[s] = lo;
+            sHi_[s] = hi;
+        }
+        const Noise& q = noise_[s];
+        for (int w = 0; w < 7; ++w) {
+            const double cyc = double((w < 4 ? gsF : msF) * kFreqMul[w] * q.f[kNoiseK[w]]) * (w < 4 ? tmFrame : msFrame);
+            const float fr = float(cyc - std::floor(cyc));
+            waveVals_[s * 7 + w] = std::sin(6.2831853f * fr + q.ph[kNoiseK[w]]);
+        }
+    };
+    const auto tBones = clk::now();
+    stats_.msSetup = std::chrono::duration<float, std::milli>(tBones - tSetup).count();
+    if (p.parallel) std::for_each(std::execution::par, order_.begin(), order_.end(), boneTargets);
+    else std::for_each(order_.begin(), order_.end(), boneTargets);
+
+    if (!cols_.empty() && S > 0) {
+        V3 lo = sLo_[0], hi = sHi_[0];
+        for (size_t s = 1; s < S; ++s) {
+            lo = {std::min(lo.x, sLo_[s].x), std::min(lo.y, sLo_[s].y), std::min(lo.z, sLo_[s].z)};
+            hi = {std::max(hi.x, sHi_[s].x), std::max(hi.y, sHi_[s].y), std::max(hi.z, sHi_[s].z)};
+        }
+        const float pad = 4.0f + rMax_ + len(c.kick) * clamped;
+        lo -= V3{pad, pad, pad};
+        hi += V3{pad, pad, pad};
+        size_t k = 0;
+        for (const Ctx::Col& col : cols_) {
+            if (col.lo.x > hi.x || col.hi.x < lo.x || col.lo.y > hi.y || col.hi.y < lo.y || col.lo.z > hi.z || col.hi.z < lo.z) continue;
+            cols_[k++] = col;
+        }
+        cols_.resize(k);
+    }
+    c.cols = cols_.empty() ? nullptr : &cols_;
+    stats_.msBones = msSince(tBones);
+    const auto tGuides = clk::now();
+    stepGuides(n, h, reset, p, c);
+    stats_.msGuides = msSince(tGuides);
+    const auto tStrands = clk::now();
+
+    if (probeEvery_) probe_.assign(((S + probeEvery_ - 1) / probeEvery_) * layout_.points, SdfProbePoint{});
+    auto body = [&](size_t s) { strandFrame(s, mats, n, h, reset, p, c); };
+
+    const bool lod = p.strandStride > 1 && !helmetActive_ && !c.shell && !probeEvery_ && !wisp_.empty();
+    if (lod && (leadStride_ != p.strandStride || leadMobVersion_ != mobVersion_ || lead_.size() != S)) {
+        followEase_ = (leadStride_ != 0 || stepped_) && !reset ? 0.3f : 0.0f;
+        buildLeads(p.strandStride);
+    }
+    const std::vector<size_t>& solved = lod ? leadOrder_ : order_;
+    if (p.parallel) std::for_each(std::execution::par, solved.begin(), solved.end(), body);
+    else std::for_each(solved.begin(), solved.end(), body);
+    stats_.followers = lod ? uint32_t(followOrder_.size()) : 0u;
+    if (lod && !followOrder_.empty()) {
+        const float ease = followEase_ > 0.0f ? 1.0f - std::exp(-clamped / 0.08f) : 1.0f;
+        auto follow = [&](size_t s) { followFrame(s, n, reset, ease, p); };
+        if (p.parallel) std::for_each(std::execution::par, followOrder_.begin(), followOrder_.end(), follow);
+        else std::for_each(followOrder_.begin(), followOrder_.end(), follow);
+        followEase_ = std::max(followEase_ - clamped, 0.0f);
+    }
+    if (!lod) leadStride_ = 0;
+    stepped_ = true;
+
+    stats_.msStrands = msSince(tStrands);
+    stats_.msStep = msSince(tSetup);
+    if (probeEvery_) { probeEvery_ = 0; probeReady_ = true; }
+    float maxTip = 0;
+    size_t atBound = 0, wetPts = 0;
+    uint32_t tClamp = 0;
+    const float Rtip = p.freedomTip;
+    for (size_t s = 0; s < S; ++s) {
+        maxTip = std::max(maxTip, tip_[s]);
+        tClamp += s < tgtClamp_.size() ? tgtClamp_[s] : 0;
+        const float R = s < layout_.cardStrands ? Rtip : Rtip * p.fillFreedomScale;
+        if (tip_[s] >= R * 0.98f && R > 0) ++atBound;
+        stats_.nonFinite += bad_[s];
+        wetPts += wetCount_[s];
+    }
+    stats_.maxTipOffset = maxTip;
+    stats_.targetClamped = tClamp;
+    for (int k = 0; k < 4; ++k) {
+        float mx = 0.0f;
+        for (size_t s = 0; s < S; ++s) mx = std::max(mx, pushMax_[s * 4 + k]);
+        stats_.maxPush[k] = std::isfinite(mx) ? mx : 0.0f;
+    }
+    {
+        float mx = 0.0f;
+        for (size_t s = 0; s < S && s < sdfPushMax_.size(); ++s) mx = std::max(mx, sdfPushMax_[s]);
+        stats_.maxPushHeadSdf = std::isfinite(mx) ? mx : 0.0f;
+    }
+    stats_.maxPushShell = 0.0f;
+    stats_.shellMoved = 0;
+    stats_.msShell = 0.0f;
+    if (c.shell && shellPushMax_.size() == S) {
+        float mx = 0.0f, us = 0.0f;
+        uint32_t mv = 0;
+        for (size_t s = 0; s < S; ++s) { mx = std::max(mx, shellPushMax_[s]); mv += shellMovedN_[s]; us += shellUs_[s]; }
+        stats_.maxPushShell = std::isfinite(mx) ? mx : 0.0f;
+        stats_.shellMoved = mv;
+        stats_.msShell = us * 1e-3f;
+    }
+    stats_.atBound = S ? float(atBound) / float(S) : 0;
+    stats_.underwater = S ? float(wetPts) / float(S * layout_.points) : 0;
+    needReset_ = false;
+    time_ += double(h) * n;
+    messClock_ += double(h) * n * messRate_;
+}
+
+namespace {
+inline V3 capAxisPoint(const Capsule& cap, const V3& x) {
+    const V3 ab = cap.b - cap.a;
+    const float L2 = dot(ab, ab);
+    const float t = L2 > 1e-8f ? std::clamp(dot(x - cap.a, ab) / L2, 0.0f, 1.0f) : 0.0f;
+    return cap.a + ab * t;
+}
+
+template <class C>
+inline bool pushOut(V3& x, const C& col, float margin) {
+    const V3 dm = x - col.mid;
+    if (dot(dm, dm) >= col.reach2) return false;
+    const V3 c = capAxisPoint(col.cap, x);
+    const V3 d = x - c;
+    const float r = col.cap.r + margin;
+    const float dl2 = dot(d, d);
+    if (dl2 >= r * r) return false;
+    const float dl = std::sqrt(dl2);
+    x = dl > 1e-5f ? c + d * (r / dl) : c + V3{0, 0, r};
+    return true;
+}
+
+template <class C>
+inline bool pushOutRel(V3& x, const C& col, float margin, const V3& ref) {
+    const V3 dm = x - col.mid;
+    if (dot(dm, dm) >= col.reach2) return false;
+    const V3 c = capAxisPoint(col.cap, x);
+    const V3 d = x - c;
+    const float dl = len(d);
+    const float need = std::min(col.cap.r + margin, len(ref - capAxisPoint(col.cap, ref)));
+    if (dl >= need) return false;
+    x = dl > 1e-5f ? c + d * (need / dl) : c + V3{0, 0, need};
+    return true;
+}
+
+template <class C>
+inline bool pushOutSide(V3& x, const C& col, float margin, const V3& prev) {
+    const V3 dm = x - col.mid;
+    if (dot(dm, dm) >= col.reach2) return false;
+    const V3 c = capAxisPoint(col.cap, x);
+    const V3 d = x - c;
+    const float r = col.cap.r + margin;
+    const float dl = len(d);
+    if (dl >= r) return false;
+    V3 nrm = dl > 1e-5f ? d * (1.0f / dl) : V3{0, 0, 1};
+    if (dl < 0.35f * r) {
+        const V3 dp = prev - c;
+        const float dpl = len(dp);
+        if (dpl > 1e-4f) {
+            const float w = 1.0f - dl / (0.35f * r);
+            const V3 bl = nrm * (1.0f - w) + dp * (w / dpl);
+            const float bll = len(bl);
+            if (bll > 1e-5f) nrm = bl * (1.0f / bll);
+        }
+    }
+    x = c + nrm * r;
+    return true;
+}
+
+inline void closestSegSeg(const V3& p0, const V3& p1, const V3& q0, const V3& q1, float& s, float& t) {
+    const V3 d1 = p1 - p0, d2 = q1 - q0, r = p0 - q0;
+    const float a = dot(d1, d1), e = dot(d2, d2), f = dot(d2, r);
+    if (a <= 1e-8f && e <= 1e-8f) { s = t = 0.0f; return; }
+    if (a <= 1e-8f) { s = 0.0f; t = std::clamp(f / e, 0.0f, 1.0f); return; }
+    const float c = dot(d1, r);
+    if (e <= 1e-8f) { t = 0.0f; s = std::clamp(-c / a, 0.0f, 1.0f); return; }
+    const float b = dot(d1, d2), den = a * e - b * b;
+    s = den > 1e-8f ? std::clamp((b * f - c * e) / den, 0.0f, 1.0f) : 0.0f;
+    t = (b * s + f) / e;
+    if (t < 0.0f) { t = 0.0f; s = std::clamp(-c / a, 0.0f, 1.0f); }
+    else if (t > 1.0f) { t = 1.0f; s = std::clamp((b - c) / a, 0.0f, 1.0f); }
+}
+
+inline float chordDipCap(float surf) { return std::min(0.25f * surf, 0.045f); }
+
+template <class C>
+inline bool pushSegOut(V3& x0, V3& x1, bool lock0, const C& col, float margin, const V3* x0Prev = nullptr, const V3* x1Prev = nullptr) {
+    const Capsule& cap = col.cap;
+    const V3 m = (x0 + x1) * 0.5f - col.mid;
+    const float half = len(x1 - x0) * 0.5f;
+    const float reach = std::sqrt(col.reach2) + half;
+    if (dot(m, m) >= reach * reach) return false;
+    const float surf = cap.r + margin;
+    const bool bodyCap = !(cap.flags & (kColHand | kColExternal));
+
+    bool endMoved = false;
+    if (bodyCap) {
+        auto endOut = [&](V3& x) {
+            const V3 c = capAxisPoint(cap, x);
+            const V3 d = x - c;
+            const float l = len(d);
+            if (l >= surf - 1e-5f || l < 0.65f * surf) return;
+            x = c + d * (surf / l);
+            endMoved = true;
+        };
+        if (!lock0) endOut(x0);
+        endOut(x1);
+    }
+    float sp = 0, tc = 0;
+    closestSegSeg(x0, x1, cap.a, cap.b, sp, tc);
+    const V3 ps = x0 + (x1 - x0) * sp, pc = cap.a + (cap.b - cap.a) * tc;
+    const V3 dv = ps - pc;
+    const float dl = len(dv);
+    const bool chordOnly = bodyCap && sp > 0.0f && sp < 1.0f &&
+        len(x0 - capAxisPoint(cap, x0)) >= surf - 1e-3f && len(x1 - capAxisPoint(cap, x1)) >= surf - 1e-3f;
+    const float targetR = chordOnly ? (surf - chordDipCap(surf)) : surf;
+    if (dl >= targetR) return endMoved;
+    V3 nrm = dl > 1e-5f ? dv * (1.0f / dl) : V3{0, 0, 1};
+    if (x0Prev && x1Prev && dl < 0.35f * surf) {
+        const V3 psPrev = *x0Prev + (*x1Prev - *x0Prev) * sp;
+        const V3 dp = psPrev - pc;
+        const float dpl = len(dp);
+        if (dpl > 1e-4f) {
+            const float w = 1.0f - dl / (0.35f * surf);
+            V3 b = nrm * (1.0f - w) + (dp * (1.0f / dpl)) * w;
+            const float bl = len(b);
+            if (bl > 1e-5f) nrm = b * (1.0f / bl);
+        }
+    }
+    const float pen = targetR - dl;
+    if (lock0) {
+        if (sp < 1e-3f) return endMoved;
+        x1 += nrm * std::min(pen / std::max(sp, 0.5f), 2.0f * pen);
+        return true;
+    }
+    const float w0 = 1.0f - sp, w1 = sp;
+    const float den = w0 * w0 + w1 * w1;
+    if (den < 1e-4f) return endMoved;
+    const float k = pen / den;
+    x0 += nrm * (k * w0);
+    x1 += nrm * (k * w1);
+    return true;
+}
+
+template <class C>
+inline bool turnSegOut(const V3& x0, V3& x1, float L, const C& col, float margin) {
+    const Capsule& cap = col.cap;
+    const V3 m = (x0 + x1) * 0.5f - col.mid;
+    const float reach = std::sqrt(col.reach2) + L * 0.5f + 0.1f;
+    if (dot(m, m) >= reach * reach) return false;
+    float sp = 0, tc = 0;
+    closestSegSeg(x0, x1, cap.a, cap.b, sp, tc);
+    const V3 pc = cap.a + (cap.b - cap.a) * tc;
+    const float surf = cap.r + margin;
+    const float dip = surf - len(x0 + (x1 - x0) * sp - pc);
+    if (dip <= 0.0f) return false;
+    const bool bodyCap = !(cap.flags & (kColHand | kColExternal));
+    const float capDip = chordDipCap(surf);
+    const float rChord = surf - capDip;
+    const float d0 = len(x0 - capAxisPoint(cap, x0));
+    const bool outside0 = d0 >= surf - 1e-3f;
+    if (bodyCap && dip <= capDip && outside0 && len(x1 - capAxisPoint(cap, x1)) >= surf - 1e-3f) return false;
+    const V3 e0 = pc - x0;
+    const float D = len(e0), sf = surf + (bodyCap ? 1e-3f : 0.01f);
+    if (D <= 1e-4f || L < 1e-5f) return false;
+    const V3 e = e0 * (1.0f / D);
+    const V3 dv = x1 - x0;
+    const float dl = len(dv);
+    const V3 dir = dl > 1e-6f ? dv * (1.0f / dl) : e;
+    V3 u = dir - e * dot(dir, e);
+    float ul = len(u);
+    if (ul < 1e-4f) {
+        u = std::fabs(e.z) < 0.9f ? V3{-e.y, e.x, 0.0f} : V3{0.0f, -e.z, e.y};
+        ul = len(u);
+        if (ul < 1e-6f) return false;
+    }
+    u = u * (1.0f / ul);
+    float cosT;
+    if (bodyCap) {
+        cosT = std::clamp((D * D + L * L - sf * sf) / (2.0f * D * L), 0.0f, 1.0f);
+        if (outside0 && D > rChord && L * L > D * D - rChord * rChord) {
+            const float sinC = rChord / D;
+            const float cosC = std::sqrt(std::max(1.0f - sinC * sinC, 0.0f));
+            cosT = std::min(cosT, cosC);
+        }
+    } else {
+        const float sinC = std::min(sf / D, 1.0f);
+        cosT = (L * L < D * D - sf * sf) ? std::clamp((D * D + L * L - sf * sf) / (2.0f * D * L), -1.0f, 1.0f)
+                                         : std::sqrt(std::max(1.0f - sinC * sinC, 0.0f));
+    }
+    if (dot(dir, e) <= cosT) return false;
+    const float sinT = std::sqrt(std::max(1.0f - cosT * cosT, 0.0f));
+    x1 = x0 + (e * cosT + u * sinT) * L;
+    return true;
+}
+
+inline bool pushPlaneOut(V3& x, const Plane& pl, float margin, const V3* ref = nullptr) {
+    const V3 d = x - pl.p;
+    const float dist = dot(d, pl.n);
+    const float need = ref ? std::min(margin, dot(*ref - pl.p, pl.n)) : margin;
+    if (dist >= need || dist < -18.0f) return false;
+    const V3 tang = d - pl.n * dist;
+    if (dot(tang, tang) > pl.radius * pl.radius) return false;
+    x += pl.n * (need - dist);
+    return true;
+}
+
+inline bool turnPlaneOut(const V3& x0, V3& x1, float L, const Plane& pl, float margin, const V3* ref = nullptr) {
+    const V3 d = x1 - pl.p;
+    const float dist = dot(d, pl.n);
+    const float need = ref ? std::min(margin, dot(*ref - pl.p, pl.n)) : margin;
+    if (dist >= need || dist < -18.0f) return false;
+    const V3 tang = d - pl.n * dist;
+    if (dot(tang, tang) > pl.radius * pl.radius) return false;
+    const float dz = std::clamp(need - dot(x0 - pl.p, pl.n), -L, L);
+    const V3 seg = x1 - x0;
+    V3 hor = seg - pl.n * dot(seg, pl.n);
+    float hl = len(hor);
+    if (hl < 1e-5f) {
+        hor = std::fabs(pl.n.z) < 0.9f ? V3{-pl.n.y, pl.n.x, 0.0f} : V3{0.0f, -pl.n.z, pl.n.y};
+        hl = len(hor);
+        if (hl < 1e-6f) return false;
+    }
+    x1 = x0 + hor * (std::sqrt(std::max(L * L - dz * dz, 0.0f)) / hl) + pl.n * dz;
+    return true;
+}
+
+inline void enforceHeadMargin(V3& x, const V3& target, const V3& hc, float headMargin) {
+    const V3 rx = x - hc;
+    const float rxl = len(rx), rtl = len(target - hc);
+    if (rxl > 1e-4f && rxl < rtl - headMargin) x = hc + rx * ((rtl - headMargin) / rxl);
+}
+
+inline void turnToReach(const V3& x0, V3& x1, float L, const V3& c, float r, bool inside) {
+    const V3 dc = c - x0;
+    const float D = len(dc);
+    const V3 dv = x1 - x0;
+    const float dl = len(dv);
+    if (!(D > 1e-5f) || !(L > 1e-6f) || !(dl > 1e-6f)) {
+        const V3 o = x1 - c;
+        const float ol = len(o);
+        if (ol > 1e-6f && (inside ? ol > r : ol < r)) x1 = c + o * (r / ol);
+        return;
+    }
+    const V3 e = dc * (1.0f / D), dir = dv * (1.0f / dl);
+
+    const float cosT = std::clamp((D * D + L * L - r * r) / (2.0f * D * L), -1.0f, 1.0f);
+    const float cs = dot(dir, e);
+    if (inside ? cs >= cosT : cs <= cosT) return;
+    V3 u = dir - e * cs;
+    float ul = len(u);
+    if (ul < 1e-5f) {
+        u = std::fabs(e.z) < 0.9f ? V3{-e.y, e.x, 0.0f} : V3{0.0f, -e.z, e.y};
+        ul = len(u);
+        if (ul < 1e-6f) return;
+    }
+    u = u * (1.0f / ul);
+    x1 = x0 + (e * cosT + u * std::sqrt(std::max(1.0f - cosT * cosT, 0.0f))) * L;
+}
+
+inline V3 trimOffset(V3 o, float r) {
+    const float ol = len(o);
+    if (ol > r && ol < r + 1e-3f) o *= (r / ol);
+    return o;
+}
+
+constexpr float kGuardTurn = 0.6f;
+
+inline void turnHeadMargin(const V3& x0, V3& x1, float L, const V3& target, const V3& hc, float headMargin) {
+    const float rLim = len(target - hc) - headMargin;
+    if (rLim > 1e-4f && len(x1 - hc) < rLim) turnToReach(x0, x1, L, hc, rLim, false);
+}
+
+struct SdfQ {
+    const HeadSDF* sdf = nullptr;
+    const SdfFrame* f = nullptr;
+    float margin = 0.3f;
+    bool inBox(const V3& x) const {
+        return !(x.x < f->lo.x || x.y < f->lo.y || x.z < f->lo.z || x.x > f->hi.x || x.y > f->hi.y || x.z > f->hi.z);
+    }
+
+    bool dist(const V3& x, float& d) const {
+        if (!inBox(x)) return false;
+        const V3 q = f->toSdf.point(x);
+        if (!sdf->contains(q)) return false;
+        d = sdf->distance(q) * f->scale;
+        return true;
+    }
+
+    bool distNormal(const V3& x, float& d, V3& n) const {
+        if (!inBox(x)) return false;
+        const V3 q = f->toSdf.point(x);
+        if (!sdf->contains(q)) return false;
+        V3 g;
+        d = sdf->distanceGrad(q, g) * f->scale;
+        const V3 w = f->nrm.mul(g);
+        const float wl = len(w);
+        if (!(wl > 1e-6f) || !std::isfinite(d)) return false;
+        n = w * (1.0f / wl);
+        return true;
+    }
+
+    float need(const V3& t, const V3* t2 = nullptr) const {
+        float d = 0.0f;
+        float ref = dist(t, d) ? d : 1e30f;
+        if (t2) ref = dist(*t2, d) ? (d < 0.0f ? d : std::max(ref, d)) : 1e30f;
+        return std::min(margin, ref);
+    }
+};
+
+inline bool sdfPush(const SdfQ& q, V3& x, float need) {
+    bool moved = false;
+    for (int it = 0; it < 2; ++it) {
+        float d = 0.0f;
+        V3 n;
+        if (!q.distNormal(x, d, n) || d >= need - 1e-4f) break;
+        x += n * (need - d);
+        moved = true;
+    }
+    return moved;
+}
+
+constexpr float kSdfTurnStart = 0.005f, kSdfTurnTol = 0.01f;
+constexpr int kSdfPlaneTurns = 4;
+constexpr float kSdfInsideCap = 0.5f;
+inline bool sdfTurn(const SdfQ& q, const V3& x0, V3& x1, float L, float need, bool strandTol = false) {
+    float dStart = 0.0f;
+    V3 n1;
+    if (!(L > 1e-6f) || !q.distNormal(x1, dStart, n1) || dStart >= need - kSdfTurnStart) return false;
+
+    V3 best = x1;
+    float bestD = dStart;
+    auto distOr = [&](const V3& x) { float d = 0.0f; return q.dist(x, d) ? d : 1e30f; };
+
+    V3 y = x1, n = n1;
+    float d = dStart;
+    for (int it = 0; it < kSdfPlaneTurns; ++it) {
+        const V3 seg = y - x0;
+        const float h0 = d - dot(seg, n);
+        const float dz = std::clamp(need - h0, -L, L);
+        V3 hor = seg - n * dot(seg, n);
+        float hl = len(hor);
+        if (hl < 1e-5f) {
+            hor = std::fabs(n.z) < 0.9f ? V3{-n.y, n.x, 0.0f} : V3{0.0f, -n.z, n.y};
+            hl = len(hor);
+            if (hl < 1e-6f) break;
+        }
+        y = x0 + hor * (std::sqrt(std::max(L * L - dz * dz, 0.0f)) / hl) + n * dz;
+        if (!q.distNormal(y, d, n)) {
+            float dy = 0.0f;
+            if (!q.dist(y, dy) || dy >= need - 1e-4f) { x1 = y; return true; }
+            break;
+        }
+        if (d >= need - 1e-4f) { x1 = y; return true; }
+        if (d > bestD) { best = y; bestD = d; }
+    }
+
+    float dPar = -1.0f;
+    if (strandTol && bestD < 0.0f) q.dist(x0, dPar);
+    if (bestD >= need - kSdfTurnTol && (bestD >= 0.0f || (strandTol && dPar >= 0.0f))) {
+        if (bestD > dStart) { x1 = best; return true; }
+        return false;
+    }
+
+    const float cap = need < 0.0f ? std::max(kSdfInsideCap, 4.0f * (need - dStart)) : 1e30f;
+    const V3 seg = x1 - x0;
+    const float sl = len(seg);
+    if (sl > 1e-6f) {
+        const V3 u0 = seg * (1.0f / sl);
+        float d0 = 0.0f;
+        V3 n0 = n1;
+        if (!q.distNormal(x0, d0, n0)) n0 = n1;
+        V3 nm = n0 + n1;
+        const float nml = len(nm);
+        nm = nml > 1e-4f ? nm * (1.0f / nml) : n1;
+        const V3 cand[3] = {n0, n1, nm};
+        float bestT = 2.0f;
+        V3 clearPos{};
+        for (const V3& c : cand) {
+            auto at = [&](float t) {
+                V3 dir = u0 * (1.0f - t) + c * t;
+                const float dl = len(dir);
+                dir = dl > 1e-4f ? dir * (1.0f / dl) : c;
+                return x0 + dir * L;
+            };
+            const V3 e = at(1.0f);
+            const float de = distOr(e);
+            if (de < need) {
+                if (de > bestD && len(e - x1) <= cap) { best = e; bestD = de; }
+                continue;
+            }
+            float lo = 0.0f, hi = 1.0f;
+            V3 cl = e;
+            for (int k = 0; k < 7; ++k) {
+                const float mid = 0.5f * (lo + hi);
+                const V3 xm = at(mid);
+                if (distOr(xm) >= need) { hi = mid; cl = xm; }
+                else lo = mid;
+            }
+            if (hi < bestT) { bestT = hi; clearPos = cl; }
+        }
+        if (bestT <= 1.0f && len(clearPos - x1) <= cap) { x1 = clearPos; return true; }
+    }
+    if (bestD > dStart) { x1 = best; return true; }
+    return false;
+}
+
+inline int pushClassOf(uint8_t flags) { return (flags & kColExternal) ? kPushPartner : ((flags & kColHand) ? kPushHand : kPushBody); }
+template <class ColT>
+inline uint64_t resolveStrand(V3* X, const V3* Xprev, size_t P, const V3* tPos, const V3& hc,
+                              float headMargin, float margin, const ColT* const* cols, size_t nCols,
+                              const Plane* const* planes, size_t nPlanes, uint64_t* handBits, float* push4 = nullptr,
+                              bool headYields = false, const SdfQ* sdfq = nullptr, const V3* tRef2 = nullptr,
+                              float* sdfPt = nullptr) {
+    if (handBits) *handBits = 0;
+    auto notePush = [&](int cls, float d) { if (push4 && d > push4[cls]) push4[cls] = d; };
+    auto noteSdf = [&](size_t j, float d) { notePush(kPushBody, d); if (sdfPt && d > sdfPt[j]) sdfPt[j] = d; };
+    constexpr size_t kMax = 64;
+    if ((nCols == 0 && nPlanes == 0 && !sdfq) || P > kMax || P < 2) return 0;
+    auto overlaps = [](const ColT& col, const V3& lo, const V3& hi) {
+        return !(col.lo.x > hi.x || col.hi.x < lo.x || col.lo.y > hi.y || col.hi.y < lo.y || col.lo.z > hi.z || col.hi.z < lo.z);
+    };
+
+    const ColT* local[kMax];
+    {
+        V3 lo = X[0], hi = X[0];
+        for (size_t j = 1; j < P; ++j) {
+            lo = {std::min(lo.x, X[j].x), std::min(lo.y, X[j].y), std::min(lo.z, X[j].z)};
+            hi = {std::max(hi.x, X[j].x), std::max(hi.y, X[j].y), std::max(hi.z, X[j].z)};
+        }
+        lo -= V3{1.0f, 1.0f, 1.0f};
+        hi += V3{1.0f, 1.0f, 1.0f};
+        size_t m = 0;
+        for (size_t k = 0; k < nCols && m < kMax; ++k)
+            if (overlaps(*cols[k], lo, hi)) local[m++] = cols[k];
+        nCols = m;
+        cols = local;
+    }
+    if (nCols == 0 && nPlanes == 0 && !sdfq) return 0;
+
+    float sdfNeed[kMax];
+    uint64_t sdfHave = 0;
+    auto needOf = [&](size_t j) {
+        if (!((sdfHave >> j) & 1u)) {
+            sdfNeed[j] = tPos ? sdfq->need(tPos[j], tRef2 ? &tRef2[j] : nullptr) : sdfq->margin;
+            sdfHave |= 1ull << j;
+        }
+        return sdfNeed[j];
+    };
+    float segL[kMax], cumL[kMax], skipL[kMax];
+    segL[0] = cumL[0] = 0.0f;
+    for (size_t j = 1; j < P; ++j) {
+        segL[j] = len(X[j] - X[j - 1]);
+        cumL[j] = cumL[j - 1] + segL[j];
+    }
+    for (size_t k = 0; k < nCols; ++k) {
+        const Capsule& cap = cols[k]->cap;
+        const float pen = cap.r + margin - len(X[0] - capAxisPoint(cap, X[0]));
+        skipL[k] = pen > 0.0f ? pen + 0.25f : -1.0f;
+    }
+    auto segBox = [&](size_t j, V3& lo, V3& hi) {
+        lo = {std::min(X[j - 1].x, X[j].x), std::min(X[j - 1].y, X[j].y), std::min(X[j - 1].z, X[j].z)};
+        hi = {std::max(X[j - 1].x, X[j].x), std::max(X[j - 1].y, X[j].y), std::max(X[j - 1].z, X[j].z)};
+    };
+    auto setLength = [&](size_t j) {
+        const V3 d = X[j] - X[j - 1];
+        const float dl = len(d);
+        if (dl > 1e-6f) X[j] = X[j - 1] + d * (segL[j] / dl);
+    };
+    uint64_t pushed = 0, hand = 0;
+    bool moved = false;
+    for (size_t j = 1; j < P; ++j) {
+        V3 lo, hi;
+        segBox(j, lo, hi);
+        for (size_t k = 0; k < nCols; ++k) {
+            const auto& col = *cols[k];
+            if (skipL[k] >= 0.0f && cumL[j - 1] < skipL[k]) continue;
+            if (!overlaps(col, lo, hi)) continue;
+            const V3 a0 = X[j - 1], a1 = X[j];
+            if (!pushSegOut(X[j - 1], X[j], j == 1, col, margin, Xprev ? &Xprev[j - 1] : nullptr, Xprev ? &Xprev[j] : nullptr)) continue;
+            const float m0 = len(X[j - 1] - a0), m1 = len(X[j] - a1);
+            notePush(pushClassOf(col.cap.flags), std::max(m0, m1));
+            const uint64_t bits = ((j > 1 && m0 > 1e-5f) ? (1ull << (j - 1)) : 0ull) | ((m1 > 1e-5f) ? (1ull << j) : 0ull);
+            pushed |= bits;
+            if (col.cap.flags & (kColHand | kColExternal)) hand |= bits;
+            if (bits) moved = true;
+            segBox(j, lo, hi);
+        }
+        for (size_t k = 0; k < nPlanes; ++k) {
+            const V3 a1 = X[j];
+            if (pushPlaneOut(X[j], *planes[k], margin, tPos ? &tPos[j] : nullptr)) { pushed |= 1ull << j; moved = true; notePush(kPushPlane, len(X[j] - a1)); }
+        }
+        float sd = 0.0f;
+        if (sdfq && sdfq->dist(X[j], sd) && sd < sdfq->margin) {
+            const float nd = needOf(j);
+            const V3 a1 = X[j];
+            if (sd < nd - 1e-4f && sdfPush(*sdfq, X[j], nd)) { pushed |= 1ull << j; moved = true; noteSdf(j, len(X[j] - a1)); }
+        }
+    }
+    if (moved) {
+        size_t first = 1;
+        while (first + 1 < P && !((pushed >> first) & 1u)) ++first;
+        const uint64_t handPass1 = headYields ? hand : 0ull;
+        for (size_t j = first; j < P; ++j) {
+            if (tPos && !((handPass1 >> j) & 1u)) enforceHeadMargin(X[j], tPos[j], hc, headMargin);
+            setLength(j);
+
+            for (int round = 0; round < 3; ++round) {
+                V3 lo, hi;
+                segBox(j, lo, hi);
+                bool hit = false;
+                for (size_t k = 0; k < nCols; ++k) {
+                    const auto& col = *cols[k];
+                    if (skipL[k] >= 0.0f && cumL[j - 1] < skipL[k]) continue;
+                    if (!overlaps(col, lo, hi)) continue;
+                    const V3 a1 = X[j];
+                    if (!turnSegOut(X[j - 1], X[j], segL[j], col, margin)) continue;
+                    notePush(pushClassOf(col.cap.flags), len(X[j] - a1));
+                    pushed |= 1ull << j;
+                    if (col.cap.flags & (kColHand | kColExternal)) hand |= 1ull << j;
+                    hit = true;
+                    segBox(j, lo, hi);
+                }
+                for (size_t k = 0; k < nPlanes; ++k) {
+                    const V3 a1 = X[j];
+                    if (turnPlaneOut(X[j - 1], X[j], segL[j], *planes[k], margin, tPos ? &tPos[j] : nullptr)) {
+                        pushed |= 1ull << j; hit = true; notePush(kPushPlane, len(X[j] - a1));
+                    }
+                }
+                float sd = 0.0f;
+                if (sdfq && sdfq->dist(X[j], sd) && sd < sdfq->margin) {
+                    const float nd = needOf(j);
+                    const V3 a1 = X[j];
+                    if (sd < nd - 1e-4f && sdfTurn(*sdfq, X[j - 1], X[j], segL[j], nd, true)) {
+                        pushed |= 1ull << j; hit = true; noteSdf(j, len(X[j] - a1));
+                    }
+                }
+                if (!hit) break;
+            }
+        }
+    }
+    if (handBits) *handBits = hand;
+    return pushed;
+}
+}
+
+uint64_t StrandSim::shellPass(size_t s, V3* X, size_t P, const ShellFrame& f, float& maxMove, uint32_t& moved) {
+    if (!shell_ || P < 2 || P > 64) return 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    const HelmetShell& sh = *shell_;
+    const size_t b = s * P;
+    const bool hideOn = helmetActive_ && helmetHide_.size() == shellSide_.size();
+    V3 Q[64];
+    float segL[64];
+    for (size_t j = 0; j < P; ++j) Q[j] = f.toHead.point(X[j]);
+    segL[0] = 0.0f;
+    for (size_t j = 1; j < P; ++j) segL[j] = len(Q[j] - Q[j - 1]);
+    V3 Q0[64];
+    for (size_t j = 0; j < P; ++j) Q0[j] = Q[j];
+
+    auto ceiling = [&](const HelmetShell::Q& sq) {
+        return std::min(sq.lim, sq.out - sh.outClear() - 0.04f);
+    };
+    bool broke = false;
+    auto settle = [&](const V3& p, V3& q, float L, bool inside) -> float {
+        HelmetShell::Q sq;
+        for (int round = 0; round < 3; ++round) {
+            if (!sh.query(q, sq)) return 1e30f;
+            const float sl = inside ? ceiling(sq) - sq.r : sq.r - sq.out;
+            if (sl >= -1e-4f) return sl;
+            turnToReach(p, q, L, sq.ro, inside ? ceiling(sq) : sq.out, inside);
+        }
+        if (!sh.query(q, sq)) return 1e30f;
+        const V3 d = q - sq.ro;
+        const float dl = len(d);
+        if (dl >= 1e-5f) {
+            if (inside && sq.r > ceiling(sq)) q = sq.ro + d * (ceiling(sq) / dl);
+            else if (!inside && sq.r < sq.out) q = sq.ro + d * (sq.out / dl);
+            if (std::fabs(len(q - p) - L) > 0.02f * L) broke = true;
+        }
+        return 0.0f;
+    };
+    uint64_t bits = 0;
+
+    if (helmetActive_ && helmetDelta_.size() == shellSide_.size()) {
+        for (size_t j = 1; j < P; ++j) {
+            const size_t i = b + j;
+            if ((shellTgt_[i] & 3u) != 1 || segL[j] < 0.45f) continue;
+            const V3 edge = (restC_[i] + helmetDelta_[i]) - (restC_[i - 1] + helmetDelta_[i - 1]);
+            if (segL[j] * segL[j] > 2.1025f * dot(edge, edge)) {
+                segL[j] = std::max(0.44f, 1.45f * len(edge));
+                bits |= 1ull << j;
+            }
+        }
+    }
+
+    auto forward = [&](bool midpoints) -> size_t {
+        size_t lastBroken = 0;
+        float slackPrev = 0.0f, dipPrev = 0.0f;
+        bool edgePrev = true;
+        uint8_t lastSide = 1;
+        for (size_t j = 1; j < P; ++j) {
+            const size_t i = b + j;
+            if (hideOn && helmetHide_[i]) break;
+            V3 q = Q[j];
+            {
+                const V3 e = q - Q[j - 1];
+                const float el = len(e);
+                if (el > 1e-6f && std::fabs(el - segL[j]) > 1e-5f) q = Q[j - 1] + e * (segL[j] / el);
+            }
+            const V3 qDrag = q;
+            uint8_t& side = shellSide_[i];
+            const uint8_t tgt = shellTgt_[i] & 3u;
+            HelmetShell::Q sq{};
+            float slack = 1e30f, dip = 0.0f;
+            bool edge = false;
+            broke = false;
+            if (sh.query(q, sq)) {
+                dip = sq.dip;
+                if (tgt != 0) side = tgt;
+
+                else if (side == 0) side = (lastSide == 1 && sq.r <= sq.out + 0.5f) || sh.entersUnder(sq) ? 1 : 2;
+                lastSide = side;
+                if (side == 1) slack = sq.r > ceiling(sq) ? settle(Q[j - 1], q, segL[j], true) : ceiling(sq) - sq.r;
+                else if (side == 2) slack = sq.r < sq.out ? settle(Q[j - 1], q, segL[j], false) : sq.r - sq.out;
+            } else {
+                side = tgt;
+                if (side == 1) { slack = 0.0f; edge = true; }
+            }
+
+            if (midpoints && side == 1 && (edge || edgePrev || 0.5f * (slack + slackPrev) < std::max(dip, dipPrev) + 0.05f)) {
+                const V3 m = (Q[j - 1] + q) * 0.5f;
+                HelmetShell::Q mq;
+
+                const bool pinned = helmetActive_ && helmetTuck_[i] >= 0.99f && helmetTuck_[i - 1] >= 0.99f;
+                if (sh.query(m, mq) && mq.r > (pinned ? mq.lim : mq.out - sh.outClear() - 0.12f) + 1e-3f) {
+                    V3 mm = m;
+                    turnToReach(Q[j - 1], mm, 0.5f * segL[j], mq.ro, pinned ? mq.lim : mq.out - sh.outClear() - 0.12f, true);
+                    q = Q[j - 1] + (mm - Q[j - 1]) * 2.0f;
+                    slack = settle(Q[j - 1], q, segL[j], true);
+                }
+            }
+
+            if (sdf_ && sdfLastN_ && side != 2 && (!helmetActive_ || helmetTuck_[i] < 0.99f) &&
+                (edge || side == 0 || sq.r + 0.20f < sq.flr || dot(q - Q0[j], q - Q0[j]) > 1.0e-6f) &&
+                sdf_->distance(q) < 0.015f) {
+                V3 normal;
+                const float sd = sdf_->distanceGrad(q, normal);
+                const V3 v = q + normal * std::min(0.24f, 0.03f - sd) - Q[j - 1];
+                const float vl = len(v);
+                if (vl > 1e-5f) {
+                    const V3 corrected = Q[j - 1] + v * (std::clamp(vl, segL[j] - 0.012f, segL[j] + 0.012f) / vl);
+                    HelmetShell::Q query;
+                    const bool covered = sh.query(corrected, query);
+                    if ((!covered || query.r <= ceiling(query)) && sdf_->distance(corrected) > sd) {
+                        q = corrected;
+                        if (covered) { slack = ceiling(query) - query.r; dip = query.dip; }
+                        else { slack = 0.0f; edge = true; }
+                    }
+                }
+            }
+
+            shellTgt_[i] = uint8_t(tgt | ((side == 1 && (edge || slack > 1e20f || (dip > 0.25f && slack < 0.10f))) ? 4u : 0u));
+            slackPrev = side == 1 ? slack : 1e30f;
+            dipPrev = dip;
+            edgePrev = edge;
+            if (len(q - qDrag) > 1e-5f) bits |= 1ull << j;
+            if (broke) lastBroken = j;
+            Q[j] = q;
+        }
+        return lastBroken;
+    };
+
+    size_t brokeAt = forward(true);
+    for (int it = 0; it < 2 && brokeAt > 0; ++it) {
+        for (size_t k = brokeAt - 1; k >= 1; --k) {
+            const V3 e = Q[k] - Q[k + 1];
+            const float el = len(e);
+            if (!(el > segL[k + 1] * 1.001f)) break;
+            Q[k] = Q[k + 1] + e * (segL[k + 1] / el);
+            bits |= 1ull << k;
+        }
+        brokeAt = forward(true);
+    }
+    uint32_t cnt = 0;
+    for (size_t j = 1; j < P; ++j) {
+        if (!(len(Q[j] - Q0[j]) > 1e-5f)) continue;
+        const V3 w = f.fromHead.point(Q[j]);
+        maxMove = std::max(maxMove, len(w - X[j]));
+        X[j] = w;
+        cnt += (bits >> j) & 1u;
+    }
+    moved += cnt;
+    if (s < shellPushMax_.size()) {
+        shellPushMax_[s] = std::max(shellPushMax_[s], maxMove);
+        shellMovedN_[s] += cnt;
+        shellUs_[s] += std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    }
+    return bits;
+}
+
+void StrandSim::stepGuides(int n, float h, bool reset, const Params& p, const Ctx& c) {
+    const size_t G = guideCount(), P = layout_.points;
+    stats_.guidePeak = 0;
+    if (!p.guides || G == 0) return;
+    constexpr size_t kMaxP = 64;
+
+    std::vector<V3> Gnew(G * P);
+    for (size_t g = 0; g < G; ++g) {
+        const uint32_t a = guideStart_[g], e = guideStart_[g + 1];
+        const float inv = e > a ? 1.0f / float(e - a) : 0.0f;
+        for (size_t j = 0; j < P; ++j) {
+            V3 m{};
+            for (uint32_t k = a; k < e; ++k) m += tBone_[size_t(guideMembers_[k]) * P + j];
+            Gnew[g * P + j] = m * inv;
+        }
+    }
+    if (reset || gT_.size() != Gnew.size()) {
+        gT_ = gTPrev_ = gTPrev2_ = gX_ = Gnew;
+        gD_.assign(Gnew.size(), {}); gDPrev_.assign(Gnew.size(), {}); gAcc_.assign(Gnew.size(), {});
+        gSegB_.assign(Gnew.size(), {}); gSegS_.assign(Gnew.size(), {});
+        gDrape_.assign(Gnew.size(), {});
+        gHangState_.assign(G, 0.0f);
+        for (size_t g = 0; g < G; ++g)
+            for (size_t j = 1; j < P; ++j) gSegB_[g * P + j] = gSegS_[g * P + j] = Gnew[g * P + j] - Gnew[g * P + j - 1];
+        return;
+    }
+    gTFrom_ = gT_;
+    if (feelRigid_.x != 0.0f || feelRigid_.y != 0.0f || feelRigid_.z != 0.0f) {
+        for (V3& v : gTFrom_) v += feelRigid_;
+        for (V3& v : gTPrev_) v += feelRigid_;
+        for (V3& v : gTPrev2_) v += feelRigid_;
+        for (V3& v : gX_) v += feelRigid_;
+    }
+    if (gDrape_.size() != Gnew.size()) gDrape_.assign(Gnew.size(), {});
+    const float damp = std::exp(-std::max(p.guideDamping, 0.0f) * h);
+    const float kSpring = std::min(std::max(p.guideStiffness, 0.0f) * h * h, 0.9f);
+    const float inertia = std::clamp(p.guideInertia, 0.0f, 1.0f);
+    const float accBlend = p.accSmoothing > 1e-4f ? 1.0f - std::exp(-h / p.accSmoothing) : 1.0f;
+    const float thetaMax = std::clamp(p.guideBend, 0.0f, 89.0f) * 0.0174532925f;
+    const float shape = std::clamp(p.guideShape, 0.0f, 1.0f);
+    const float windK = c.windResp * std::max(p.guideWind, 0.0f);
+    const float hangRate = reset ? 1.0f : (1.0f - std::exp(-float(n) * h / 0.14f));
+    constexpr float kTau = 6.2831853f;
+    const bool haveHTuck = helmetActive_ && gHelmetTuck_.size() == G * P;
+    float peak = 0;
+    for (size_t g = 0; g < G; ++g) {
+        float bendLimit = thetaMax;
+        if (tieCuts_) {
+            uint32_t joined = 0;
+            for (uint32_t i = guideStart_[g]; i < guideStart_[g + 1]; ++i) {
+                const auto s = guideMembers_[i];
+                joined += s < tieCuts_->size() && (*tieCuts_)[s] < P;
+            }
+            if (joined && joined * 2 >= guideStart_[g + 1] - guideStart_[g])
+                bendLimit = std::min(thetaMax, 5.0f * 0.0174532925f);
+        }
+        const float theta = std::min(bendLimit * gMob_[g] * (1.0f + 0.25f * c.wet), 1.5f);
+        const float shapeF = std::max(shape, 1.0f - gBend_[g]);
+        const Noise& z = noise_[guideMembers_[guideStart_[g]]];
+        const V3* Gn = &Gnew[g * P];
+
+        const float rd = g < gRestDown_.size() ? gRestDown_[g] : 0.0f;
+        const V3 boneCh = Gn[P - 1] - Gn[0];
+        const float bcl = len(boneCh);
+        const float curDown = bcl > 1e-4f ? dot(boneCh * (1.0f / bcl), V3{0, 0, -1}) : 0.0f;
+        const float need = rd > 0.15f ? std::clamp((rd - curDown) / std::max(rd, 0.25f), 0.0f, 1.0f) : 0.0f;
+        const float targetHang = std::min(c.tiltGravW, 1.0f) * gMob_[g] * c.tiltS * need;
+        if (g < gHangState_.size()) gHangState_[g] += (targetHang - gHangState_[g]) * hangRate;
+        const float hang = g < gHangState_.size() ? gHangState_[g] : 0.0f;
+
+        constexpr size_t kMaxGC = 32, kMaxGP = 8;
+        const Ctx::Col* gc[kMaxGC];
+        const Plane* gp[kMaxGP];
+        size_t ngc = 0, ngp = 0;
+        bool gSdf = false;
+        if (c.cols || c.planes || c.sdf) {
+            V3 lo = Gn[0], hi = Gn[0];
+            for (size_t j = 0; j < P; ++j) {
+                for (const V3& q : {Gn[j], gX_[g * P + j]}) {
+                    lo = {std::min(lo.x, q.x), std::min(lo.y, q.y), std::min(lo.z, q.z)};
+                    hi = {std::max(hi.x, q.x), std::max(hi.y, q.y), std::max(hi.z, q.z)};
+                }
+            }
+            lo -= V3{3.0f, 3.0f, 3.0f};
+            hi += V3{3.0f, 3.0f, 3.0f};
+            if (c.cols)
+                for (const Ctx::Col& col : *c.cols) {
+                    if (c.sdf && (col.cap.flags & kColOwnHead)) continue;
+                    if (col.lo.x > hi.x || col.hi.x < lo.x || col.lo.y > hi.y || col.hi.y < lo.y || col.lo.z > hi.z || col.hi.z < lo.z) continue;
+                    if (ngc < kMaxGC) gc[ngc++] = &col;
+                }
+            for (int k = 0; c.sdf && k < n && !gSdf; ++k) {
+                const SdfFrame& f = c.sdf[k];
+                gSdf = !(f.lo.x > hi.x || f.hi.x < lo.x || f.lo.y > hi.y || f.hi.y < lo.y || f.lo.z > hi.z || f.hi.z < lo.z);
+            }
+            if (c.planes) {
+                const V3 mid = (lo + hi) * 0.5f;
+                const float hd = len(hi - lo) * 0.5f;
+                for (const Plane& pl : *c.planes)
+                    if (len(mid - pl.p) <= pl.radius + hd && ngp < kMaxGP) gp[ngp++] = &pl;
+            }
+        }
+
+        V3* Dr = &gDrape_[g * P];
+        Dr[0] = {};
+        if (hang <= 1e-4f) {
+            for (size_t j = 1; j < P; ++j) Dr[j] = {};
+        } else {
+            V3 B[kMaxP];
+            B[0] = Gn[0];
+            V3 prevB = Gn[1] - Gn[0], prevG = prevB;
+            for (size_t j = 1; j < P && j < kMaxP; ++j) {
+                const float freeG = haveHTuck ? (1.0f - gHelmetTuck_[g * P + j]) : 1.0f;
+                const V3 segB = Gn[j] - Gn[j - 1];
+                const float L = len(segB);
+                if (L < 1e-5f) { B[j] = B[j - 1]; Dr[j] = B[j] - Gn[j]; continue; }
+                const V3 bh = segB * (1.0f / L);
+                const V3 baseDir = (j == 1) ? bh : rotateMin(prevB, prevG, bh);
+                const float u = float(j) / float(P - 1);
+                const float sb = std::clamp(0.42f * hang * freeG * (0.25f + 0.75f * u), 0.0f, 0.65f);
+                V3 dir = baseDir * (1.0f - sb) + V3{0.0f, 0.0f, -1.0f} * sb;
+                const float dl = len(dir);
+                dir = dl > 1e-5f ? dir * (1.0f / dl) : baseDir;
+                V3 x = B[j - 1] + dir * L;
+                enforceHeadMargin(x, Gn[j], headCentre_, p.headMargin);
+                for (size_t k = 0; k < ngc; ++k) pushOutRel(x, *gc[k], p.colliderMargin, Gn[j]);
+                for (size_t k = 0; k < ngp; ++k) pushPlaneOut(x, *gp[k], p.colliderMargin, &Gn[j]);
+                const V3 d2 = x - B[j - 1];
+                const float l2 = len(d2);
+                if (l2 > 1e-6f) x = B[j - 1] + d2 * (L / l2);
+                if (gSdf) {
+                    const SdfQ q{sdf_.get(), &c.sdf[n - 1], c.sdfMargin};
+                    sdfTurn(q, B[j - 1], x, L, q.need(Gn[j]));
+                }
+                B[j] = x;
+                Dr[j] = x - Gn[j];
+                prevB = segB;
+                prevG = x - B[j - 1];
+            }
+        }
+        V3 T[kMaxP], Tbase[kMaxP];
+        for (int st = 1; st <= n; ++st) {
+            const float a = float(st) / float(n);
+            for (size_t j = 0; j < P && j < kMaxP; ++j) {
+                T[j] = gTFrom_[g * P + j] + (Gn[j] - gTFrom_[g * P + j]) * a;
+                Tbase[j] = T[j] + Dr[j];
+            }
+            const double tm = time_ + double(h) * st;
+            const float gust = 1.0f + c.turb * 0.5f * float(std::sin(double(kTau) * p.gustSpeed * z.f[0] * tm + z.ph[0]));
+
+            if (theta > 0) {
+                for (size_t j = 1; j < P; ++j) {
+                    const size_t i = g * P + j;
+                    if (st == 1 && c.historyScale != 1.0f) {
+                        const float r = c.historyScale;
+                        gDPrev_[i] = gD_[i] - (gD_[i] - gDPrev_[i]) * r;
+                        gTPrev2_[i] = gTPrev_[i] - (gTPrev_[i] - gTPrev2_[i]) * r;
+                        gAcc_[i] *= r * r;
+                    }
+                    gAcc_[i] += ((T[j] - gTPrev_[i] * 2.0f + gTPrev2_[i]) - gAcc_[i]) * accBlend;
+                    const float freeG = haveHTuck ? (1.0f - gHelmetTuck_[i]) : 1.0f;
+                    const float u = float(j) / float(P - 1);
+                    const V3 vel = (gD_[i] - gDPrev_[i]) * damp;
+                    const V3 force = (c.air * (windK * gust * u) + c.guideGrav * (1.0f - hang) + c.guideWetSag) * (h * h * freeG);
+                    const V3 dNew = gD_[i] + vel - gAcc_[i] * (inertia * freeG) + force - gD_[i] * kSpring;
+                    gDPrev_[i] = gD_[i];
+                    gD_[i] = finite(dNew) ? dNew : V3{};
+                }
+            }
+
+            V3 prev = Tbase[0], X[kMaxP];
+            bool gColMoved[kMaxP]{};
+            gX_[g * P] = Tbase[0];
+            for (size_t j = 1; j < P; ++j) {
+                const size_t i = g * P + j;
+                const V3 segB = Tbase[j] - Tbase[j - 1];
+                const float L = len(segB);
+                const float freeG = haveHTuck ? (1.0f - gHelmetTuck_[i]) : 1.0f;
+                const float thetaJ = theta * freeG;
+                V3 x;
+                if (L < 1e-5f || thetaJ <= 0) {
+                    x = prev + segB;
+                } else {
+                    const V3 bh = segB * (1.0f / L);
+                    V3 dir = (Tbase[j] + gD_[i]) - prev;
+                    const float dl = len(dir);
+                    dir = dl > 1e-6f ? dir * (1.0f / dl) : bh;
+                    const float cs = std::clamp(dot(dir, bh), -1.0f, 1.0f);
+                    if (std::acos(cs) > thetaJ) {
+                        V3 perp = dir - bh * cs;
+                        const float pl = len(perp);
+                        dir = pl > 1e-6f ? bh * std::cos(thetaJ) + perp * (std::sin(thetaJ) / pl) : bh;
+                    }
+                    x = prev + dir * L;
+                    bool moved = false;
+                    for (size_t k = 0; k < ngc; ++k) {
+                        const Ctx::Col& col = *gc[k];
+                        moved |= (col.cap.flags & kColOwnHead) ? pushOutRel(x, col, p.colliderMargin, Tbase[j])
+                                                               : pushOutSide(x, col, p.colliderMargin, gX_[i]);
+                    }
+                    for (size_t k = 0; k < ngp; ++k) moved |= pushPlaneOut(x, *gp[k], p.colliderMargin, &Tbase[j]);
+                    if (moved) {
+                        gColMoved[j] = true;
+                        const V3 d2 = x - prev;
+                        const float l3 = len(d2);
+                        if (l3 > 1e-6f) x = prev + d2 * (L / l3);
+                    }
+                    if (gSdf) {
+                        const SdfQ q{sdf_.get(), &c.sdf[st - 1], c.sdfMargin};
+                        if (sdfTurn(q, prev, x, L, q.need(Tbase[j]))) gColMoved[j] = true;
+                    }
+                }
+                X[j] = x;
+                prev = x;
+            }
+            X[0] = T[0];
+
+            if ((theta > 0 || hang > 1e-4f) && ngc) {
+                for (int pass = 0; pass < 2; ++pass) {
+                    bool moved = false;
+                    for (size_t j = 1; j < P; ++j) {
+                        const V3 lo{std::min(X[j - 1].x, X[j].x), std::min(X[j - 1].y, X[j].y), std::min(X[j - 1].z, X[j].z)};
+                        const V3 hi{std::max(X[j - 1].x, X[j].x), std::max(X[j - 1].y, X[j].y), std::max(X[j - 1].z, X[j].z)};
+                        for (size_t k = 0; k < ngc; ++k) {
+                            const Ctx::Col& col = *gc[k];
+                            if (col.cap.flags & kColOwnHead) continue;
+                            if (col.lo.x > hi.x || col.hi.x < lo.x || col.lo.y > hi.y || col.hi.y < lo.y || col.lo.z > hi.z || col.hi.z < lo.z) continue;
+
+                            if (pushSegOut(X[j - 1], X[j], j == 1, col, p.colliderMargin, &gX_[g * P + j - 1], &gX_[g * P + j])) {
+                                moved = true;
+                                if (j > 1) gColMoved[j - 1] = true;
+                                gColMoved[j] = true;
+                            }
+                        }
+                    }
+                    if (!moved) break;
+                    for (size_t j = 1; j < P; ++j) {
+                        const float L = len(Tbase[j] - Tbase[j - 1]);
+                        const V3 d2 = X[j] - X[j - 1];
+                        const float l3 = len(d2);
+                        if (l3 > 1e-6f) X[j] = X[j - 1] + d2 * (L / l3);
+                    }
+                }
+            }
+
+            if (shapeF > 0 && (theta > 0 || hang > 1e-4f) && P >= 2) {
+                const V3 chordB = T[P - 1] - T[0], chordS = X[P - 1] - X[0];
+                for (size_t j = 1; j < P; ++j) {
+                    const V3 rigid = T[0] + rotateMin(chordB, chordS, T[j] - T[0]);
+                    X[j] = X[j] + (rigid - X[j]) * shapeF;
+                }
+                for (size_t j = 1; j < P; ++j) {
+                    const float L = len(T[j] - T[j - 1]);
+                    const V3 d2 = X[j] - X[j - 1];
+                    const float l3 = len(d2);
+                    if (l3 > 1e-6f) X[j] = X[j - 1] + d2 * (L / l3);
+                }
+            }
+            for (size_t j = 1; j < P; ++j) {
+                const size_t i = g * P + j;
+                const V3 dNew = X[j] - Tbase[j];
+                if (gColMoved[j]) {
+                    const V3 vOld = gD_[i] - gDPrev_[i];
+                    gDPrev_[i] = dNew - vOld * 0.35f;
+                }
+                gD_[i] = dNew;
+                gSegB_[i] = T[j] - T[j - 1];
+                gSegS_[i] = X[j] - X[j - 1];
+                gX_[i] = X[j];
+            }
+            for (size_t j = 0; j < P; ++j) {
+                const size_t i = g * P + j;
+                gTPrev2_[i] = gTPrev_[i];
+                gTPrev_[i] = T[j];
+            }
+        }
+        peak = std::max(peak, len(gX_[g * P + P - 1] - Gn[P - 1]));
+    }
+    gT_ = Gnew;
+    stats_.guidePeak = peak;
+}
+
+void StrandSim::strandFrame(size_t s, const std::vector<M34>& mats, int n, float h, bool reset, const Params& p, const Ctx& c) {
+    const size_t P = layout_.points, b = s * P;
+    constexpr size_t kMaxP = 64;
+    V3 tFrom[kMaxP], tNew[kMaxP], tmp[kMaxP];
+    float R[kMaxP];
+
+    (void)mats;
+
+    auto storeBounds = [&]() {
+        V3 lo = t_[b] + o_[b], hi = lo;
+        for (size_t j = 1; j < P; ++j) {
+            const V3 q = t_[b + j] + o_[b + j];
+            lo = {std::min(lo.x, q.x), std::min(lo.y, q.y), std::min(lo.z, q.z)};
+            hi = {std::max(hi.x, q.x), std::max(hi.y, q.y), std::max(hi.z, q.z)};
+        }
+        sLo_[s] = lo;
+        sHi_[s] = hi;
+    };
+
+    float* push4 = pushMax_.size() == size_t(layout_.strands) * 4 ? &pushMax_[s * 4] : nullptr;
+    if (push4) push4[0] = push4[1] = push4[2] = push4[3] = 0.0f;
+
+    SdfProbePoint* probe = (probeEvery_ && s % probeEvery_ == 0 && (s / probeEvery_ + 1) * P <= probe_.size())
+                               ? &probe_[(s / probeEvery_) * P] : nullptr;
+    if (probe)
+        for (size_t j = 0; j < P; ++j) { probe[j].s = uint32_t(s); probe[j].j = uint32_t(j); }
+    float sdfPt[kMaxP]{};
+    if (s < sdfPushMax_.size()) sdfPushMax_[s] = 0.0f;
+    if (c.shell && s < shellPushMax_.size()) { shellPushMax_[s] = 0.0f; shellMovedN_[s] = 0; shellUs_[s] = 0.0f; }
+
+    const bool onArc = arc_.active && followsTie(s);
+    const StrandGuide guide = (!onArc && p.guides && s < strandGuide_.size() && !gX_.empty()) ? strandGuide_[s] : StrandGuide{};
+    const float looseDry = looseness(uint32_t(s), p);
+    const float loose = looseDry * (1.0f - c.look);
+    const float lf = std::max(p.flyawayFreedom, 0.0f);
+    const float looseR = (1.0f + lf * loose) / (1.0f + lf * looseDry);
+
+    V3 chainPrev = tBone_[b];
+    for (size_t j = 0; j < P; ++j) {
+        const size_t i = b + j;
+        V3 tb = tBone_[i];
+        if (guide.root >= 0 && j > 0) {
+            const size_t g = guide.segment(j) * P + j;
+            const V3 sb = tBone_[i] - tBone_[i - 1];
+            const V3 chain = chainPrev + rotateMin(gSegB_[g], gSegS_[g], sb);
+            chainPrev = chain;
+            const float freeS = helmetActive_ ? (1.0f - helmetTuck_[i]) : 1.0f;
+            tb = tb + (chain - tb) * freeS;
+        }
+        tNew[j] = tb;
+        tFrom[j] = reset ? tNew[j] : t_[i] + feelRigid_;
+
+        R[j] = rBase_[i] * looseR * (1.0f - std::clamp(p.wetTighten, 0.0f, 1.0f) * c.look);
+    }
+
+    const bool subm = tNew[P - 1].z < c.waterZ;
+    if (s < submerged_.size()) submerged_[s] = subm ? 1 : 0;
+    const float wetAir = subm ? 0.0f : c.wet;
+    const float lookAir = subm ? 0.0f : c.look;
+    if (subm) for (size_t j = 0; j < P; ++j) R[j] /= std::max(1.0f - std::clamp(p.wetTighten, 0.0f, 1.0f) * c.look, 0.05f);
+
+    if (s < waterK_.size()) {
+        float& wkw = waterK_[s];
+        const float rate = reset ? 1.0f : 1.0f - std::exp(-float(n) * h / 0.4f);
+        wkw += ((subm ? 1.0f : 0.0f) - wkw) * rate;
+        const float mul = 1.0f + (std::clamp(p.waterFreedom, 1.0f, 10.0f) - 1.0f) * wkw;
+        if (mul > 1.0001f)
+            for (size_t j = 0; j < P; ++j) R[j] *= mul;
+    }
+    if (helmetActive_) {
+        for (size_t j = 0; j < P; ++j) R[j] *= (1.0f - helmetTuck_[b + j]);
+    }
+    if (s < mob_.size() && mob_[s] <= 0.0f) {
+        constexpr size_t kMaxCols = 32;
+        const Ctx::Col* pCols[kMaxCols];
+        size_t nPCols = 0;
+        if (c.cols) {
+            V3 lo = tNew[0], hi = tNew[0];
+            for (size_t j = 1; j < P; ++j) {
+                for (const V3& q : {tNew[j], tNew[j] + o_[b + j]}) {
+                    lo = {std::min(lo.x, q.x), std::min(lo.y, q.y), std::min(lo.z, q.z)};
+                    hi = {std::max(hi.x, q.x), std::max(hi.y, q.y), std::max(hi.z, q.z)};
+                }
+            }
+            lo -= V3{3.0f, 3.0f, 3.0f};
+            hi += V3{3.0f, 3.0f, 3.0f};
+            for (const Ctx::Col& col : *c.cols) {
+                if (!(col.cap.flags & (kColHand | kColExternal))) break;
+                if (col.lo.x > hi.x || col.hi.x < lo.x || col.lo.y > hi.y || col.hi.y < lo.y || col.lo.z > hi.z || col.hi.z < lo.z) continue;
+                if (nPCols < kMaxCols) pCols[nPCols++] = &col;
+            }
+        }
+        V3 X[kMaxP];
+        X[0] = tNew[0];
+        const float decay = reset ? 0.0f : std::exp(-25.0f * h * float(n));
+        for (size_t j = 1; j < P; ++j) X[j] = tNew[j] + (nPCols ? o_[b + j] * decay : V3{});
+        if (nPCols) resolveStrand(X, (const V3*)nullptr, P, tNew, headCentre_, p.headMargin, p.colliderMargin,
+                                  pCols, nPCols, (const Plane* const*)nullptr, 0, nullptr, push4);
+        if (c.shell) {
+            float mv = 0.0f;
+            uint32_t cnt = 0;
+            shellPass(s, X, P, c.shell[n - 1], mv, cnt);
+        }
+        for (size_t j = 0; j < P; ++j) {
+            const size_t i = b + j;
+            t_[i] = tPrev_[i] = tPrev2_[i] = tNew[j];
+            accF_[i] = {};
+            o_[i] = oPrev_[i] = (j == 0 || !finite(X[j])) ? V3{} : (X[j] - tNew[j]);
+            handAllow_[i] = 0.0f;
+            bodyAllow_[i] = 0.0f;
+        }
+        if (probe)
+            for (size_t j = 0; j < P; ++j) { probe[j].x0 = probe[j].x1 = t_[b + j] + o_[b + j]; probe[j].t = probe[j].tb = tNew[j]; probe[j].flags = 4u; }
+        tip_[s] = len(o_[b + P - 1]);
+        bad_[s] = 0; wetCount_[s] = 0;
+        storeBounds();
+        return;
+    }
+
+    if (!reset && (feelRigid_.x != 0.0f || feelRigid_.y != 0.0f || feelRigid_.z != 0.0f))
+        for (size_t j = 0; j < P; ++j) { tPrev_[b + j] += feelRigid_; tPrev2_[b + j] += feelRigid_; }
+
+    constexpr size_t kMaxCols = 64, kMaxPlanes = 16;
+    const Ctx::Col* nearCols[kMaxCols];
+    const Plane* nearPlanes[kMaxPlanes];
+    size_t nNear = 0, nNearP = 0, nNearHand = 0;
+    bool sdfNear = false;
+    if (c.cols || c.planes || c.sdf) {
+        V3 lo = tNew[0], hi = tNew[0];
+        auto grow = [&](const V3& q) {
+            lo = {std::min(lo.x, q.x), std::min(lo.y, q.y), std::min(lo.z, q.z)};
+            hi = {std::max(hi.x, q.x), std::max(hi.y, q.y), std::max(hi.z, q.z)};
+        };
+        float reachMax = 0.0f;
+        for (size_t j = 0; j < P; ++j) {
+            grow(tNew[j]);
+            grow(tFrom[j]);
+            reachMax = std::max(reachMax, R[j] + (reset ? 0.0f : std::max(handAllow_[b + j], bodyAllow_[b + j])));
+        }
+        if (!std::isfinite(reachMax)) reachMax = 0.0f;
+        const float g = std::min(reachMax, 64.0f) + 1.0f;
+        lo -= V3{g, g, g};
+        hi += V3{g, g, g};
+        if (c.cols) {
+            for (const Ctx::Col& col : *c.cols) {
+                if (c.sdf && (col.cap.flags & kColOwnHead)) continue;
+                if (col.lo.x > hi.x || col.hi.x < lo.x || col.lo.y > hi.y || col.hi.y < lo.y || col.lo.z > hi.z || col.hi.z < lo.z) continue;
+                if (nNear >= kMaxCols) break;
+                nearCols[nNear++] = &col;
+                if (col.cap.flags & (kColHand | kColExternal)) ++nNearHand;
+            }
+        }
+        for (int k = 0; c.sdf && k < n && !sdfNear; ++k) {
+            const SdfFrame& f = c.sdf[k];
+            sdfNear = !(f.lo.x > hi.x || f.hi.x < lo.x || f.lo.y > hi.y || f.hi.y < lo.y || f.lo.z > hi.z || f.hi.z < lo.z);
+        }
+        if (c.planes) {
+            const V3 mid = (lo + hi) * 0.5f;
+            const float halfDiag = len(hi - lo) * 0.5f;
+            for (const Plane& pl : *c.planes) {
+                if (len(mid - pl.p) <= pl.radius + halfDiag && nNearP < kMaxPlanes) nearPlanes[nNearP++] = &pl;
+            }
+        }
+    }
+
+    const float damp = c.damp, accBlend = c.accBlend, waterDamp = c.waterDamp;
+    const float var = c.var;
+
+    const int32_t lk = s < lock_.size() ? lock_[s] : -1;
+    const float coh = lk >= 0 ? lockCoh_[size_t(lk)] * (1.0f - loose) : 0.0f;
+    const uint32_t ls = lk >= 0 ? lockSeed_[size_t(lk)] : uint32_t(s);
+    const Noise& zl = noise_[ls];
+    const V3* lMean = lk >= 0 ? &lockMean_[size_t(lk) * P] : nullptr;
+    const float kSc = kScale_[s] + (kScale_[ls] - kScale_[s]) * coh;
+    const float iSc = iScale_[s] + (iScale_[ls] - iScale_[s]) * coh;
+    const float ks = std::max(p.stiffness, 0.0f) * (1.0f + var * (2.0f * kSc - 1.0f)) * (1.0f - 0.5f * loose) * h * h;
+    const float in = std::clamp(p.inertia * (1.0f + var * (2.0f * iSc - 1.0f)), 0.0f, 1.0f);
+    const V3 hc = headCentre_;
+    uint8_t bad = 0;
+    uint32_t wetPts = 0;
+    const Noise& z = noise_[s];
+    const int32_t wsp = s < wisp_.size() ? wisp_[s] : -1;
+    const Noise& zw = wsp >= 0 ? noise_[wispSeed_[size_t(wsp)]] : z;
+    float clump = wsp >= 0 ? std::clamp(p.clumping, 0.0f, 1.0f) : 0.0f;
+    if (wsp >= 0 && lookAir > 0) clump += (1.0f - clump) * std::clamp(p.wetClump, 0.0f, 1.0f) * lookAir;
+    clump *= (1.0f - loose);
+    const V3* wMean = wsp >= 0 ? &wispMean_[size_t(wsp) * P] : nullptr;
+    const V3& air = c.air;
+    const float wl = len(air);
+
+    V3 side{-air.y, air.x, 0.0f};
+    { const float sl = len(side); side = sl > 1e-4f ? side * (1.0f / sl) : V3{1, 0, 0}; }
+    const float turb = std::clamp(p.windTurbulence, 0.0f, 1.0f);
+    const float mess = c.mess;
+    const float pend = c.weight * 686.0f;
+    const float floatPend = std::clamp(p.buoyancy, 0.0f, 2.0f) * 686.0f;
+
+    const float kickScale = 0.7f + 0.6f * kScale_[s];
+    const float allowDecay = std::exp(-h / 0.1f);
+
+    for (int step = 1; step <= n; ++step) {
+        const float a = float(step) / float(n);
+        for (size_t j = 0; j < P; ++j) t_[b + j] = tFrom[j] + (tNew[j] - tFrom[j]) * a;
+
+        const float* wOwn = &waveVals_[s * 7];
+        const float* wWisp = wsp >= 0 ? &waveVals_[size_t(wispSeed_[size_t(wsp)]) * 7] : wOwn;
+        const float* wLock = &waveVals_[size_t(ls) * 7];
+        auto wave = [&](int k) {
+            const float own = wOwn[k] * (1.0f - clump) + wWisp[k] * clump;
+            return coh > 0 ? own * (1.0f - coh) + wLock[k] * coh : own;
+        };
+        const float gust = 1.0f + turb * (0.6f * wave(0) + 0.4f * wave(1));
+        const float across = turb * 0.6f * wave(2);
+        const float up = turb * 0.3f * wave(3);
+        const V3 windAcc = (air * gust + side * (across * wl) + V3{0, 0, up * wl}) * (c.windResp * (1.0f + loose));
+        const V3 drift{wave(4), wave(5), 0.5f * wave(6)};
+        const V3 leanOwn = z.lean * (1.0f - clump) + zw.lean * clump;
+        const V3 leanDir = (leanOwn * (1.0f - coh) + zl.lean * coh) * 0.6f + drift * 0.4f;
+
+        V3 leanOff[kMaxP];
+        for (size_t j = 0; j < P; ++j) leanOff[j] = {};
+        if (mess > 0.0f && R[P - 1] > 1e-5f && P >= 2) {
+            const V3 chord = t_[b + P - 1] - t_[b];
+            const float cl = len(chord);
+            const float Ls = rootDist_[b + P - 1];
+            if (cl > 0.05f && Ls > 0.05f) {
+                const V3 cd = chord * (1.0f / cl);
+                const V3 lp = leanDir - cd * dot(leanDir, cd);
+                const float lpl = len(lp);
+                if (lpl > 1e-4f) {
+                    const V3 ld = lp * (1.0f / lpl);
+                    const V3 ax{cd.y * ld.z - cd.z * ld.y, cd.z * ld.x - cd.x * ld.z, cd.x * ld.y - cd.y * ld.x};
+                    const float tipOff = std::min(R[P - 1], (0.3f + 0.4f * loose) * Ls) * mess * (1.0f + 2.0f * loose) * lpl;
+                    const float angTip = std::min(2.0f * tipOff / Ls, 1.2f);
+                    V3 xp = t_[b];
+                    for (size_t j = 1; j < P; ++j) {
+                        const size_t i = b + j;
+                        const V3 v = t_[i] - t_[i - 1];
+                        const float a = angTip * (float(j) - 0.5f) / float(P - 1);
+                        const float a2 = a * a;
+                        const float ca = 1.0f - a2 * 0.5f + a2 * a2 * (1.0f / 24.0f);
+                        const float sa = a * (1.0f - a2 * (1.0f / 6.0f) + a2 * a2 * (1.0f / 120.0f));
+                        const V3 axv{ax.y * v.z - ax.z * v.y, ax.z * v.x - ax.x * v.z, ax.x * v.y - ax.y * v.x};
+                        xp += v * ca + axv * sa + ax * (dot(ax, v) * (1.0f - ca));
+                        leanOff[j] = xp - t_[i];
+                    }
+                }
+            }
+        }
+
+        float Reff[kMaxP];
+        for (size_t j = 0; j < P; ++j) Reff[j] = R[j] + (reset ? 0.0f : std::max(handAllow_[b + j], bodyAllow_[b + j]));
+
+        for (size_t j = 0; j < P; ++j) {
+            const size_t i = b + j;
+            if (reset) { tPrev_[i] = tPrev2_[i] = t_[i]; o_[i] = oPrev_[i] = accF_[i] = {}; handAllow_[i] = bodyAllow_[i] = 0.0f; continue; }
+            if (j == 0 || (helmetActive_ && helmetTuck_[i] >= 0.99f)) {
+                tPrev_[i] = tPrev2_[i] = t_[i];
+                o_[i] = oPrev_[i] = accF_[i] = {};
+                handAllow_[i] = bodyAllow_[i] = 0.0f;
+                continue;
+            }
+            const float u = float(j) / float(P - 1);
+            const bool wetPt = (t_[i].z + o_[i].z) < c.waterZ;
+            if (wetPt) ++wetPts;
+
+            if (step == 1 && c.historyScale != 1.0f) {
+                const float r = c.historyScale;
+                oPrev_[i] = o_[i] - (o_[i] - oPrev_[i]) * r;
+                tPrev2_[i] = tPrev_[i] - (tPrev_[i] - tPrev2_[i]) * r;
+                accF_[i] *= r * r;
+            }
+            accF_[i] += ((t_[i] - tPrev_[i] * 2.0f + tPrev2_[i]) - accF_[i]) * accBlend;
+            const V3 acc = accF_[i];
+            V3 vel = (o_[i] - oPrev_[i]) * damp;
+            if (wetPt) {
+                const V3 tvel = t_[i] - tPrev_[i];
+                vel -= (vel + tvel) * waterDamp;
+            }
+            if (step == 1) vel += c.kick * (kickScale * u * h);
+
+            float kc = ks * std::clamp(p.cardFollow, 0.0f, 1.0f), kl = 0;
+
+            const float pk = wetPt ? floatPend : pend;
+            if (pk > 0) kc += pk / std::max(rootDist_[i], 1.5f) * h * h;
+            if (R[j] > 1e-5f && p.limitSoftness > 0) {
+                const float reach = Reff[j];
+                const float q = len(o_[i]) / reach, sc = R[j] / reach;
+                kl = ks * p.limitSoftness * q * q * sc * sc;
+            }
+
+            float kw = (wMean && clump > 0) ? clump * 300.0f * h * h : 0.0f;
+
+            float kL = (lMean && coh > 0) ? coh * 150.0f * h * h : 0.0f;
+            if (kc + kl + kw + kL > 0.9f) { const float f = 0.9f / (kc + kl + kw + kL); kc *= f; kl *= f; kw *= f; kL *= f; }
+
+            const V3 rest = leanOff[j];
+
+            const V3 force = wetPt ? c.floatAcc : (windAcc * u + c.gravAcc + ((subm || s >= layout_.cardStrands) ? V3{} : c.wetSag));
+            V3 oNew = o_[i] + vel - (o_[i] - rest) * kc - o_[i] * kl - acc * in + force * (h * h);
+            if (kw > 0) oNew -= (o_[i] - wMean[j]) * kw;
+            if (kL > 0) oNew -= (o_[i] - lMean[j]) * kL;
+            oPrev_[i] = o_[i];
+            o_[i] = oNew;
+        }
+
+        V3 prevX = t_[b], prevPrevX = t_[b];
+
+        const float wavesF = c.wavesF;
+        for (size_t j = 1; j < P; ++j) {
+            const size_t i = b + j;
+            V3 x = t_[i] + o_[i];
+            if (wavesF > 0) {
+                const V3 cs = t_[i] - t_[i - 1];
+                const V3 y = (j == 1) ? prevX + cs : prevX + rotateMin(t_[i - 1] - t_[i - 2], prevX - prevPrevX, cs);
+                x += (y - x) * (j == 1 ? wavesF * 0.3f : wavesF);
+            }
+            const float L = len(t_[i] - t_[i - 1]);
+            const V3 d = x - prevX;
+            const float dl = len(d);
+            if (dl > 1e-6f) x = prevX + d * (L / dl);
+
+            if (!(handAllow_[i] > 0.0f)) turnHeadMargin(prevX, x, L, t_[i], hc, p.headMargin);
+            if (len(x - t_[i]) > Reff[j]) turnToReach(prevX, x, L, t_[i], Reff[j], true);
+            o_[i] = trimOffset(x - t_[i], Reff[j]);
+            prevPrevX = prevX;
+            prevX = x;
+        }
+
+        if (p.bend > 0 && P >= 3) {
+            for (size_t j = 0; j < P; ++j) tmp[j] = o_[b + j];
+            const float bw = std::clamp(p.bend, 0.0f, 1.0f) * 0.5f;
+            for (size_t j = 1; j + 1 < P; ++j) o_[b + j] += (tmp[j - 1] + tmp[j + 1] - tmp[j] * 2.0f) * bw;
+            o_[b + P - 1] += ((tmp[P - 2] * 2.0f - tmp[P - 3]) - tmp[P - 1]) * bw;
+            V3 px = t_[b];
+            for (size_t j = 1; j < P; ++j) {
+                const size_t i = b + j;
+                const float L = len(t_[i] - t_[i - 1]);
+                V3 x = t_[i] + o_[i];
+                const V3 d = x - px;
+                const float dl = len(d);
+                if (dl > 1e-6f) x = px + d * (L / dl);
+                if (!(handAllow_[i] > 0.0f)) turnHeadMargin(px, x, L, t_[i], hc, p.headMargin);
+                if (len(x - t_[i]) > Reff[j]) turnToReach(px, x, L, t_[i], Reff[j], true);
+                o_[i] = trimOffset(x - t_[i], Reff[j]);
+                px = x;
+            }
+        }
+
+        uint64_t handBits = 0, pushedAll = 0;
+
+        SdfQ sq;
+        if (sdfNear) { sq.sdf = sdf_.get(); sq.f = &c.sdf[step - 1]; sq.margin = c.sdfMargin; }
+        if (nNear || nNearP || sdfNear) {
+            const float stickR = std::max(p.wetStickRange, 0.0f) * wetAir;
+            const float stickK = std::clamp(p.wetStick, 0.0f, 1.0f) * wetAir * (0.4f + 0.6f * (s < patch_.size() ? patch_[s] : 1.0f)) * (1.0f - loose);
+            if ((nNear || sdfNear) && stickK > 0.001f && stickR > 0.01f) {
+                for (size_t j = P / 4; j < P; ++j) {
+                    V3 x = t_[b + j] + o_[b + j];
+                    bool stuck = false;
+                    for (size_t k = 0; k < nNear; ++k) {
+                        const Capsule& cap = nearCols[k]->cap;
+                        if (cap.flags & kColHand) continue;
+                        const V3 d = x - capAxisPoint(cap, x);
+                        const float dl = len(d), surf = cap.r + p.colliderMargin;
+                        const float gap = dl - surf;
+                        if (gap > 0.0f && gap < stickR && dl > 1e-4f) {
+                            const float pull = stickK * (1.0f - gap / stickR);
+                            x = x - d * (gap * pull / dl);
+                            oPrev_[b + j] = oPrev_[b + j] + ((x - t_[b + j]) - oPrev_[b + j]) * std::min(0.9f * pull + 0.1f, 1.0f);
+                            stuck = true;
+                        }
+                    }
+
+                    float sd = 0.0f;
+                    V3 sn;
+                    if (sdfNear && sq.distNormal(x, sd, sn)) {
+                        const float gap = sd - sq.margin;
+                        if (gap > 0.0f && gap < stickR) {
+                            const float pull = stickK * (1.0f - gap / stickR);
+                            x = x - sn * (gap * pull);
+                            oPrev_[b + j] = oPrev_[b + j] + ((x - t_[b + j]) - oPrev_[b + j]) * std::min(0.9f * pull + 0.1f, 1.0f);
+                            stuck = true;
+                        }
+                    }
+                    if (stuck) {
+                        enforceHeadMargin(x, t_[b + j], hc, p.headMargin);
+                        o_[b + j] = x - t_[b + j];
+                    }
+                }
+            }
+
+            V3 X[kMaxP], X0[kMaxP], Xprev[kMaxP];
+            for (size_t j = 0; j < P; ++j) {
+                const size_t i = b + j;
+                X[j] = X0[j] = t_[i] + o_[i];
+                Xprev[j] = reset ? t_[i] : (tPrev_[i] + oPrev_[i]);
+            }
+
+            const uint64_t pushed = resolveStrand(X, Xprev, P, &t_[b], hc, p.headMargin, p.colliderMargin,
+                                                  nearCols, nNear, nearPlanes, nNearP, &handBits, push4, true,
+                                                  sdfNear ? &sq : nullptr, (sdfNear && step == n) ? &tBone_[b] : nullptr,
+                                                  sdfNear ? sdfPt : nullptr);
+            pushedAll = pushed;
+            if (probe) {
+                for (size_t j = 0; j < P; ++j) {
+                    SdfProbePoint& q = probe[j];
+                    q.push = std::max(q.push, len(X[j] - X0[j]));
+                    if (step != n) continue;
+                    q.s = uint32_t(s); q.j = uint32_t(j);
+                    q.x0 = X0[j]; q.x1 = X[j]; q.t = t_[b + j]; q.tb = tBone_[b + j];
+                    q.flags = (sdfNear ? 1u : 0u) | (((pushed >> j) & 1u) ? 2u : 0u);
+                    if (sdfNear) {
+                        float d = 0.0f;
+                        q.dx0 = sq.dist(X0[j], d) ? d : 1e30f;
+                        q.dx1 = sq.dist(X[j], d) ? d : 1e30f;
+                        q.dt = sq.dist(t_[b + j], d) ? d : 1e30f;
+                        q.dtb = sq.dist(tBone_[b + j], d) ? d : 1e30f;
+                        q.need = sq.need(t_[b + j], &tBone_[b + j]);
+                    }
+                }
+            }
+            if (pushed) {
+                for (size_t j = 1; j < P; ++j) {
+                    const size_t i = b + j;
+                    const float freeK = helmetActive_ ? (1.0f - helmetTuck_[i]) : 1.0f;
+                    if (freeK < 0.01f) { o_[i] = oPrev_[i] = {}; handAllow_[i] = bodyAllow_[i] = 0.0f; continue; }
+                    const V3 delta = X[j] - X0[j];
+                    const float dl = len(delta);
+                    if (!(dl > 1e-6f)) continue;
+                    const V3 oNew = (X[j] - t_[i]) * freeK;
+                    const V3 vOld = o_[i] - oPrev_[i];
+                    const V3 nrm = delta * (1.0f / dl);
+                    V3 v = vOld;
+                    const float vn = dot(v, nrm);
+                    if (vn < 0.0f) v -= nrm * vn;
+                    oPrev_[i] = oNew - (((pushed >> j) & 1u) ? v * 0.8f : v);
+                    o_[i] = oNew;
+                }
+            }
+        }
+
+        if (c.shell) {
+            V3 X[kMaxP], X0[kMaxP];
+            for (size_t j = 0; j < P; ++j) X[j] = X0[j] = t_[b + j] + o_[b + j];
+            float mv = 0.0f;
+            uint32_t cnt = 0;
+            const uint64_t moved = shellPass(s, X, P, c.shell[step - 1], mv, cnt);
+            for (size_t j = 1; moved && j < P; ++j) {
+                const size_t i = b + j;
+                const V3 delta = X[j] - X0[j];
+                const float dl = len(delta);
+                if (!(dl > 1e-6f) || !finite(X[j])) continue;
+                const V3 oNew = X[j] - t_[i];
+                const V3 vOld = o_[i] - oPrev_[i];
+                if ((moved >> j) & 1u) {
+                    const V3 nrm = delta * (1.0f / dl);
+                    V3 v = vOld;
+                    const float vn = dot(v, nrm);
+                    if (vn < 0.0f) v -= nrm * vn;
+                    oPrev_[i] = oNew - v * 0.8f;
+                } else {
+                    oPrev_[i] = oNew - vOld;
+                }
+                o_[i] = oNew;
+            }
+        }
+
+        for (size_t j = 1; j < P; ++j) {
+            const size_t i = b + j;
+            float& al = handAllow_[i];
+            if (al > 0.0f || ((handBits >> j) & 1u)) {
+                float target = 0.0f;
+                if (nNearHand) {
+                    const V3 o = o_[i];
+                    const float ol = len(o);
+                    const V3 x = t_[i] + o;
+                    const V3 xR = (ol > R[j] && ol > 1e-6f) ? t_[i] + o * (R[j] / ol) : x;
+                    bool touch = false;
+                    float depth = 0.0f;
+                    for (size_t k = 0; k < nNearHand; ++k) {
+                        const Capsule& cap = nearCols[k]->cap;
+                        const float surf = cap.r + p.colliderMargin;
+                        if (len(x - capAxisPoint(cap, x)) < surf + 0.1f) touch = true;
+                        depth = std::max(depth, surf - len(xR - capAxisPoint(cap, xR)));
+                    }
+                    if (touch) target = std::clamp(ol - R[j], 0.0f, depth + 0.05f);
+                }
+                al = std::max(target, al * allowDecay);
+                if (!(al > 1e-3f)) al = 0.0f;
+            }
+            float& bal = bodyAllow_[i];
+            const float parBal = j > 1 ? bodyAllow_[i - 1] * 0.5f : 0.0f;
+            if (bal > 0.0f || parBal > 0.0f || ((pushedAll >> j) & 1u)) {
+                float target = 0.0f;
+                if (nNear > nNearHand) {
+                    const V3 o = o_[i];
+                    const float ol = len(o);
+                    if (ol > R[j] && ol > 1e-6f) {
+                        const V3 x = t_[i] + o;
+                        const V3 xR = t_[i] + o * (R[j] / ol);
+                        float allow = parBal;
+                        for (size_t k = nNearHand; k < nNear; ++k) {
+                            const Capsule& cap = nearCols[k]->cap;
+                            const float surf = cap.r + p.colliderMargin;
+                            const float gap = len(x - capAxisPoint(cap, x)) - surf;
+                            if (gap >= 0.65f) continue;
+
+                            if (len(tBone_[i] - capAxisPoint(cap, tBone_[i])) >= surf) continue;
+                            const float depth = std::min(surf - len(xR - capAxisPoint(cap, xR)), 1.5f);
+                            if (depth <= 0.0f) continue;
+                            const float w = gap <= 0.15f ? 1.0f : (1.0f - (gap - 0.15f) / 0.50f);
+                            allow = std::max(allow, (depth + std::min(depth, 0.02f)) * w);
+                        }
+                        target = std::min(ol - R[j], allow);
+                    }
+                }
+                bal = std::max(target, bal * allowDecay);
+                if (!(bal > 1e-3f)) bal = 0.0f;
+            }
+        }
+        for (size_t j = 0; j < P; ++j) {
+            const size_t i = b + j;
+            if (!finite(o_[i])) { o_[i] = oPrev_[i] = {}; handAllow_[i] = bodyAllow_[i] = 0.0f; bad = 1; }
+            tPrev2_[i] = tPrev_[i];
+            tPrev_[i] = t_[i];
+        }
+    }
+    if (sdfNear) {
+        float mx = 0.0f;
+        for (size_t j = 0; j < P; ++j) {
+            mx = std::max(mx, sdfPt[j]);
+            if (probe) probe[j].pushSdf = sdfPt[j];
+        }
+        if (s < sdfPushMax_.size()) sdfPushMax_[s] = mx;
+    }
+    tip_[s] = len(o_[b + P - 1]);
+    bad_[s] = bad;
+    wetCount_[s] = n > 0 ? wetPts / uint32_t(n) : 0;
+    storeBounds();
+}
+
+void StrandSim::buildLeads(uint32_t stride) {
+    const size_t S = layout_.strands, P = layout_.points;
+    lead_.assign(S, -1);
+    leadOrder_.clear();
+    followOrder_.clear();
+    std::unordered_map<int32_t, std::vector<size_t>> members;
+    for (size_t s = 0; s < S && s < wisp_.size(); ++s)
+        if (wisp_[s] >= 0 && (s >= mob_.size() || mob_[s] > 0.0f)) members[wisp_[s]].push_back(s);
+    for (auto& [w, list] : members) {
+        (void)w;
+        for (size_t k = 0; k < list.size(); ++k) {
+            if (k % stride == 0) continue;
+            const size_t s = list[k];
+            const V3 r = restC_[s * P];
+            float best = 2.0f * 2.0f;
+            int32_t lead = -1;
+            for (size_t m = 0; m < list.size(); m += stride) {
+                const V3 d = restC_[list[m] * P] - r;
+                const float dd = dot(d, d);
+                if (dd < best) { best = dd; lead = int32_t(list[m]); }
+            }
+            lead_[s] = lead;
+        }
+    }
+    for (size_t s = 0; s < S; ++s) (lead_[s] < 0 ? leadOrder_ : followOrder_).push_back(s);
+    leadStride_ = stride;
+    leadMobVersion_ = mobVersion_;
+}
+
+void StrandSim::followFrame(size_t s, int n, bool reset, float ease, const Params& p) {
+    const size_t P = layout_.points, b = s * P;
+    const int32_t ld = lead_[s];
+    if (ld < 0) return;
+    const size_t bl = size_t(ld) * P;
+
+    const bool onArc = arc_.active && followsTie(s);
+    const StrandGuide guide = (!onArc && p.guides && s < strandGuide_.size() && !gX_.empty()) ? strandGuide_[s] : StrandGuide{};
+    V3 chainPrev = tBone_[b];
+    V3 lo{}, hi{};
+    for (size_t j = 0; j < P; ++j) {
+        const size_t i = b + j;
+        V3 tb = tBone_[i];
+        if (guide.root >= 0 && j > 0) {
+            const size_t g = guide.segment(j) * P + j;
+            const V3 sb = tBone_[i] - tBone_[i - 1];
+            chainPrev = chainPrev + rotateMin(gSegB_[g], gSegS_[g], sb);
+            tb = chainPrev;
+        }
+        const V3 from = reset ? tb : t_[i] + feelRigid_;
+        tPrev2_[i] = (!reset && n >= 2) ? from + (tb - from) * (float(n - 1) / float(n)) : from;
+        t_[i] = tPrev_[i] = tb;
+
+        o_[i] = ease >= 1.0f ? o_[bl + j] : o_[i] + (o_[bl + j] - o_[i]) * ease;
+        oPrev_[i] = ease >= 1.0f ? oPrev_[bl + j] : oPrev_[i] + (oPrev_[bl + j] - oPrev_[i]) * ease;
+        accF_[i] = accF_[bl + j];
+        handAllow_[i] = 0.0f;
+        bodyAllow_[i] = 0.0f;
+        const V3 q = tb + o_[i];
+        if (j == 0) lo = hi = q;
+        lo = {std::min(lo.x, q.x), std::min(lo.y, q.y), std::min(lo.z, q.z)};
+        hi = {std::max(hi.x, q.x), std::max(hi.y, q.y), std::max(hi.z, q.z)};
+    }
+    sLo_[s] = lo;
+    sHi_[s] = hi;
+    tip_[s] = tip_[size_t(ld)];
+    bad_[s] = 0;
+    wetCount_[s] = wetCount_[size_t(ld)];
+    if (s < submerged_.size()) submerged_[s] = submerged_[size_t(ld)];
+    if (s < waterK_.size()) waterK_[s] = waterK_[size_t(ld)];
+    if (pushMax_.size() == size_t(layout_.strands) * 4) pushMax_[s * 4] = pushMax_[s * 4 + 1] = pushMax_[s * 4 + 2] = pushMax_[s * 4 + 3] = 0.0f;
+    if (s < sdfPushMax_.size()) sdfPushMax_[s] = 0.0f;
+}
+
+void StrandSim::buildWetShape(const Params& p) {
+    const size_t P = layout_.points, S = layout_.strands;
+    wetFull_.assign(S * P, V3{});
+    rootR_.assign(S, 0.0f);
+    const V3 H = headCentreSkin_;
+    const float hang = std::clamp(p.wetHang, 0.0f, 1.0f), flat = std::clamp(p.wetFlatten, 0.0f, 1.0f);
+    const float gap = std::max(p.wetScalpGap, 0.0f);
+    constexpr size_t kMaxP = 64;
+    V3 Y[kMaxP];
+    for (size_t s = 0; s < S; ++s) {
+        const size_t b = s * P;
+        const float rs = len(restC_[b] - H);
+        const float rMin = rs + gap;
+        rootR_[s] = rMin;
+        if (P > kMaxP || (hang <= 0.0f && flat <= 0.0f)) continue;
+        const float hs = (s < mob_.size() && mob_[s] <= 0.0f) ? 0.0f : hang;
+        Y[0] = restC_[b];
+        for (size_t j = 1; j < P; ++j) {
+            const V3 d = restC_[b + j] - restC_[b + j - 1];
+            const float L = len(d);
+            if (L < 1e-6f) { Y[j] = Y[j - 1]; continue; }
+            const float u = float(j) / float(P - 1);
+
+            const float z0h = H.z - 0.6f * rs, z1h = H.z - 0.1f * rs;
+            float sk = std::clamp((restC_[b + j].z - z0h) / std::max(z1h - z0h, 1e-4f), 0.0f, 1.0f);
+            sk = sk * sk * (3.0f - 2.0f * sk);
+            const float a = hs * (0.35f + 0.65f * u) * (1.0f - sk);
+            V3 nd = d * ((1.0f - a) / L) + V3{0, 0, -a};
+            const float nl = len(nd);
+            nd = nl > 1e-5f ? nd * (1.0f / nl) : V3{0, 0, -1};
+            V3 y = Y[j - 1] + nd * L;
+            V3 r = y - H;
+            float rl = len(r);
+            if (flat > 0.0f && rl > rMin) {
+                const float z0 = H.z - 0.9f * rs, z1 = H.z - 0.2f * rs;
+                float k = std::clamp((y.z - z0) / std::max(z1 - z0, 1e-4f), 0.0f, 1.0f);
+                k = k * k * (3.0f - 2.0f * k) * flat;
+                y = H + r * ((rMin + (rl - rMin) * (1.0f - k)) / rl);
+            }
+
+            const float rLim = std::min(rMin, len(restC_[b + j] - H));
+            for (int it = 0; it < 2; ++it) {
+                r = y - H;
+                rl = len(r);
+                if (rl < rLim && rl > 1e-4f) y = H + r * (rLim / rl);
+                const V3 e = y - Y[j - 1];
+                const float el = len(e);
+                if (el > 1e-6f) y = Y[j - 1] + e * (L / el);
+            }
+            Y[j] = y;
+        }
+        for (size_t j = 0; j < P; ++j) wetFull_[b + j] = Y[j] - restC_[b + j];
+    }
+
+    auto lines = [&](const std::vector<int32_t>& grp, size_t K, std::vector<V3>& out) {
+        out.assign(S * P, V3{});
+        if (!K || grp.size() < layout_.cardStrands) return;
+        std::vector<V3> m(K * P);
+        std::vector<uint32_t> cnt(K, 0);
+        for (size_t s = 0; s < layout_.cardStrands; ++s) {
+            const int32_t g = grp[s];
+            if (g < 0) continue;
+            ++cnt[size_t(g)];
+            for (size_t j = 0; j < P; ++j) m[size_t(g) * P + j] += restC_[s * P + j] + wetFull_[s * P + j];
+        }
+        for (size_t g = 0; g < K; ++g) if (cnt[g]) for (size_t j = 0; j < P; ++j) m[g * P + j] *= 1.0f / float(cnt[g]);
+        for (size_t s = 0; s < layout_.cardStrands; ++s) {
+            const int32_t g = grp[s];
+            if (g < 0) continue;
+            for (size_t j = 0; j < P; ++j) out[s * P + j] = m[size_t(g) * P + j] - (restC_[s * P + j] + wetFull_[s * P + j]);
+        }
+    };
+    lines(wisp_, wispSeed_.size(), dWispWet_);
+    lines(lock_, lockSeed_.size(), dLockWet_);
+}
+
+namespace {
+struct D3 { double x = 0, y = 0, z = 0; };
+D3 dsub(const D3& a, const D3& b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+double ddot(const D3& a, const D3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+double dnorm(const D3& a) { return std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z); }
+D3 dunit(const D3& a) { const double n = std::max(dnorm(a), 1e-12); return {a.x / n, a.y / n, a.z / n}; }
+D3 dcross(const D3& a, const D3& b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+double ddec(uint8_t b) { return double(b) / 255.0 * 2.0 - 1.0; }
+uint8_t denc(double x) { return uint8_t(std::clamp(std::nearbyint((x * 0.5 + 0.5) * 255.0), 0.0, 255.0)); }
+D3 dof(const V3& v) { return {double(v.x), double(v.y), double(v.z)}; }
+V3 fof(const D3& v) { return {float(v.x), float(v.y), float(v.z)}; }
+
+inline uint64_t packFrame(const V3& n, const V3& t, const V3& b) {
+#if defined(_M_X64) || (defined(__x86_64__) && defined(__SSE2__))
+
+    const auto encode = [](__m128 x) {
+        const __m128 k = _mm_set1_ps(127.5f);
+        const __m128 y = _mm_add_ps(_mm_mul_ps(x, k), k);
+        const __m128 u = _mm_min_ps(_mm_max_ps(y, _mm_setzero_ps()), _mm_set1_ps(255.0f));
+        return _mm_cvttps_epi32(_mm_add_ps(u, _mm_set1_ps(0.5f)));
+    };
+    const auto lo = encode(_mm_setr_ps(n.x, n.y, n.z, b.y));
+    const auto hi = encode(_mm_setr_ps(t.x, t.y, t.z, b.z));
+    const auto words = _mm_packs_epi32(lo, hi);
+    return uint64_t(_mm_cvtsi128_si64(_mm_packus_epi16(words, words)));
+#else
+    const auto enc8 = [](float x) { return uint64_t(int(std::clamp(x * 127.5f + 127.5f, 0.0f, 255.0f) + 0.5f)); };
+    return enc8(n.x) | enc8(n.y) << 8 | enc8(n.z) << 16 | enc8(b.y) << 24 |
+           enc8(t.x) << 32 | enc8(t.y) << 40 | enc8(t.z) << 48 | enc8(b.z) << 56;
+#endif
+}
+inline V3 cross3(const V3& a, const V3& b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+
+constexpr float kTanSnap2 = 2e-3f * 2e-3f;
+}
+
+void dirtyRuns(const uint8_t* dirty, uint32_t n, uint32_t maxRuns, std::vector<std::pair<uint32_t, uint32_t>>& out) {
+    out.clear();
+    for (uint32_t i = 0; i < n;) {
+        while (i < n && !dirty[i]) ++i;
+        if (i == n) break;
+        const uint32_t first = i++;
+        while (i < n && dirty[i]) ++i;
+        out.emplace_back(first, i);
+    }
+    const uint32_t limit = std::max(maxRuns, 1u);
+    if (out.size() <= limit) return;
+    uint32_t gaps[33]{};
+    for (size_t i = 1; i < out.size(); ++i) ++gaps[std::bit_width(out[i].first - out[i - 1].second)];
+    uint32_t threshold = 0;
+    size_t count = out.size();
+    for (size_t i = 1; count > limit; ++i) {
+        threshold = threshold * 2 + 1;
+        count -= gaps[i];
+    }
+    size_t last = 0;
+    for (size_t i = 1; i < out.size(); ++i) {
+        if (out[i].first - out[last].second <= threshold) out[last].second = out[i].second;
+        else out[++last] = out[i];
+    }
+    out.resize(last + 1);
+}
+
+void StrandSim::clearTangentRest() {
+    tr_ = TangentRest{};
+}
+
+bool StrandSim::setTangentRest(const uint8_t* rest8, const float* restW, size_t verts, std::string& err) {
+    clearTangentRest();
+    return buildTangentRest(rest_, layout_.strands, layout_.points, rest8, restW, verts, tr_, err);
+}
+
+bool buildTangentRest(const std::vector<V3>& restVerts, uint32_t strands, uint32_t points, const uint8_t* rest8,
+                      const float* restW, size_t verts, TangentRest& out, std::string& err) {
+    const size_t P = points, S = strands, N = S * P, NV = N * 2;
+    if (!rest8 || !restW || verts != NV || restVerts.size() != NV || P < 2) {
+        err = "tangent rest has " + std::to_string(verts) + " vertices, the strands " + std::to_string(NV);
+        return false;
+    }
+    constexpr double kHMin = 0.5;
+    std::vector<uint8_t> sign(NV, 0), pack(rest8, rest8 + NV * 8);
+    std::vector<float> packW(restW, restW + NV);
+    std::vector<V3> rT(N), rB(N);
+    std::vector<D3> X0(P), X1(P), C(P), T(P), Bs(P), Nn(P);
+    std::vector<uint8_t> dg(P);
+    std::vector<int> hs(2 * P);
+    std::vector<double> sN(2 * P);
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    uint32_t degen = 0, pos = 0;
+    for (size_t s = 0; s < S; ++s) {
+        for (size_t j = 0; j < P; ++j) {
+            const size_t i = s * P + j;
+            X0[j] = dof(restVerts[2 * i]);
+            X1[j] = dof(restVerts[2 * i + 1]);
+            C[j] = {(X0[j].x + X1[j].x) / 2.0, (X0[j].y + X1[j].y) / 2.0, (X0[j].z + X1[j].z) / 2.0};
+        }
+        for (size_t j = 0; j < P; ++j) {
+            const D3 G = j == 0 ? dsub(C[1], C[0])
+                       : j + 1 == P ? dsub(C[P - 1], C[P - 2])
+                                    : D3{(C[j + 1].x - C[j - 1].x) / 2.0, (C[j + 1].y - C[j - 1].y) / 2.0, (C[j + 1].z - C[j - 1].z) / 2.0};
+            const double tl = dnorm(G);
+            T[j] = dunit(G);
+            const D3 Sv = dsub(X1[j], X0[j]);
+            const double sw = dnorm(Sv);
+            const double st = ddot(Sv, T[j]);
+            const D3 Sp{Sv.x - st * T[j].x, Sv.y - st * T[j].y, Sv.z - st * T[j].z};
+            const double spl = dnorm(Sp);
+            Bs[j] = dunit(Sp);
+            Nn[j] = dunit(dcross(Bs[j], T[j]));
+            dg[j] = (tl < 1e-6 || sw < 1e-6 || spl < 0.05 * std::max(sw, 1e-12)) ? 1 : 0;
+            const size_t i = s * P + j;
+            rT[i] = dg[j] ? V3{qnan, qnan, qnan} : fof(T[j]);
+            rB[i] = dg[j] ? V3{qnan, qnan, qnan} : fof(Bs[j]);
+            degen += dg[j];
+        }
+
+        int sum = 0;
+        for (size_t k = 0; k < 2 * P; ++k) {
+            const size_t v = s * P * 2 + k, j = k / 2;
+            const uint8_t* b = rest8 + v * 8;
+            const D3 No = dunit(D3{ddec(b[0]), ddec(b[1]), ddec(b[2])});
+            const D3 To = dunit(D3{ddec(b[4]), ddec(b[5]), ddec(b[6])});
+            const D3 Bo = dunit(D3{double(restW[v]), ddec(b[3]), ddec(b[7])});
+            sN[k] = ddot(No, Nn[j]) < -kHMin ? -1.0 : 1.0;
+            const double h = ddot(dcross(To, Bo), No);
+            hs[k] = std::fabs(h) >= kHMin ? (h > 0 ? 1 : -1) : 0;
+            sum += hs[k];
+        }
+        const int maj = sum > 0 ? 1 : -1;
+        for (size_t k = 0; k < 2 * P; ++k) {
+            const size_t v = s * P * 2 + k, j = k / 2;
+            const int h = hs[k] ? hs[k] : maj;
+
+            const double sB = -double(h) * sN[k];
+            sign[v] = uint8_t((sN[k] < 0 ? 1 : 0) | (sB < 0 ? 2 : 0));
+            if (h > 0) ++pos;
+            if (dg[j]) continue;
+            const D3 n{sN[k] * Nn[j].x, sN[k] * Nn[j].y, sN[k] * Nn[j].z};
+            const D3 bb{sB * Bs[j].x, sB * Bs[j].y, sB * Bs[j].z};
+            uint8_t* o = &pack[v * 8];
+            o[0] = denc(n.x); o[1] = denc(n.y); o[2] = denc(n.z); o[3] = denc(bb.y);
+            o[4] = denc(T[j].x); o[5] = denc(T[j].y); o[6] = denc(T[j].z); o[7] = denc(bb.z);
+            packW[v] = float(bb.x);
+        }
+    }
+    out.orig.assign(rest8, rest8 + NV * 8);
+    out.origW.assign(restW, restW + NV);
+    out.pack = std::move(pack);
+    out.packW = std::move(packW);
+    out.sign = std::move(sign);
+    out.restT = std::move(rT);
+    out.restB = std::move(rB);
+    out.degen = degen;
+    out.posHand = pos;
+    out.strands = strands;
+    out.points = points;
+    return true;
+}
+
+void StrandSim::writeTangentRest(float* dyn, const TangentOut* tan) const {
+    if (tr_.sign.empty()) return;
+    const size_t NV = tr_.origW.size(), per = size_t(layout_.points) * 2;
+    for (size_t v = 0; v < NV; ++v) {
+        if (dyn) dyn[v * 4 + 3] = tr_.origW[v];
+        if (tan && tan->bytes) {
+            uint8_t* d = tan->bytes + v * tan->stride;
+            if (std::memcmp(d, &tr_.orig[v * 8], 8) != 0) {
+                std::memcpy(d, &tr_.orig[v * 8], 8);
+                if (tan->dirty) tan->dirty[v / per] = 1;
+            }
+        }
+    }
+}
+
+void viewRibbon(size_t P, const V3* cen, V3* half, const M34* M, const M3* inv, const bool* okMp, size_t mStride,
+                const V3& cam, float faceK, float minHalfK) {
+    constexpr size_t kMaxP = 64;
+    if (P < 2 || P > kMaxP || !M || !inv || !okMp) return;
+    constexpr float kMaxWiden = 8.0f;
+    auto lin = [](const M34& m, const V3& v) {
+        return V3{m.m[0][0] * v.x + m.m[0][1] * v.y + m.m[0][2] * v.z, m.m[1][0] * v.x + m.m[1][1] * v.y + m.m[1][2] * v.z,
+                  m.m[2][0] * v.x + m.m[2][1] * v.y + m.m[2][2] * v.z};
+    };
+    V3 Wc[kMaxP], Tw[kMaxP], ev[kMaxP];
+    float wv[kMaxP], dv[kMaxP];
+    for (size_t j = 0; j < P; ++j) {
+        Wc[j] = M[j * mStride].point(cen[j]);
+    }
+    for (size_t j = 0; j < P; ++j) {
+        wv[j] = -1.0f;
+        const float h2 = dot(half[j], half[j]);
+        if (!okMp[j * mStride] || !(h2 > 1e-12f) || h2 > 1e30f) continue;
+        const V3 Gw = j == 0 ? Wc[1] - Wc[0] : (j + 1 == P ? Wc[P - 1] - Wc[P - 2] : Wc[j + 1] - Wc[j - 1]);
+        const float gw2 = dot(Gw, Gw);
+        if (!(gw2 > 1e-12f) || gw2 > 1e30f) continue;
+        const V3 toEye = cam - Wc[j];
+        const float d2 = dot(toEye, toEye);
+        if (!(d2 > 1e-6f) || d2 > 1e30f) continue;
+        const float d = std::sqrt(d2);
+        Tw[j] = Gw * (1.0f / std::sqrt(gw2));
+        const V3 c = cross3(Tw[j], toEye) * (1.0f / d);
+        const float sa = std::sqrt(dot(c, c));
+        dv[j] = d;
+        ev[j] = sa > 1e-4f ? c * (1.0f / sa) : V3{};
+        const float u = std::clamp((sa - 0.02f) * (1.0f / 0.08f), 0.0f, 1.0f);
+        wv[j] = sa > 1e-4f ? u * u * (3.0f - 2.0f * u) : 0.0f;
+    }
+
+    float turn = 0.0f, front = 0.0f, turnNorm = 0.0f;
+
+    V3* const across = Wc;
+    float along[kMaxP], width[kMaxP], magnitude[kMaxP];
+    float hlMax = 0.0f, dAt = 0.0f;
+    const bool full = faceK >= 0.999f;
+    V3 last{};
+    bool haveLast = false;
+    for (size_t j = 0; j < P; ++j) {
+        if (wv[j] < 0.0f) continue;
+        const V3 hw = lin(M[j * mStride], half[j]);
+        along[j] = dot(hw, Tw[j]);
+        across[j] = hw - Tw[j] * along[j];
+        const float hl = width[j] = std::sqrt(dot(across[j], across[j]));
+        magnitude[j] = std::sqrt(dot(hw, hw));
+        if (hl > hlMax && hl < 1e15f) { hlMax = hl; dAt = dv[j]; }
+        if (!(wv[j] > 0.0f)) continue;
+        float k = 1.0f;
+        if (haveLast && dot(ev[j], last) < 0.0f) { ev[j] = ev[j] * -1.0f; k = -1.0f; }
+        last = ev[j];
+        haveLast = true;
+        if (full) front += wv[j] * k;
+        else {
+            turn += wv[j] * dot(hw, ev[j]);
+            turnNorm += wv[j] * magnitude[j];
+        }
+    }
+    const float sg = full ? (front < 0.0f ? -1.0f : 1.0f) : (turn < 0.0f ? -1.0f : 1.0f);
+
+    const float signConf = full ? 1.0f
+                           : (turnNorm > 1e-12f ? std::clamp(std::fabs(turn) / (0.25f * turnNorm), 0.0f, 1.0f) : 0.0f);
+
+    constexpr float kTipFloor = 0.4f;
+    const float widen = minHalfK > 0.0f && hlMax > 1e-6f ? std::clamp(minHalfK * dAt / hlMax, 1.0f, kMaxWiden) : 1.0f;
+    for (size_t j = 0; j < P; ++j) {
+        if (wv[j] < 0.0f) continue;
+        const float hl = width[j];
+        if (!(hl > 1e-6f) || hl > 1e15f) continue;
+        const V3& T = Tw[j];
+        const float f = faceK * wv[j] * signConf;
+        bool changed = f > 0.0f;
+        V3 u;
+        if (f >= 0.9999f) {
+            u = ev[j] * sg;
+        } else {
+            u = across[j] * (1.0f / hl);
+            if (changed) {
+                const V3 e = ev[j] * sg;
+                const float th = std::atan2(dot(cross3(u, e), T), dot(u, e)) * f;
+                u = u * std::cos(th) + cross3(T, u) * std::sin(th);
+            }
+        }
+        float w = hl;
+        if (minHalfK > 0.0f) {
+            const float floorW = std::min(kTipFloor * minHalfK * dv[j], magnitude[j] * kMaxWiden);
+            const float need = std::max(hl * widen, floorW);
+            if (need > hl) { w = need; changed = true; }
+        }
+        if (changed) {
+            const V3 nh = inv[j * mStride].mul(T * along[j] + u * w);
+            if (finite(nh)) half[j] = nh;
+        }
+    }
+}
+
+void packStrandTangents(const TangentRest& tr, size_t s, const V3* cen, const V3* half, bool snap, const TangentOut& tan,
+                        float* dyn, const V3* sideHalf) {
+    const size_t P = tr.points;
+    if (P < 2 || !tan.bytes || !dyn || (s + 1) * P * 2 > tr.sign.size() || (s + 1) * P > tr.restT.size()) return;
+    bool changed = false;
+    for (size_t j = 0; j < P; ++j) {
+        const size_t i = s * P + j;
+        const V3 G = j == 0 ? cen[1] - cen[0] : (j + 1 == P ? cen[P - 1] - cen[P - 2] : (cen[j + 1] - cen[j - 1]) * 0.5f);
+        const V3 Sd = half[j] * 2.0f;
+
+        const V3 Ss = sideHalf ? sideHalf[j] * 2.0f : Sd;
+        const float tl2 = dot(G, G), sw2 = dot(Sd, Sd), ss2 = dot(Ss, Ss);
+
+        const V3 Bp = Ss * tl2 - G * dot(Ss, G);
+        const float bp2 = dot(Bp, Bp);
+        int mode = 0;
+        V3 T{}, Bs{};
+
+        if (tl2 >= 1e-12f && tl2 <= 1e30f && sw2 >= 1e-12f && sw2 <= 1e30f && ss2 >= 1e-12f && ss2 <= 1e30f && bp2 <= 1e30f &&
+            bp2 >= 0.0025f * ss2 * tl2 * tl2) {
+            T = G * (1.0f / std::sqrt(tl2));
+            Bs = Bp * (1.0f / std::sqrt(bp2));
+            mode = 2;
+            if (snap) {
+                const V3 dT = T - tr.restT[i], dB = Bs - tr.restB[i];
+                if (dot(dT, dT) < kTanSnap2 && dot(dB, dB) < kTanSnap2) mode = 1;
+            }
+        }
+
+        uint64_t e = 0;
+        if (mode == 2) {
+            const V3 Nn = cross3(Bs, T);
+            e = packFrame(Nn, T, Bs);
+        }
+        for (size_t k = 0; k < 2; ++k) {
+            const size_t v = 2 * i + k;
+            uint64_t nw;
+            float w;
+            if (mode == 2) {
+                constexpr uint64_t kFlip[4] = {0, 0x0000000000FFFFFFull, 0xFF000000FF000000ull, 0xFF000000FFFFFFFFull};
+                const uint8_t sg = tr.sign[v];
+                nw = e ^ kFlip[sg & 3];
+                w = (sg & 2) ? -Bs.x : Bs.x;
+            } else if (mode == 1) {
+                std::memcpy(&nw, &tr.pack[v * 8], 8);
+                w = tr.packW[v];
+            } else {
+                std::memcpy(&nw, &tr.orig[v * 8], 8);
+                w = tr.origW[v];
+            }
+            uint8_t* d = tan.bytes + v * tan.stride;
+            uint64_t cur;
+            std::memcpy(&cur, d, 8);
+            if (cur != nw) { std::memcpy(d, &nw, 8); changed = true; }
+            dyn[v * 4 + 3] = w;
+        }
+    }
+    if (changed && tan.dirty) tan.dirty[s] = 1;
+}
+
+V3 StrandSim::fillShift(size_t s) const {
+    if (s >= fillAnchor_.size() || helmetActive_ || shell_) return {};
+    const size_t base = layout_.strands - fillSupport_.size();
+    if (s < base && s < layout_.cardStrands) return {};
+    const size_t f = s < base ? fillSupport_.size() : s - base;
+    if (sdf_ && sdfPrevOk_ && sdfLastN_ > 0 && f < fillSupport_.size() && fillSupport_[f].point >= 0 && fillSupport_[f].offScalp) {
+        const size_t i = size_t(fillSupport_[f].point);
+        const uint8_t peg = fillSupport_[f].peg;
+        if (peg && !pointDrawn(uint32_t(s), peg - 1)) return {};
+        const uint32_t parent = uint32_t(i / layout_.points), j = uint32_t(i % layout_.points);
+        const size_t end = (s + 1) * layout_.points;
+        if (end <= o_.size() && end <= t_.size() && pointDrawn(parent, j) && pointDrawn(parent, j + 1)) {
+            const float scale = strandScale(parent);
+            const V3 a = t_[i] + o_[i] * scale;
+            const V3 b = t_[i+1] + o_[i+1] * scale;
+            const size_t root = s * layout_.points;
+
+            const float childScale = strandScale(s);
+            const size_t knot = root + (peg ? peg - 1 : 0);
+            const V3 p = t_[knot] + o_[knot] * childScale;
+            const V3 edge = b - a;
+            float t = fillSupport_[f].t;
+            if (peg) t = std::clamp(dot(p - a, edge) / std::max(dot(edge, edge), 1e-8f), 0.0f, 1.0f);
+            const V3 delta = a + edge * t - p;
+            const float d2 = dot(delta, delta);
+            const float gap = peg ? 0.18f : 0.25f;
+            if (!(d2 > gap * gap) || !std::isfinite(d2)) return {};
+            const float d = std::sqrt(d2);
+            const V3 shift = delta * (std::min(d - gap, 3.5f) / d);
+
+            const M34& toSdf = sdfSub_[sdfLastN_ - 1].toSdf;
+            float weight = 1.0f;
+            for (size_t k = root; k < end; ++k) {
+                if (peg && !pointDrawn(uint32_t(s), uint32_t(k - root))) continue;
+                const V3 to = t_[k] + o_[k] * childScale + shift;
+                const float room = sdf_->distance(toSdf.point(to));
+                if (!(room > 0.02f)) return {};
+                weight = std::min(weight, (room - 0.02f) * 5.0f);
+            }
+            return shift * weight;
+        }
+    }
+    if (fillAnchor_[s] < 0) return {};
+    const size_t i = size_t(fillAnchor_[s]);
+    if (i >= o_.size() || !pointDrawn(uint32_t(i / layout_.points), uint32_t(i % layout_.points))) return {};
+    const V3 delta = o_[i] * strandScale(i / layout_.points);
+    const float d2 = dot(delta, delta);
+    return d2 > 4.0f ? delta * (2.0f / std::sqrt(d2)) : delta;
+}
+
+void StrandSim::write(float* dyn, const WriteGuard* guard, const TangentOut* tan, const ViewInput* view, V3* centresOut) const {
+    const size_t P = layout_.points;
+    const std::shared_ptr<const std::vector<uint8_t>> tailTrim = std::atomic_load(&tailTrim_);
+
+    float faceK = 0.0f, minHalfK = 0.0f;
+    if (view && view->mats && view->mats->size() > headBone_ && finite(view->cam) && view->focalPx > 1.0f && view->focalPx < 1e6f) {
+        faceK = view->faceCamera > 0.0f ? std::min(view->faceCamera, 1.0f) : 0.0f;
+        minHalfK = (view->minPixelWidth > 0.0f && view->minPixelWidth < 64.0f) ? 0.5f * view->minPixelWidth / view->focalPx : 0.0f;
+    }
+    const bool viewOn = (faceK > 0.0f || minHalfK > 0.0f) && P >= 2;
+    M34 viewHead = M34::zero();
+    M3 viewInv;
+    if (viewOn) viewHead.addScaled((*view->mats)[headBone_], 1.0f);
+    const bool viewHeadOK = viewOn && invertLinear(viewHead, viewInv);
+    auto blendView = [&](size_t idx) -> M34 {
+        const auto& mats = *view->mats;
+        const size_t nm = mats.size();
+        const PointSkin& sk = skin_[idx];
+        M34 m = M34::zero();
+        float wsum = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            const float w = sk.w[k];
+            if (w <= 0.0f || sk.bone[k] >= nm) continue;
+            m.addScaled(mats[sk.bone[k]], w);
+            wsum += w;
+        }
+        return wsum >= 1e-4f ? m : mats[headBone_];
+    };
+
+    const bool tanOn = dyn && tan && tan->bytes && tr_.sign.size() == size_t(layout_.strands) * P * 2 && tr_.restT.size() == size_t(layout_.strands) * P;
+
+    const bool ownSide = tanOn && tan->ownSide && viewOn && faceK > 0.0f;
+
+    constexpr size_t kMaxWG = 24;
+    Ctx::Col wcols[kMaxWG];
+    size_t nW = 0;
+    float slack = 0.0f;
+    const bool useGuard = guard && guard->cols && guard->mats && guard->mats->size() > headBone_ && P <= 64 &&
+                          sLo_.size() == layout_.strands && !needReset_;
+    if (useGuard) {
+        const V3 hcNow = (*guard->mats)[headBone_].point(headCentreSkin_);
+        slack = (finite(hcNow) ? len(hcNow - headCentre_) : 0.0f) + 1.0f;
+        V3 lo = sLo_[0], hi = sHi_[0];
+        for (size_t s = 1; s < layout_.strands; ++s) {
+            lo = {std::min(lo.x, sLo_[s].x), std::min(lo.y, sLo_[s].y), std::min(lo.z, sLo_[s].z)};
+            hi = {std::max(hi.x, sHi_[s].x), std::max(hi.y, sHi_[s].y), std::max(hi.z, sHi_[s].z)};
+        }
+        lo -= V3{slack, slack, slack};
+        hi += V3{slack, slack, slack};
+        for (int pass = 0; pass < 2 && nW < kMaxWG; ++pass) {
+            for (const Capsule& cap : *guard->cols) {
+                const bool isHand = (cap.flags & kColHand) != 0;
+                if (!(cap.flags & (kColHand | kColExternal)) || isHand != (pass == 0)) continue;
+                if (!finite(cap.a) || !finite(cap.b) || !(cap.r > 0.0f) || !std::isfinite(cap.r)) continue;
+                const float g = cap.r + guard->colliderMargin;
+                Ctx::Col col{cap, (cap.a + cap.b) * 0.5f, 0, {}, {}};
+                const float reach = len(cap.b - cap.a) * 0.5f + g;
+                col.reach2 = reach * reach;
+                col.lo = {std::min(cap.a.x, cap.b.x) - g, std::min(cap.a.y, cap.b.y) - g, std::min(cap.a.z, cap.b.z) - g};
+                col.hi = {std::max(cap.a.x, cap.b.x) + g, std::max(cap.a.y, cap.b.y) + g, std::max(cap.a.z, cap.b.z) + g};
+                if (col.lo.x > hi.x || col.hi.x < lo.x || col.lo.y > hi.y || col.hi.y < lo.y || col.lo.z > hi.z || col.hi.z < lo.z) continue;
+                wcols[nW++] = col;
+                if (nW >= kMaxWG) break;
+            }
+        }
+    }
+
+    const std::vector<M34>* shellMats = (view && view->mats && view->mats->size() > headBone_) ? view->mats
+                                      : ((guard && guard->mats && guard->mats->size() > headBone_) ? guard->mats : nullptr);
+    bool shellOn = shell_ && shellSide_.size() == size_t(layout_.strands) * P;
+    M34 shellFromHeadNow, shellToHeadNow;
+    if (shellOn && shellMats) {
+        shellFromHeadNow = (*shellMats)[headBone_] * shellToSkin_;
+        shellOn = invertAffine(shellFromHeadNow, shellToHeadNow);
+    }
+    auto blendMat = [&](size_t idx) -> M34 {
+        const auto& mats = *guard->mats;
+        const size_t nm = mats.size();
+        const PointSkin& sk = skin_[idx];
+        M34 m = M34::zero();
+        float wsum = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            const float w = sk.w[k];
+            if (w <= 0.0f || sk.bone[k] >= nm) continue;
+            m.addScaled(mats[sk.bone[k]], w);
+            wsum += w;
+        }
+        return wsum >= 1e-4f ? m : mats[headBone_];
+    };
+
+    const auto& drawMats = shellMats ? *shellMats : lastMats_;
+
+    auto posed = [&](const PointSkin& sk) {
+        M34 M = M34::zero();
+        float sum = 0;
+        for (int k = 0; k < 4; ++k) {
+            if (!(sk.w[k] > 0) || sk.bone[k] >= drawMats.size()) continue;
+            M.addScaled(drawMats[sk.bone[k]], sk.w[k]);
+            sum += sk.w[k];
+        }
+        return sum > 1e-4f ? M : drawMats[headBone_];
+    };
+    auto matchPoint = [](V3 v, const M34& ref, const M34& dst) {
+        M3 inv;
+        if (!invertLinear(dst, inv)) return v;
+        const V3 delta = inv.mul(ref.point(v) - dst.point(v));
+        return finite(delta) && dot(delta, delta) < 4096.0f ? v + delta : v;
+    };
+    auto one = [&](size_t s) {
+      const bool inWater = s < submerged_.size() && submerged_[s];
+      const float keep = inWater ? 1.0f : 1.0f - wetThin_ * (s < patch_.size() ? patch_[s] : 1.0f);
+      const bool collapse = !inWater && wetCollapse_ > 0.001f && !dWisp_.empty();
+      const float wk = (!wetFull_.empty() && s < wkS_.size()) ? wkS_[s] : 0.0f;
+      const float rMin = s < rootR_.size() ? rootR_[s] : 0.0f;
+      constexpr size_t kMaxP = 64;
+      V3 cen[kMaxP], half[kMaxP];
+      bool shaped = false;
+      const bool wetLines = wk > 1e-4f && dWispWet_.size() == dWisp_.size();
+      auto restBase = [&](size_t idx) -> V3 {
+          return (helmetActive_ ? (restC_[idx] + helmetDelta_[idx]) : restC_[idx]) + headFixAt(idx);
+      };
+      const V3 shift = fillShift(s);
+      const float scaleS = strandScale(s);
+      for (size_t i = s * P; i < (s + 1) * P; ++i) {
+        const size_t j = i - s * P;
+        const float freeK = helmetActive_ ? (1.0f - helmetTuck_[i]) : 1.0f;
+        const float wk_i = wk * freeK;
+
+        const V3 d = inv_[i].mul(drawOffset(i) * scaleS + (t_[i] - tBone_[i]) + shift);
+        {
+            const V3 rb = restBase(i);
+            V3 v = rb + d;
+            half[j] = (rest_[2 * i + 1] - restC_[i]) * keep;
+
+            if (i < wetEff_.size()) v += wetEff_[i];
+            V3 wetShape{};
+            if (collapse && freeK > 0.01f) {
+                const float u = float(i - s * P) / float(P - 1);
+
+                const float cl = std::min(wetCollapse_ * std::pow(u, 1.4f), 1.0f);
+                const V3 dW = wetLines ? dWisp_[i] + (dWispWet_[i] - dWisp_[i]) * wk_i : dWisp_[i];
+                const V3 q = dW * -1.0f;
+                V3 qr = q;
+                if (wetTwist_ > 1e-4f && !curlA_.empty()) {
+                    const float th = 6.2831853f * wetTwist_ * u * u;
+                    const V3& A = curlA_[i];
+                    const V3& Bv = curlB_[i];
+                    const float qa = dot(q, A), qb = dot(q, Bv), cs = std::cos(th), sn = std::sin(th);
+                    qr = q - A * qa - Bv * qb + A * (qa * cs - qb * sn) + Bv * (qa * sn + qb * cs);
+                }
+                wetShape += dW + qr * (1.0f - cl);
+                if (wetLockC_ > 1e-4f && !dLock_.empty()) {
+                    const V3 dL = wetLines && dLockWet_.size() == dLock_.size() ? dLock_[i] + (dLockWet_[i] - dLock_[i]) * wk_i : dLock_[i];
+                    wetShape += (dL - dW) * (wetLockC_ * u);
+                }
+            }
+            if (!inWater && freeK > 0.01f && (wetCurl_ > 0.001f || wetMess_ > 0.001f) && !curlA_.empty() && s < curlWisp_.size() && curlWisp_[s] >= 0) {
+                const size_t w = size_t(curlWisp_[s]);
+                const float u = float(i - s * P) / float(P - 1);
+                const float pt = s < patch_.size() ? patch_[s] : 1.0f;
+                const float ph = 6.2831853f * rootDist_[i] / curlLen_[w] + curlPh_[w];
+                wetShape += (curlA_[i] * std::cos(ph) + curlB_[i] * std::sin(ph)) * std::min(wetCurl_ * pt * u, curlRMax_[w]);
+                const V3 m = messW_[w];
+                wetShape += (curlA_[i] * dot(m, curlA_[i]) + curlB_[i] * dot(m, curlB_[i])) * (wetMess_ * pt * u * std::sqrt(u));
+            }
+            wetShape *= freeK;
+            if (dot(wetShape, wetShape) > 1e-10f) {
+                v += wetShape;
+                shaped = true;
+
+                if (rMin > 0.0f && j > 0) {
+                    const float rLim = std::min(rMin, len(rb - headCentreSkin_));
+                    const V3 r = v - headCentreSkin_;
+                    const float rl = len(r);
+                    if (rl > 1e-4f && rl < rLim) v = headCentreSkin_ + r * (rLim / rl);
+                }
+            }
+            cen[j] = v;
+        }
+      }
+
+      if (shaped && P <= kMaxP)
+          for (size_t j = 1; j < P; ++j) {
+              const float L = len(restBase(s * P + j) - restBase(s * P + j - 1));
+              const V3 e = cen[j] - cen[j - 1];
+              const float el = len(e);
+              if (el > 1e-6f) cen[j] = cen[j - 1] + e * (L / el);
+          }
+
+      bool guardMoved = false;
+      if (nW) {
+          const V3 lo = sLo_[s] - V3{slack, slack, slack}, hi = sHi_[s] + V3{slack, slack, slack};
+          const Ctx::Col* hits[kMaxWG];
+          size_t nh = 0;
+          for (size_t k = 0; k < nW; ++k) {
+              const Ctx::Col& col = wcols[k];
+              if (col.lo.x > hi.x || col.hi.x < lo.x || col.lo.y > hi.y || col.hi.y < lo.y || col.lo.z > hi.z || col.hi.z < lo.z) continue;
+              hits[nh++] = &col;
+          }
+          bool rootIn = false;
+          M34 Ms[kMaxP];
+          V3 W0[kMaxP], W[kMaxP];
+          if (nh) {
+              for (size_t j = 0; j < P; ++j) {
+                  Ms[j] = blendMat(s * P + j);
+                  W0[j] = W[j] = Ms[j].point(cen[j]);
+              }
+              for (size_t k = 0; k < nh; ++k) {
+                  const Capsule& cap = hits[k]->cap;
+                  rootIn |= len(W0[0] - capAxisPoint(cap, W0[0])) < cap.r + guard->colliderMargin;
+              }
+          }
+          bool any = false;
+          for (size_t j = 1; nh && !rootIn && j < P; ++j) {
+              const size_t i = s * P + j;
+              const float freeK = helmetActive_ ? (1.0f - helmetTuck_[i]) : 1.0f;
+              if (freeK < 0.01f) continue;
+              const float L = len(W0[j] - W0[j - 1]);
+              if (any) {
+                  const V3 e = W[j] - W[j - 1];
+                  const float el = len(e);
+                  if (el > 1e-6f) W[j] = W[j - 1] + e * (L / el);
+              }
+              const V3 w0 = W[j];
+              bool turned = false;
+              for (int round = 0; round < 2; ++round) {
+                  bool hit = false;
+                  for (size_t k = 0; k < nh; ++k) hit |= turnSegOut(W[j - 1], W[j], L, *hits[k], guard->colliderMargin);
+                  if (!hit) break;
+                  any = turned = true;
+              }
+
+              if (turned) {
+                  const V3 a = w0 - W[j - 1], bv = W[j] - W[j - 1];
+                  const float la = len(a), lb = len(bv);
+                  if (la > 1e-6f && lb > 1e-6f) {
+                      const V3 au = a * (1.0f / la), bu = bv * (1.0f / lb);
+                      const float cs = std::clamp(dot(au, bu), -1.0f, 1.0f);
+                      if (cs < std::cos(kGuardTurn)) {
+                          const V3 pr = bu - au * cs;
+                          const float pl = len(pr);
+                          W[j] = pl > 1e-6f ? W[j - 1] + (au * std::cos(kGuardTurn) + pr * (std::sin(kGuardTurn) / pl)) * L : w0;
+                      }
+                  }
+              }
+          }
+          for (size_t j = 1; any && j < P; ++j) {
+              const size_t i = s * P + j;
+              const float freeK = helmetActive_ ? (1.0f - helmetTuck_[i]) : 1.0f;
+              M3 invM;
+              if (freeK >= 0.01f && invertLinear(Ms[j], invM)) {
+                  const V3 dc = invM.mul((W[j] - W0[j]) * freeK);
+                  if (finite(dc)) cen[j] += dc;
+              }
+          }
+          guardMoved = any;
+      }
+
+      if (rootHide_.size() == size_t(layout_.strands) && rootHide_[s] > 0 && rootHide_[s] < P) {
+          const size_t e = rootHide_[s];
+          for (size_t j = 0; j < e; ++j) {
+              cen[j] = cen[e];
+              half[j] = {};
+          }
+      }
+
+      if (deepHide_.size() == size_t(layout_.strands) * P) {
+          size_t first = P;
+          for (size_t j = 0; j < P; ++j) if (deepHide_[s * P + j]) { first = j; break; }
+          if (first < P) {
+              const size_t keep = first <= 1 ? 0 : first - 1;
+              for (size_t j = (first <= 1 ? 0 : first); j < P; ++j) {
+                  cen[j] = cen[keep];
+                  half[j] = {};
+              }
+          }
+      }
+
+      if (fragHide_.size() == size_t(layout_.strands) * P)
+          for (size_t j = 0; j < P; ++j)
+              if (fragHide_[s * P + j]) half[j] = {};
+
+      if (earHide_.size() == size_t(layout_.strands) * P)
+          for (size_t j = 0; j < P; ++j)
+              if (earHide_[s * P + j]) half[j] = {};
+
+      if (reveal_ < 0.999f && !strandRevealed(s))
+          for (size_t j = 0; j < P; ++j) half[j] = {};
+
+      size_t seam = P, last = P;
+      if (tailTrim && s < tailTrim->size()) {
+          const size_t cut = (*tailTrim)[s];
+          if (cut < P) {
+              last = cut;
+              if (strandReversed(uint32_t(s))) {
+                  if (cut) seam = cut - 1;
+                  for (size_t j = 0; j < cut; ++j) half[j] = {};
+              } else {
+                  seam = cut + 1;
+                  for (size_t j = cut + 1; j < P; ++j) half[j] = {};
+              }
+          }
+      }
+
+      if (tailTrim && layout_.cardStrands && s >= layout_.cardStrands && !keptFollow_ && !helmetActive_) {
+          const bool reversed = strandReversed(uint32_t(s));
+          auto row = [&](size_t u) { return reversed ? P - 1 - u : u; };
+
+          size_t rows = P;
+          while (rows && dot(half[row(rows - 1)], half[row(rows - 1)]) <= 1e-12f) --rows;
+          const size_t keepRows = shortFillRows(uint32_t(s), rows);
+          for (size_t u = keepRows; u < rows; ++u) half[row(u)] = {};
+      }
+      if (helmetActive_) {
+          if (helmetHide_[s * P]) {
+              for (size_t j = 0; j < P; ++j) {
+                  cen[j] = helmetOriginSkin_;
+                  half[j] = {};
+              }
+          } else {
+              size_t lastVis = 0;
+              for (size_t j = 1; j < P; ++j) {
+                  if (!helmetHide_[s * P + j]) {
+                      lastVis = j;
+                  } else {
+                      cen[j] = cen[lastVis];
+                      half[j] = {};
+                  }
+              }
+          }
+      }
+
+      if (shellOn && (shaped || guardMoved || drawScale_ < 0.999f) && P <= kMaxP) {
+          M34 Mb[kMaxP];
+          V3 Q[kMaxP];
+          float segL[kMaxP];
+          for (size_t j = 0; j < P; ++j) {
+              const size_t i = s * P + j;
+              if (shellMats) {
+                  const size_t nm = shellMats->size();
+                  const PointSkin& sk = skin_[i];
+                  Mb[j] = M34::zero();
+                  float wsum = 0.0f;
+                  for (int k = 0; k < 4; ++k)
+                      if (sk.w[k] > 0.0f && sk.bone[k] < nm) { Mb[j].addScaled((*shellMats)[sk.bone[k]], sk.w[k]); wsum += sk.w[k]; }
+                  if (wsum < 1e-4f) Mb[j] = (*shellMats)[headBone_];
+                  Q[j] = shellToHeadNow.point(Mb[j].point(cen[j]));
+              } else {
+                  Q[j] = skinToShell_.point(cen[j]);
+              }
+              segL[j] = j ? len(Q[j] - Q[j - 1]) : 0.0f;
+          }
+          const bool hideOn = helmetActive_ && helmetHide_.size() == shellSide_.size();
+          bool movedAny = false;
+          uint64_t movedBits = 0;
+          for (size_t j = 1; j < P; ++j) {
+              const size_t i = s * P + j;
+              if (hideOn && helmetHide_[i]) break;
+              V3 q = Q[j];
+              if (movedAny) {
+                  const V3 e = q - Q[j - 1];
+                  const float el = len(e);
+                  if (el > 1e-6f) q = Q[j - 1] + e * (segL[j] / el);
+              }
+              const uint8_t side = shellSide_[i];
+              if (side == 1 || side == 2) {
+                  const bool inside = side == 1;
+                  HelmetShell::Q sq;
+                  for (int round = 0; round < 4; ++round) {
+                      if (!shell_->query(q, sq)) break;
+                      const float lim = inside ? sq.lim : sq.out;
+                      if (inside ? sq.r <= lim + 0.02f : sq.r >= lim - 0.02f) break;
+                      if (round < 3) {
+                          turnToReach(Q[j - 1], q, segL[j], sq.ro, lim, inside);
+                          continue;
+                      }
+                      const V3 d = q - sq.ro;
+                      const float dl = len(d);
+                      if (dl > 1e-5f) q = sq.ro + d * (lim / dl);
+                  }
+              }
+              if (finite(q) && len(q - Q[j]) > 1e-5f) {
+                  movedAny = true;
+                  movedBits |= 1ull << j;
+                  Q[j] = q;
+              }
+          }
+          for (size_t j = 1; movedAny && j < P; ++j) {
+              if (!((movedBits >> j) & 1ull)) continue;
+              V3 c2;
+              if (shellMats) {
+                  M34 inv;
+                  if (!invertAffine(Mb[j], inv)) continue;
+                  c2 = inv.point(shellFromHeadNow.point(Q[j]));
+              } else {
+                  c2 = shellToSkin_.point(Q[j]);
+              }
+              if (finite(c2)) cen[j] = c2;
+          }
+      }
+
+      V3 ownHalf[kMaxP];
+      bool haveOwn = false;
+      if (viewOn && P <= kMaxP) {
+          if (ownSide) {
+              std::copy(half, half + P, ownHalf);
+              haveOwn = true;
+          }
+          const size_t prefix = headRows_[s];
+          if (prefix == P) {
+              viewRibbon(P, cen, half, &viewHead, &viewInv, &viewHeadOK, 0, view->cam, faceK, minHalfK);
+          } else {
+              M34 Mv[kMaxP];
+              M3 Iv[kMaxP];
+              bool okM[kMaxP];
+              for (size_t j = 0; j < prefix; ++j) {
+                  Mv[j] = viewHead;
+                  Iv[j] = viewInv;
+                  okM[j] = viewHeadOK;
+              }
+              for (size_t j = prefix; j < P; ++j) {
+                  Mv[j] = blendView(s * P + j);
+                  okM[j] = dot(half[j], half[j]) > 1e-12f && invertLinear(Mv[j], Iv[j]);
+              }
+              viewRibbon(P, cen, half, Mv, Iv, okM, 1, view->cam, faceK, minHalfK);
+          }
+      }
+      if (shellOn && dyn && shellTgt_.size() == shellSide_.size() && P <= kMaxP) {
+          M34 toHead = shellToHeadNow;
+          bool haveFrame = shellMats != nullptr;
+          for (size_t j = 1; j < P; ++j) {
+              const size_t i = s * P + j;
+              if (!(shellTgt_[i] & 4u)) continue;
+              if (!haveFrame) {
+                  if (drawMats.size() <= headBone_ || !invertAffine(drawMats[headBone_] * shellToSkin_, toHead)) break;
+                  haveFrame = true;
+              }
+              const M34 m = toHead * posed(skin_[i]);
+              const float outer = shell_->outClear();
+
+              auto inset = [&](const V3& p, float bound, bool point) {
+                  HelmetShell::Q q;
+                  if (!shell_->query(p, q) || q.r < 1.0f) return V3{};
+                  float limit = q.out - outer - 0.015f;
+
+                  if (point && q.dip > 0.30f && q.lim <= q.flr + 0.01f && q.r > q.flr - 0.14f &&
+                      sdf_ && sdfLastN_) {
+                      const float gap = std::clamp((q.dip - 0.30f) * 0.90f, 0.0f, 0.14f);
+                      const float room = std::max(0.0f, sdf_->distance(p) - 0.04f);
+                      limit = std::min(limit, std::max(q.flr - gap, q.r - room));
+                  }
+                  const float dr = std::clamp(q.r - limit, 0.0f, bound);
+                  return (q.ro - p) * (dr / q.r);
+              };
+              const V3 x = m.point(cen[j]);
+              const V3 v = inset(x, 0.4f, true);
+              M3 inv;
+              if (dot(v, v) > 1.e-10f && invertLinear(m, inv)) cen[j] += inv.mul(v);
+              if (j + 1 < P && shellSide_[i + 1] == 1) {
+                  const M34 next = toHead * posed(skin_[i + 1]);
+                  const V3 y = next.point(cen[j + 1]);
+                  const V3 shift = inset((m.point(cen[j]) + y) * 0.5f, 0.24f, false);
+                  M3 invNext;
+                  if (dot(shift, shift) > 1.e-10f && invertLinear(m, inv) && invertLinear(next, invNext)) {
+                      cen[j] += inv.mul(shift);
+                      cen[j + 1] += invNext.mul(shift);
+                  }
+              }
+              if (dot(half[j], half[j]) < 1e-10f) continue;
+              auto breaches = [&](float w) {
+                  HelmetShell::Q q;
+                  const V3 x = m.point(cen[j] + half[j] * w);
+                  return shell_->query(x, q) && q.r > q.out - outer;
+              };
+              if (!breaches(1.0f) && !breaches(-1.0f)) continue;
+              float scale = 0.5f;
+              for (int k = 0; k < 3 && (breaches(scale) || breaches(-scale)); ++k) scale *= 0.5f;
+              half[j] *= scale;
+          }
+      }
+      for (size_t j = 0; j < P; ++j) {
+          const size_t i = s * P + j;
+          if (centresOut) centresOut[i] = cen[j];
+          if (!dyn) continue;
+          float* dst = dyn + (2 * i) * 4;
+          const V3 a = cen[j] - half[j], c2 = cen[j] + half[j];
+          dst[0] = a.x; dst[1] = a.y; dst[2] = a.z;
+          dst[4] = c2.x; dst[5] = c2.y; dst[6] = c2.z;
+      }
+
+      if (dyn && seam < P) {
+          V3 v = cen[last];
+          if (drawMats.size() > headBone_) {
+              const auto& a = skin_[s * P + last];
+              const auto& b = skin_[s * P + seam];
+              if (std::memcmp(&a, &b, sizeof(PointSkin)) != 0) v = matchPoint(v, posed(a), posed(b));
+          }
+          float* dst = dyn + (s * P + seam) * 8;
+          dst[0] = dst[4] = v.x; dst[1] = dst[5] = v.y; dst[2] = dst[6] = v.z;
+      }
+
+      if (tanOn && P >= 2) packStrandTangents(tr_, s, cen, half, tSnap_, *tan, dyn, haveOwn ? ownHalf : nullptr);
+    };
+    if (parallelWrite_ && order_.size() == layout_.strands) std::for_each(std::execution::par, order_.begin(), order_.end(), one);
+    else for (size_t s = 0; s < layout_.strands; ++s) one(s);
+
+    const bool keptHave = dyn && !keptRest_.empty() && keptRest_.size() == layout_.extra;
+    const bool keptHelm = keptHave && helmetActive_ && keptHelmetDelta_.size() == keptRest_.size();
+    const bool keptBind = keptHave && keptFollow_ && keptW_.size() == keptRest_.size() * kKeptK;
+    const bool capOn = hasCapSkin_ && !keptHelm && !helmetActive_;
+    const bool restore = keptRestore_ > 0 || releaseKept_;
+    if (keptHave && (keptBind || keptHelm || restore || capOn)) {
+        const size_t base = size_t(layout_.strands) * P * 2;
+        const bool keptHideOn = keptHelm && keptHelmetHide_.size() == keptRest_.size();
+        const bool keptTuckOn = keptHelm && keptHelmetTuck_.size() == keptRest_.size();
+        for (size_t k = 0; k < keptRest_.size(); ++k) {
+            float* dst = dyn + (base + k) * 4;
+
+            if (capOn && k >= keptRest_.size() - layout_.cap) {
+                V3 v = keptRest_[k] + capOffset(k);
+
+                const auto& skin = keptSkin_[k];
+                const bool rigid = skin.bone[0] == headBone_ && skin.w[0] == 1.0f;
+                if (!rigid && !keptFollow_ && drawMats.size() > headBone_)
+                    v = matchPoint(v, drawMats[headBone_], posed(skin));
+                dst[0] = v.x; dst[1] = v.y; dst[2] = v.z;
+                continue;
+            }
+            if (arc_.active && arc_.woven && keptBind && !helmetActive_ && tailTrim && k < keptRest_.size() - layout_.cap) {
+                const V3 v = keptRest_[k] + arc_.offset(keptRest_[k]);
+                dst[0] = v.x; dst[1] = v.y; dst[2] = v.z;
+                continue;
+            }
+            if (keptHideOn && keptHelmetHide_[k]) {
+                dst[0] = helmetOriginSkin_.x; dst[1] = helmetOriginSkin_.y; dst[2] = helmetOriginSkin_.z;
+                continue;
+            }
+            V3 d{};
+            float wsum = 0.0f;
+            const float freeK = keptTuckOn ? (1.0f - keptHelmetTuck_[k]) : 1.0f;
+            if (keptBind && freeK > 0.0f) {
+                const float mk = k < keptMob_.size() ? keptMob_[k] : 1.0f;
+                for (int m = 0; m < kKeptK; ++m) {
+                    const float w = keptW_[k * kKeptK + m];
+                    if (w <= 0.0f) continue;
+                    const size_t i = keptIdx_[k * kKeptK + m];
+                    if (i >= o_.size()) continue;
+                    d += (headFixAt(i) + inv_[i].mul(drawOffset(i) * strandScale(i / P) + (t_[i] - tBone_[i])) * mk) * w;
+                    wsum += w;
+                }
+                if (wsum > 0.0f && finite(d)) d *= freeK;
+                else { d = {}; wsum = 0.0f; }
+            }
+            if (!keptHelm && !restore && wsum <= 0.0f) continue;
+            V3 v = (keptHelm ? (keptRest_[k] + keptHelmetDelta_[k]) : keptRest_[k]) + d;
+            if (shellOn && keptHelm && freeK > 0.01f && wsum > 0.0f && k < keptShellSide_.size() && keptShellSide_[k] == 1) {
+                const V3 q = skinToShell_.point(v);
+                HelmetShell::Q sq;
+                if (shell_->query(q, sq) && sq.r > sq.lim) {
+                    const V3 rd = q - sq.ro;
+                    const float dl = len(rd);
+                    if (dl > 1e-5f) {
+                        const V3 clamped = shellToSkin_.point(sq.ro + rd * (sq.lim / dl));
+                        if (finite(clamped)) v = clamped;
+                    }
+                }
+            }
+            if (!finite(v)) continue;
+            dst[0] = v.x; dst[1] = v.y; dst[2] = v.z;
+        }
+
+        if (!keptTip_.empty() && keptBind && tailTrim && !helmetActive_ && tipCovered(*tailTrim)) {
+            for (uint16_t k : keptTip_) {
+                V3 v = keptTipRoot_;
+                if (drawMats.size() > headBone_) v = matchPoint(v, drawMats[headBone_], posed(keptSkin_[k]));
+                float* dst = dyn + (base + k) * 4;
+                dst[0] = v.x; dst[1] = v.y; dst[2] = v.z;
+            }
+        }
+    }
+}
+
+void StrandSim::findKeptTip() {
+    if (layout_.points != 12 || layout_.cap > layout_.extra ||
+        keptRest_.size() != layout_.extra || keptSkin_.size() != keptRest_.size()) return;
+    const size_t count = layout_.extra - layout_.cap;
+    const bool orc12 = layout_.strands == 2283 && layout_.cardStrands == 2014 && count == 238;
+    const bool elf09 = layout_.strands == 2696 && layout_.cardStrands == 2427 && count == 288;
+    if (!orc12 && !elf09) return;
+
+    constexpr uint16_t orcRing[] = {221,148,160,172,184};
+    constexpr uint16_t orcSeam[] = {234,233,235,236,237};
+    const int rows = orc12 ? 5 : 12, sides = orc12 ? 12 : 8;
+    std::vector<uint16_t> ids;
+    ids.reserve(rows * (sides + 1));
+    V3 root{};
+    for (int r = 0; r < rows; ++r) {
+        const uint16_t start = orc12 ? orcRing[r] : uint16_t(128 + 8 * r);
+        const uint16_t seam = orc12 ? orcSeam[r] : uint16_t(274 + r);
+        const V3 gap = keptRest_[orc12 ? start : start + 2] - keptRest_[seam];
+        if (!(dot(gap, gap) <= 0.01f)) return;
+        const float split = orc12 ? r * 0.125f : (r <= 6 ? r / 12.0f : (r - 6) * 0.1f);
+        for (int t = 0; t <= sides; ++t) {
+            const uint16_t k = t < sides ? uint16_t(start + t) : seam;
+            const auto& sk = keptSkin_[k];
+            unsigned pair = 0;
+            float total = 0.0f;
+            for (size_t j = 0; j < 4; ++j) {
+                total += sk.w[j];
+                if (sk.bone[j] != headBone_ && std::fabs(sk.w[j] - split) < 0.005f) ++pair;
+            }
+            if (!(std::fabs(total - 1.0f) < 0.01f) || (r && pair < 2)) return;
+            ids.push_back(k);
+            if (!r && t < sides) root += keptRest_[k];
+        }
+    }
+    if (!finite(root)) return;
+    keptTipRoot_ = root * (1.0f / float(sides));
+    keptTipWidth_ = uint16_t(sides + 1);
+    keptTip_ = std::move(ids);
+}
+
+bool StrandSim::tipCovered(const std::vector<uint8_t>& cut) const {
+    if (keptSkin_.size() != keptRest_.size() || cut.size() != layout_.strands || keptIdx_.size() != keptW_.size() ||
+        keptW_.size() != keptRest_.size() * kKeptK || keptTipWidth_ < 2 ||
+        keptTip_.size() < 3u * keptTipWidth_) return false;
+
+    const size_t P = layout_.points, sides = keptTipWidth_ - 1;
+    for (size_t r = keptTip_.size() - 3u * keptTipWidth_; r < keptTip_.size(); r += keptTipWidth_) {
+        size_t covered = 0;
+        for (size_t t = 0; t < sides; ++t) {
+            const size_t row = keptTip_[r + t] * kKeptK;
+            float support = 0.0f;
+            for (size_t j = row; j < row + kKeptK; ++j) {
+                if (!(keptW_[j] > 0.0f)) continue;
+                const size_t id = keptIdx_[j], s = id / P;
+                if (s >= cut.size() || cut[s] >= P) continue;
+                if (strandReversed(uint32_t(s)) ? id % P < cut[s] : id % P > cut[s])
+                    support += keptW_[j];
+            }
+            covered += support >= 0.60f;
+        }
+        if (covered * 5 < sides * 4) return false;
+    }
+    return true;
+}
+
+void StrandSim::bindTieArc() {
+    arc_ = {};
+    if (!hasCapSkin_ || layout_.points != 12 || keptRest_.size() != layout_.extra ||
+        layout_.cap > keptRest_.size() || keptMob_.size() != keptRest_.size()) return;
+    const size_t count = keptRest_.size() - layout_.cap;
+    const bool woven = layout_.strands == 2694 && layout_.cardStrands == 2425 && count == 343;
+    const bool band = layout_.strands == 2705 && layout_.cardStrands == 2435 && count == 63;
+    const bool shortBraid = layout_.strands == 2696 && layout_.cardStrands == 2427 && count == 282;
+    if (!woven && !band && !shortBraid) return;
+    TieArc a;
+    a.woven = woven || shortBraid;
+    a.shortBraid = shortBraid;
+    if (woven) {
+        for (size_t k = 0; k < 12; ++k) {
+            if (keptMob_[36 + k] < 0.8f) return;
+            a.root += keptRest_[73 + 2*k] * (1.0f/12);
+            a.end += keptRest_[36 + k] * (1.0f/12);
+        }
+        size_t roots = 0;
+        for (size_t s = 0; s < layout_.strands; ++s)
+            roots += len(restC_[s*12] - a.end) < 1.5f;
+        if (roots != 296) return;
+    } else if (shortBraid) {
+        for (size_t k = 0; k < 12; ++k) {
+            if (keptMob_[117 + k] < 0.8f) return;
+            a.root += keptRest_[24 + k] * (1.0f/12);
+            a.end += keptRest_[117 + k] * (1.0f/12);
+        }
+        size_t roots = 0;
+        for (size_t s = 0; s < layout_.strands; ++s)
+            roots += len(restC_[s*12] - a.end) < 1.5f;
+        if (roots != 469) return;
+    } else {
+        for (size_t k = 0; k < count; ++k) {
+            if (keptMob_[k] > 0.01f) return;
+            a.root += keptRest_[k] * (1.0f / float(count));
+        }
+
+        size_t high = 0;
+        for (size_t s = 0; s < layout_.strands; ++s)
+            high += len(restC_[s*12] - a.root) < 1.5f && restC_[s*12+3].y < a.root.y - 2.0f;
+        a.highBand = high > 640;
+        if (a.highBand) {
+            a.root.y -= 0.7f;
+            a.end = a.root + V3{0, -3.8f, 0};
+        } else {
+            a.root.z -= 0.6f;
+            a.end = a.root + V3{0, -1.1f, -4.5f};
+        }
+    }
+    a.length = len(a.end - a.root);
+    if (!finite(a.root) || !finite(a.end) || (woven && (a.length < 11 || a.length > 17))) return;
+    a.axis = (a.end - a.root) * (1.0f / a.length);
+    if (shortBraid && (a.length < 7 || a.length > 9)) return;
+    if (!a.highBand && a.axis.z > -0.8f) return;
+    a.span = a.length * 0.76f;
+    arc_ = a;
+    if (a.woven) {
+        arc_.members.resize(layout_.strands);
+        for (size_t s = 0; s < layout_.strands; ++s) {
+            const size_t first = s * layout_.points;
+            const bool reversed = a.shortBraid && (strandReversed(uint32_t(s)) ||
+                (first < fragHide_.size() && !fragHide_[first] &&
+                 restC_[first + layout_.points - 1].z > restC_[first].z + 3.0f));
+            const size_t row = s * layout_.points + (reversed ? layout_.points - 1 : 0);
+            const V3 delta = restC_[row] - a.end;
+            const float radius = reversed ? 2.8f : 1.5f;
+
+            if (dot(delta, delta) < radius * radius)
+                arc_.members[s] = reversed && !strandReversed(uint32_t(s)) ? 2 : 1;
+        }
+    }
+}
+
+V3 StrandSim::TieArc::offset(V3 p) const {
+    const float d = dot(p - root, axis);
+    if (d <= 0 || theta < 1e-4f) return lift;
+    const float s = std::min(d, span), t = theta * (s / span);
+    const float st = d >= span ? sn : std::sin(t), ct = d >= span ? cs : std::cos(t);
+    const float r = span / theta - dot(p - root, side);
+    return lift + axis * (st * r - s + (d - s) * (ct - 1)) +
+           side * ((1 - ct) * r + (d - s) * st);
+}
+
+void StrandSim::stepTieArc(const M34& head, V3 air, const FrameInput& in, float dt, bool reset) {
+    auto& a = arc_;
+    M3 inv;
+    if (!keptFollow_ || !tieCuts_ || tieCuts_->size() != layout_.strands || helmetActive_ ||
+        keptIdx_.size() != keptRest_.size() * kKeptK || keptW_.size() != keptIdx_.size() ||
+        !invertLinear(head, inv)) { a.active = false; return; }
+    size_t joined = 0;
+    for (size_t s = 0; s < tieCuts_->size() && joined < 16; ++s)
+        joined += (*tieCuts_)[s] < layout_.points && (!a.woven || a.members[s]);
+    if (joined < 16) { a.active = false; return; }
+
+    a.lift = {};
+    if (a.woven && !a.shortBraid) {
+        for (size_t i = 48*kKeptK; i < 96*kKeptK; ++i)
+            a.lift += headFixAt(keptIdx_[i]) * (keptW_[i] / 48.0f);
+    }
+    const float prevAngle = -a.side.y * a.theta;
+    const V3 local = inv.mul(air);
+    const V3 down = inv.mul({0, 0, -1});
+    V3 goal = local * (0.003f * (1.0f - 0.4f * wet_)) + down * 0.45f;
+
+    const float fall = std::clamp(-headVel_.z * 0.0016f, 0.0f, 0.32f);
+    goal.y -= fall;
+    goal -= a.axis * dot(goal, a.axis);
+    const V3 back = a.highBand ? V3{} : V3{0, -1, a.axis.y / a.axis.z};
+    const float stand = (a.woven ? 0.15f : 0.06f) + fall;
+    if (goal.y > -stand) goal += back * (stand + goal.y);
+    auto limit = [](V3 v, float hi) { const float l = len(v); return l > hi ? v * (hi/l) : v; };
+    if (a.highBand) {
+        goal = limit(V3{goal.x, 0, 0.15f * goal.z + 0.55f * fall}, 0.24f);
+    } else goal = limit(goal, 0.58f);
+    if (!a.active || reset) { a.angle = goal; a.rate = {}; }
+
+    const int n = std::clamp(int(std::ceil(dt * 90)), 1, 24);
+    const float h = dt / float(n);
+    for (int i = 0; i < n; ++i) {
+        a.rate = (a.rate + (goal - a.angle) * (400*h)) * (1 / (1 + h*(25 + h*400)));
+        a.angle += a.rate * h;
+    }
+
+    if (a.woven && in.colliders) {
+        const V3 centre = head.point(a.end + a.lift);
+        const float scale = len(V3{head.m[0][0], head.m[1][0], head.m[2][0]});
+        float need = 0;
+        for (const auto& c : *in.colliders) {
+            if (c.flags || c.r <= 0) continue;
+            const V3 ab = c.b - c.a;
+            const V3 d = centre - c.a - ab * std::clamp(dot(centre-c.a, ab) / std::max(1e-6f, dot(ab,ab)), 0.0f, 1.0f);
+            const float l = len(d);
+            const float radius = c.r + scale * 1.55f;
+            if (l < radius && inv.mul(d).y < 0) {
+                const float toward = scale * dot(inv.mul(d), back) / len(back);
+                const float travel = std::sqrt(toward*toward + radius*radius - l*l) - toward;
+                need = std::max(need, travel / (scale * (a.length - 0.5f*a.span)));
+            }
+        }
+        if (a.angle.y > -need) {
+            a.angle += back * (need + a.angle.y);
+            if (a.rate.y > 0) a.rate = {};
+        }
+    }
+    a.angle = limit(a.angle, a.woven ? 0.64f : 0.48f);
+    if (!finite(a.angle) || !finite(a.lift)) { a.active = false; return; }
+
+    if (a.woven && in.tiePose && in.tiePose->shell) {
+        const TorsoShell& shell = *in.tiePose->shell;
+        TorsoShell::Pose pose;
+        TorsoShell::Frame fr;
+        shell.pose(in.tiePose->shellBones, pose);
+        shell.frame(pose, fr);
+        if (fr.ok) {
+            float lo = 0.15f, hi = 0.75f;
+            for (int pass = 0; pass < 8; ++pass) {
+                const float pitch = pass ? (lo + hi) * 0.5f : lo;
+                const V3 trial = a.angle + back * (pitch + a.angle.y);
+                a.theta = len(trial);
+                a.side = trial * (1.0f / a.theta);
+                a.sn = std::sin(a.theta);
+                a.cs = std::cos(a.theta);
+                bool blocked = false;
+                for (float p : {-1.5f, 0.0f, 1.5f, 3.0f, 4.5f}) {
+                    const float d = a.shortBraid && p > 0 ? p * 1.6f : p;
+                    for (float x : {-1.0f, 0.0f, 1.0f}) {
+                        const V3 v = a.end + a.axis * d + V3{x, 0, 0};
+                        TorsoShell::Q q;
+                        uint8_t hint = 5;
+                        const float gap = (d <= 0 ? 0.95f : a.shortBraid ? 2.30f : 1.30f) * fr.s;
+                        if (shell.query(fr, head.point(v + a.offset(v)), q, hint) &&
+                            q.R > 0 && q.r < q.R + gap) {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                    if (blocked) break;
+                }
+                if (blocked) lo = pitch;
+                else {
+                    hi = pitch;
+                    if (!pass) break;
+                }
+            }
+
+            if (!a.active || reset) a.support = hi;
+            else {
+                const float delta = hi - a.support;
+                const float k = 1 - std::exp(-dt * (delta > 0 ? 34.0f : 15.0f));
+                a.support += std::clamp(delta*k, -dt*1.4f, dt*4.0f);
+            }
+        } else a.support = 0;
+    } else a.support = 0;
+    V3 bend = a.angle + back * std::max(0.0f, a.support - 0.15f);
+    if (a.woven && a.active && !reset)
+        bend += back * ((prevAngle + bend.y) * std::exp(-dt * 25.0f));
+    bend = limit(bend, 0.91f);
+    a.theta = len(bend);
+    a.side = bend * (1 / std::max(a.theta, 1e-5f));
+    a.sn = std::sin(a.theta);
+    a.cs = std::cos(a.theta);
+    a.active = true;
+}
+
+void StrandSim::setKeptCards(const std::vector<V3>& rest, const std::vector<PointSkin>& skin) {
+    arc_ = {};
+    keptRest_.clear(); keptIdx_.clear(); keptW_.clear(); keptSkin_.clear(); keptMob_.clear();
+    keptTip_.clear(); keptTipWidth_ = 0;
+    keptHelmetDelta_.clear(); keptHelmetTuck_.clear(); keptHelmetHide_.clear();
+    keptHelmetDeltaFrom_.clear(); keptHelmetDeltaTo_.clear(); keptHelmetTuckFrom_.clear(); keptHelmetTuckTo_.clear();
+    keptShellSide_.clear(); keptRestore_ = 0;
+    capSeat_.clear();
+    if (sdf_) headFixFor_ = nullptr;
+    releaseKept_ = hasCapSkin_ = false;
+    const size_t S = layout_.strands, P = layout_.points, C = std::min<size_t>(layout_.cardStrands, S);
+    if (rest.empty() || restC_.size() != S * P || C == 0 || P < 2) return;
+    if (skin.size() == rest.size()) keptSkin_ = skin;
+    hasCapSkin_ = layout_.cap > 0 && layout_.cap <= keptSkin_.size();
+    const float cell = 1.0f;
+    auto key = [&](const V3& p) -> long long {
+        const long long x = (long long)std::floor(p.x / cell) + 4096, y = (long long)std::floor(p.y / cell) + 4096,
+                        z = (long long)std::floor(p.z / cell) + 4096;
+        return (x << 26) | (y << 13) | z;
+    };
+    std::unordered_map<long long, std::vector<uint32_t>> grid;
+    for (size_t s = 0; s < C; ++s)
+        for (size_t j = 0; j < P; ++j) grid[key(restC_[s * P + j])].push_back(uint32_t(s * P + j));
+    keptRest_ = rest;
+    if (hasCapSkin_)
+        scalp::trimFringe(S, P, C, layout_.cap, headBone_, keptSkin_, keptRest_);
+    findKeptTip();
+    computeKeptMobility();
+    bindTieArc();
+    constexpr int K = kKeptK;
+    constexpr float kR = 2.5f, kSigma = 0.8f;
+    keptIdx_.assign(rest.size() * K, 0);
+    keptW_.assign(rest.size() * K, 0.0f);
+    for (size_t k = 0; k < rest.size(); ++k) {
+        const V3& p = rest[k];
+        float bd[K];
+        uint32_t bi[K];
+        for (int m = 0; m < K; ++m) { bd[m] = 1e30f; bi[m] = 0; }
+        const long long cx = (long long)std::floor(p.x / cell), cy = (long long)std::floor(p.y / cell), cz = (long long)std::floor(p.z / cell);
+        for (long long dx = -3; dx <= 3; ++dx)
+            for (long long dy = -3; dy <= 3; ++dy)
+                for (long long dz = -3; dz <= 3; ++dz) {
+                    const long long kk = ((cx + dx + 4096) << 26) | ((cy + dy + 4096) << 13) | (cz + dz + 4096);
+                    auto it = grid.find(kk);
+                    if (it == grid.end()) continue;
+                    for (uint32_t i : it->second) {
+                        const float d = len(restC_[i] - p);
+                        if (d >= bd[K - 1] || d > kR) continue;
+                        int at = K - 1;
+                        while (at > 0 && d < bd[at - 1]) --at;
+                        for (int m = K - 1; m > at; --m) { bd[m] = bd[m - 1]; bi[m] = bi[m - 1]; }
+                        bd[at] = d; bi[at] = i;
+                    }
+                }
+        if (!(bd[0] <= kR)) continue;
+        float ws = 0.0f, w[K];
+        for (int m = 0; m < K; ++m) {
+            w[m] = bd[m] <= kR ? std::exp(-(bd[m] * bd[m]) / (kSigma * kSigma)) : 0.0f;
+            ws += w[m];
+        }
+        if (!(ws > 1e-12f)) continue;
+        for (int m = 0; m < K; ++m) { keptIdx_[k * K + m] = bi[m]; keptW_[k * K + m] = w[m] / ws; }
+    }
+}
+
+void StrandSim::computeKeptMobility() {
+    keptMob_.assign(keptRest_.size(), 1.0f);
+    if (keptSkin_.size() != keptRest_.size()) return;
+    const float headMob = layout_.headMob >= 0 ? float(layout_.headMob) / 100.0f : 0.0f;
+    auto mobOf = [&](uint16_t b) {
+        return b < mobB_.size() && mobB_[b] >= 0 ? std::clamp(mobB_[b], 0.0f, 1.0f) : (b == headBone_ ? headMob : 1.0f);
+    };
+    for (size_t k = 0; k < keptSkin_.size(); ++k) {
+        const PointSkin& sk = keptSkin_[k];
+        float m = 0, w = 0;
+        for (int q = 0; q < 4; ++q) {
+            if (!(sk.w[q] > 0)) continue;
+            m += sk.w[q] * mobOf(sk.bone[q]);
+            w += sk.w[q];
+        }
+        keptMob_[k] = w > 1e-6f ? std::clamp(m / w, 0.0f, 1.0f) : 1.0f;
+    }
+}
+
+bool StrandSim::bounds(V3& lo, V3& hi) const {
+    const size_t S = layout_.strands;
+    if (needReset_ || S == 0 || sLo_.size() != S || sHi_.size() != S || !finite(sLo_[0]) || !finite(sHi_[0])) return false;
+    lo = sLo_[0];
+    hi = sHi_[0];
+    for (size_t s = 1; s < S; ++s) {
+        lo = {std::min(lo.x, sLo_[s].x), std::min(lo.y, sLo_[s].y), std::min(lo.z, sLo_[s].z)};
+        hi = {std::max(hi.x, sHi_[s].x), std::max(hi.y, sHi_[s].y), std::max(hi.z, sHi_[s].z)};
+    }
+    return finite(lo) && finite(hi);
+}
+
+size_t StrandSim::shortFillRows(uint32_t s, size_t rows) const {
+    const size_t P = layout_.points;
+    if (!layout_.cardStrands || s < layout_.cardStrands || s >= layout_.strands ||
+        !rows || rows > 4 || rows >= P || (size_t(s) + 1) * P > skin_.size()) return rows;
+    const bool reversed = strandReversed(s);
+    const size_t end = rows - 1;
+    float head[5]{};
+    unsigned moving = 0;
+    for (size_t u = 0; u <= rows; ++u) {
+        const auto& sk = skin_[s * P + (reversed ? P - 1 - u : u)];
+        for (int k = 0; k < 4; ++k) {
+            if (sk.bone[k] == headBone_) head[u] += sk.w[k];
+            else if (!u && sk.w[k] > 0.2f) ++moving;
+        }
+    }
+    if (moving >= 2 && head[0] < 0.4f && head[end] < 0.25f && head[0] - head[end] > 0.1f) return 0;
+    if (std::fabs(head[end] - head[rows]) > 0.5f ||
+        (end && std::fabs(head[end - 1] - head[end]) > 0.5f)) {
+        for (size_t u = 0; u < rows; ++u)
+            if (std::fabs(head[u] - head[u + 1]) > 0.4f) return u;
+    }
+    return rows;
+}
+
+bool StrandSim::pointDrawn(uint32_t s, uint32_t j, bool earRule) const {
+    const size_t P = layout_.points, S = layout_.strands;
+    if (s >= S || j >= P) return false;
+    const size_t i = size_t(s) * P + j;
+    if (2 * i + 1 >= rest_.size() || i >= restC_.size()) return false;
+    const V3 h = rest_[2 * i + 1] - restC_[i];
+    if (!(dot(h, h) > 2.5e-13f)) return false;
+    if (fragHide_.size() == S * P && fragHide_[i]) return false;
+    if (rootHide_.size() == S && rootHide_[s] > 0 && rootHide_[s] < P && j < rootHide_[s]) return false;
+    if (deepHide_.size() == S * P) {
+        size_t first = P;
+        for (size_t k = 0; k < P; ++k) if (deepHide_[size_t(s) * P + k]) { first = k; break; }
+        if (first < P && (first <= 1 || j >= first)) return false;
+    }
+    if (earRule && earHide_.size() == S * P && earHide_[i]) return false;
+    if (!strandRevealed(s)) return false;
+    if (helmetActive_ && helmetHide_.size() == S * P && (helmetHide_[size_t(s) * P] || helmetHide_[i])) return false;
+    return true;
+}
+
+bool StrandSim::pointWorn(uint32_t s, uint32_t j) const {
+    const size_t P = layout_.points, S = layout_.strands;
+    if (s >= S || j >= P) return false;
+    if (!strandRevealed(s)) return false;
+    if (helmetActive_ && helmetHide_.size() == S * P && (helmetHide_[size_t(s) * P] || helmetHide_[size_t(s) * P + j])) return false;
+    return true;
+}
+
+void StrandSim::drawnCentresWorld(uint32_t s, uint32_t j0, uint32_t j1, V3* out) const {
+    const size_t P = layout_.points, S = layout_.strands;
+    if (!out) return;
+    const bool rev = j0 > j1;
+    const uint32_t lo = rev ? j1 : j0, hi = rev ? j0 : j1;
+    const uint32_t cnt = hi - lo + 1;
+    if (s >= S || hi >= P || t_.size() != S * P || o_.size() != S * P) {
+        for (uint32_t k = 0; k < cnt; ++k) out[k] = V3{};
+        return;
+    }
+    const size_t b = size_t(s) * P;
+    const V3 shift = fillShift(s);
+    const float scaleS = strandScale(s);
+    for (uint32_t j = lo; j <= hi; ++j) out[j - lo] = t_[b + j] + o_[b + j] * scaleS + shift;
+    const bool inWater = s < submerged_.size() && submerged_[s];
+    const bool collapse = !inWater && wetCollapse_ > 0.001f && !dWisp_.empty();
+    const bool curl = !inWater && (wetCurl_ > 0.001f || wetMess_ > 0.001f) && !curlA_.empty() && s < curlWisp_.size() && curlWisp_[s] >= 0;
+    constexpr size_t kMaxP = 64;
+    if ((!collapse && !curl) || P > kMaxP || P < 2 || inv_.size() != S * P || tBone_.size() != S * P) {
+        if (rev) std::reverse(out, out + cnt);
+        return;
+    }
+    const float wk = (!wetFull_.empty() && s < wkS_.size()) ? wkS_[s] : 0.0f;
+    const float rMin = s < rootR_.size() ? rootR_[s] : 0.0f;
+    const bool wetLines = wk > 1e-4f && dWispWet_.size() == dWisp_.size();
+    auto restBase = [&](size_t idx) -> V3 {
+        return (helmetActive_ ? (restC_[idx] + helmetDelta_[idx]) : restC_[idx]) + headFixAt(idx);
+    };
+    V3 cen[kMaxP], base[kMaxP];
+    bool shaped = false;
+    for (size_t j = 0; j <= hi; ++j) {
+        const size_t i = b + j;
+        const float freeK = helmetActive_ ? (1.0f - helmetTuck_[i]) : 1.0f;
+        const float wk_i = wk * freeK;
+        const V3 rb = restBase(i);
+        V3 v = rb + inv_[i].mul(o_[i] * scaleS + (t_[i] - tBone_[i]) + shift);
+        if (i < wetEff_.size()) v += wetEff_[i];
+        base[j] = v;
+        V3 wetShape{};
+        const float u = float(j) / float(P - 1);
+        if (collapse && freeK > 0.01f) {
+            const float cl = std::min(wetCollapse_ * std::pow(u, 1.4f), 1.0f);
+            const V3 dW = wetLines ? dWisp_[i] + (dWispWet_[i] - dWisp_[i]) * wk_i : dWisp_[i];
+            const V3 q = dW * -1.0f;
+            V3 qr = q;
+            if (wetTwist_ > 1e-4f && !curlA_.empty()) {
+                const float th = 6.2831853f * wetTwist_ * u * u;
+                const V3& A = curlA_[i];
+                const V3& Bv = curlB_[i];
+                const float qa = dot(q, A), qb = dot(q, Bv), cs = std::cos(th), sn = std::sin(th);
+                qr = q - A * qa - Bv * qb + A * (qa * cs - qb * sn) + Bv * (qa * sn + qb * cs);
+            }
+            wetShape += dW + qr * (1.0f - cl);
+            if (wetLockC_ > 1e-4f && !dLock_.empty()) {
+                const V3 dL = wetLines && dLockWet_.size() == dLock_.size() ? dLock_[i] + (dLockWet_[i] - dLock_[i]) * wk_i : dLock_[i];
+                wetShape += (dL - dW) * (wetLockC_ * u);
+            }
+        }
+        if (curl && freeK > 0.01f) {
+            const size_t w = size_t(curlWisp_[s]);
+            const float pt = s < patch_.size() ? patch_[s] : 1.0f;
+            const float ph = 6.2831853f * rootDist_[i] / curlLen_[w] + curlPh_[w];
+            wetShape += (curlA_[i] * std::cos(ph) + curlB_[i] * std::sin(ph)) * std::min(wetCurl_ * pt * u, curlRMax_[w]);
+            const V3 m = messW_[w];
+            wetShape += (curlA_[i] * dot(m, curlA_[i]) + curlB_[i] * dot(m, curlB_[i])) * (wetMess_ * pt * u * std::sqrt(u));
+        }
+        wetShape *= freeK;
+        if (dot(wetShape, wetShape) > 1e-10f) {
+            v += wetShape;
+            shaped = true;
+            if (rMin > 0.0f && j > 0) {
+                const float rLim = std::min(rMin, len(rb - headCentreSkin_));
+                const V3 r = v - headCentreSkin_;
+                const float rl = len(r);
+                if (rl > 1e-4f && rl < rLim) v = headCentreSkin_ + r * (rLim / rl);
+            }
+        }
+        cen[j] = v;
+    }
+    if (!shaped) {
+        if (rev) std::reverse(out, out + cnt);
+        return;
+    }
+    for (size_t j = 1; j <= hi; ++j) {
+        const float L = len(restBase(b + j) - restBase(b + j - 1));
+        const V3 e = cen[j] - cen[j - 1];
+        const float el = len(e);
+        if (el > 1e-6f) cen[j] = cen[j - 1] + e * (L / el);
+    }
+    for (uint32_t j = lo; j <= hi; ++j) {
+        const V3 d = cen[j] - base[j];
+        if (!(dot(d, d) > 1e-12f)) continue;
+        M34 a;
+        for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) a.m[r][c] = inv_[b + j].m[r][c];
+        M3 fwd;
+        if (!invertLinear(a, fwd)) continue;
+        const V3 w = fwd.mul(d);
+        if (finite(w)) out[j - lo] += w;
+    }
+    if (rev) std::reverse(out, out + cnt);
+}
+
+float StrandSim::wispSpread() const {
+    const size_t P = layout_.points;
+    if (wispSeed_.empty()) return 0;
+    std::vector<V3> m(wispSeed_.size());
+    for (size_t s = 0; s < layout_.cardStrands; ++s) m[size_t(wisp_[s])] += o_[s * P + P - 1];
+    for (size_t w = 0; w < m.size(); ++w) if (wispCount_[w]) m[w] *= 1.0f / float(wispCount_[w]);
+    double sum = 0;
+    for (size_t s = 0; s < layout_.cardStrands; ++s) sum += len(o_[s * P + P - 1] - m[size_t(wisp_[s])]);
+    return layout_.cardStrands ? float(sum / layout_.cardStrands) : 0.0f;
+}
+
+float StrandSim::lockSpread() const {
+    const size_t P = layout_.points;
+    if (lockSeed_.empty()) return 0;
+    std::vector<V3> m(lockSeed_.size());
+    for (size_t s = 0; s < layout_.cardStrands; ++s) m[size_t(lock_[s])] += o_[s * P + P - 1];
+    for (size_t l = 0; l < m.size(); ++l) if (lockCount_[l]) m[l] *= 1.0f / float(lockCount_[l]);
+    double sum = 0;
+    for (size_t s = 0; s < layout_.cardStrands; ++s) sum += len(o_[s * P + P - 1] - m[size_t(lock_[s])]);
+    return layout_.cardStrands ? float(sum / layout_.cardStrands) : 0.0f;
+}
+
+void StrandSim::writeRest(float* dyn, bool includeExtra) const {
+    const bool w = tr_.origW.size() == rest_.size();
+    for (size_t v = 0; v < rest_.size(); ++v) {
+        float* dst = dyn + v * 4;
+        dst[0] = rest_[v].x; dst[1] = rest_[v].y; dst[2] = rest_[v].z;
+        if (w) dst[3] = tr_.origW[v];
+    }
+    if (includeExtra && !keptRest_.empty() && keptRest_.size() == layout_.extra) {
+        const size_t base = rest_.size();
+        for (size_t k = 0; k < keptRest_.size(); ++k) {
+            float* dst = dyn + (base + k) * 4;
+            dst[0] = keptRest_[k].x; dst[1] = keptRest_[k].y; dst[2] = keptRest_[k].z;
+        }
+    }
+}
+
+void StrandSim::writeRestRevealed(float* dyn) const {
+    writeRest(dyn);
+    const size_t P = layout_.points, S = layout_.strands;
+    if (reveal_ >= 0.999f || restC_.size() != S * P || rest_.size() < 2 * S * P) return;
+    for (size_t s = 0; s < S; ++s) {
+        if (strandRevealed(s)) continue;
+        for (size_t j = 0; j < P; ++j) {
+            const size_t i = s * P + j;
+            for (size_t k = 0; k < 2; ++k) {
+                float* dst = dyn + (2 * i + k) * 4;
+                dst[0] = restC_[i].x; dst[1] = restC_[i].y; dst[2] = restC_[i].z;
+            }
+        }
+    }
+}
+
+const char* pushClassName(int c) {
+    static const char* const kNames[4] = {"own body", "own hands", "other actor", "world plane"};
+    return (c >= 0 && c < 4) ? kNames[c] : "?";
+}
+
+StretchStats StrandSim::drawnStretch(const float* dyn, const std::vector<M34>& mats, uint32_t first, uint32_t stride) const {
+    StretchStats r;
+    const size_t P = layout_.points, S = layout_.strands;
+    if (!dyn || P < 2 || restC_.size() != S * P || skin_.size() != S * P || mats.size() <= headBone_ || stride == 0) return r;
+    const bool helm = helmetActive_ && helmetDelta_.size() == restC_.size();
+    const float headSc = len(V3{mats[headBone_].m[0][0], mats[headBone_].m[1][0], mats[headBone_].m[2][0]});
+    auto blend = [&](size_t i) {
+        const PointSkin& sk = skin_[i];
+        M34 m = M34::zero();
+        float ws = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            if (sk.w[k] <= 0.0f || sk.bone[k] >= mats.size()) continue;
+            m.addScaled(mats[sk.bone[k]], sk.w[k]);
+            ws += sk.w[k];
+        }
+        return ws >= 1e-4f ? m : mats[headBone_];
+    };
+    auto cen = [&](size_t i, const M34& m) {
+        const float* a = dyn + 2 * i * 4;
+        return m.point(V3{(a[0] + a[4]) * 0.5f, (a[1] + a[5]) * 0.5f, (a[2] + a[6]) * 0.5f});
+    };
+    auto restAt = [&](size_t i, const M34& m) { return m.point((helm ? restC_[i] + helmetDelta_[i] : restC_[i]) + headFixAt(i)); };
+    const auto cuts = std::atomic_load(&tailTrim_);
+    for (size_t s = first; s < S; s += stride) {
+        const size_t cut = cuts && s < cuts->size() ? (*cuts)[s] : P;
+        const bool reverse = cut < P && strandReversed(uint32_t(s));
+        const size_t begin = reverse ? cut : 0, end = !reverse && cut < P ? cut + 1 : P;
+        const M34 m0 = blend(s * P + begin);
+        V3 cPrev = cen(s * P + begin, m0), rPrev = restAt(s * P + begin, m0);
+        for (size_t j = begin + 1; j < end; ++j) {
+            const size_t i = s * P + j;
+            const M34 m = blend(i);
+            const V3 c = cen(i, m), rc = restAt(i, m);
+            const float rl = len(rc - rPrev);
+            if (rl >= 0.3f) {
+                const float ratio = len(c - cPrev) / rl;
+                if (ratio >= 0.0f && ratio < 1e6f) {
+                    ++r.segments;
+                    if (ratio > r.maxRatio) r.maxRatio = ratio;
+                    if (ratio > 1.5f) ++r.over15;
+                }
+            }
+            {
+                const float la = len(restC_[i] - restC_[i - 1]) * headSc;
+                if (la >= 0.3f) {
+                    const float ra = len(c - cPrev) / la;
+                    if (ra >= 0.0f && ra < 1e6f) {
+                        if (ra > r.maxAbs) r.maxAbs = ra;
+                        if (ra > 1.5f) ++r.overAbs;
+                    }
+                }
+            }
+            cPrev = c;
+            rPrev = rc;
+        }
+    }
+    return r;
+}
+
+}
