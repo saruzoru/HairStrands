@@ -11,7 +11,7 @@
 #include <string>
 
 namespace hs::shoulder {
-enum Kind : uint8_t { kNone = 0, kClavicle = 1, kArm = 2 };
+enum Kind : uint8_t { kNone = 0, kClavicle = 1, kArm = 2, kPauldron = 3 };
 
 inline Kind Classify(const std::string& low, int& side) {
     side = -1;
@@ -20,24 +20,32 @@ inline Kind Classify(const std::string& low, int& side) {
     else if (low.rfind("r ", 0) == 0 || low.find(" r ") != std::string::npos) side = 0;
     else if (low.rfind("l ", 0) == 0 || low.find(" l ") != std::string::npos) side = 1;
     if (side < 0) return kNone;
-    if (low.find("clavicle") != std::string::npos || low.find("pauldron") != std::string::npos) return kClavicle;
+    if (low.find("clavicle") != std::string::npos) return kClavicle;
+    if (low.find("pauldron") != std::string::npos) return kPauldron;
     for (const char* w : {"upperarm", "forearm", "hand", "finger", "thumb"})
         if (low.find(w) != std::string::npos) return kArm;
     return kNone;
 }
 
-struct Idle { float clav[2][4], arm[2][4]; };
+struct Idle { float clav[2][4], arm[2][4], paul[2][4], paulTo[2][3]; };
 inline constexpr Idle kIdleFemale{{{0.03784f, -0.00202f, 0.08212f, 0.99590f}, {0.04295f, 0.00371f, -0.07120f, 0.99653f}},
-                                  {{-0.07470f, 0.20279f, -0.06247f, 0.97437f}, {-0.09672f, -0.20592f, 0.00431f, 0.97377f}}};
+                                  {{-0.07470f, 0.20279f, -0.06247f, 0.97437f}, {-0.09672f, -0.20592f, 0.00431f, 0.97377f}},
+                                  {{-0.06068f, 0.07330f, 0.09786f, 0.99064f}, {-0.02044f, 0.03408f, 0.02717f, 0.99884f}},
+                                  {{10.863f, 2.627f, 14.972f}, {-12.157f, 1.135f, 14.380f}}};
 inline constexpr Idle kIdleMale{{{0.00929f, 0.04068f, 0.11263f, 0.99276f}, {0.01399f, 0.03938f, 0.02138f, 0.99890f}},
-                                {{-0.08295f, 0.08372f, 0.12061f, 0.98568f}, {0.03507f, -0.08726f, 0.00560f, 0.99555f}}};
+                                {{-0.08295f, 0.08372f, 0.12061f, 0.98568f}, {0.03507f, -0.08726f, 0.00560f, 0.99555f}},
+                                {{-0.01565f, 0.06937f, 0.05251f, 0.99609f}, {0.02032f, -0.02204f, -0.00513f, 0.99954f}},
+                                {{12.037f, 3.767f, 12.796f}, {-11.080f, 0.639f, 14.554f}}};
 inline constexpr float kClavJoint[3] = {1.695f, 5.887f, 19.454f};
 inline constexpr float kArmJoint[3] = {12.969f, -1.344f, 15.231f};
+inline constexpr float kPaulJoint[3] = {11.107f, 1.016f, 13.864f};
 inline constexpr float kJointSlack = 8.0f;
 
 struct Pose {
     V3 jc[2], ju[2], juTo[2];
     M3 rc[2], ra[2];
+    V3 jp[2], jpTo[2];
+    M3 rp[2];
     bool ok = false;
 };
 
@@ -62,7 +70,7 @@ inline M3 Transposed(const M3& a) {
     return r;
 }
 
-inline bool Make(const M34& spine2, bool female, const V3* const jc[2], const V3* const ju[2], Pose& out) {
+inline bool Make(const M34& spine2, bool female, const V3* const jc[2], const V3* const ju[2], Pose& out, const V3* const jp[2] = nullptr) {
     out.ok = false;
     M3 B;
     for (int c = 0; c < 3; ++c) {
@@ -81,17 +89,22 @@ inline bool Make(const M34& spine2, bool female, const V3* const jc[2], const V3
         out.rc[s] = Mul(Mul(B, FromQuat(id.clav[s])), Bt);
         out.ra[s] = Mul(Mul(B, FromQuat(id.arm[s])), Bt);
         out.juTo[s] = out.jc[s] + out.rc[s].mul(out.ju[s] - out.jc[s]);
+        const V3 dp = spine2.point(V3{sx * kPaulJoint[0], kPaulJoint[1], kPaulJoint[2]});
+        out.jp[s] = (jp && jp[s] && finite(*jp[s]) && len(*jp[s] - dp) < kJointSlack) ? *jp[s] : dp;
+        out.jpTo[s] = out.jp[s] + (spine2.point(V3{id.paulTo[s][0], id.paulTo[s][1], id.paulTo[s][2]}) - dp);
+        out.rp[s] = Mul(Mul(B, FromQuat(id.paul[s])), Bt);
     }
     out.ok = true;
     return true;
 }
 
-inline V3 Move(const Pose& P, const V3& p, const float wc[2], const float wa[2]) {
+inline V3 Move(const Pose& P, const V3& p, const float wc[2], const float wa[2], const float* wp = nullptr) {
     if (!P.ok) return p;
     V3 d{};
     for (int s = 0; s < 2; ++s) {
         if (wc[s] > 0.0f) d += (P.jc[s] + P.rc[s].mul(p - P.jc[s]) - p) * wc[s];
         if (wa[s] > 0.0f) d += (P.juTo[s] + P.ra[s].mul(p - P.ju[s]) - p) * wa[s];
+        if (wp && wp[s] > 0.0f) d += (P.jpTo[s] + P.rp[s].mul(p - P.jp[s]) - p) * wp[s];
     }
     return p + d;
 }

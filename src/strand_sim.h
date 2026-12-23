@@ -262,7 +262,7 @@ struct ViewInput {
 };
 
 void viewRibbon(size_t P, const V3* cen, V3* half, const M34* M, const M3* inv, const bool* okM, size_t mStride,
-                const V3& cam, float faceK, float minHalfK);
+                const V3& cam, float faceK, float minHalfK, V3* eyeOut = nullptr);
 
 struct TangentRest {
     std::vector<uint8_t> orig;
@@ -279,7 +279,7 @@ bool buildTangentRest(const std::vector<V3>& restVerts, uint32_t strands, uint32
                       const float* restW, size_t verts, TangentRest& out, std::string& err);
 
 void packStrandTangents(const TangentRest& tr, size_t s, const V3* cen, const V3* half, bool snap, const TangentOut& tan,
-                        float* dyn4, const V3* sideHalf = nullptr);
+                        float* dyn4, const V3* sideHalf = nullptr, const V3* eyeDir = nullptr);
 
 void dirtyRuns(const uint8_t* dirty, uint32_t n, uint32_t maxRuns, std::vector<std::pair<uint32_t, uint32_t>>& out);
 
@@ -356,6 +356,7 @@ struct StepPlan {
 
 class StrandSim {
 public:
+    bool needsStart() const { return needReset_; }
 
     bool init(const Layout& layout, const std::vector<V3>& restVerts, const std::vector<PointSkin>& skin,
               uint32_t headBone, std::string& err);
@@ -535,6 +536,8 @@ public:
     }
 
     void drawnCentresWorld(uint32_t strand, uint32_t j0, uint32_t j1, V3* out) const;
+
+    bool wetRootFwd(size_t s, M3& fwd) const;
 
     V3 lastKick(uint32_t* serial = nullptr) const { if (serial) *serial = kickSerial_; return lastKick_; }
 

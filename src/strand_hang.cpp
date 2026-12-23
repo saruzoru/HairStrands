@@ -95,6 +95,10 @@ constexpr float kHelmReach = 3.0f;
 constexpr float kHelmWrong = 0.4f;
 constexpr float kHelmFloor = 2.0f;
 constexpr float kHelmUnder = 0.5f;
+
+constexpr float kRimRoundArc = 10.0f, kRimRoundAbove = 4.0f, kRimSkin = 0.15f;
+constexpr int kRimRoundIter = 3;
+constexpr float kPadStillSpeed = 60.0f;
 constexpr float kHelmSpeed = 60.0f;
 
 constexpr float kChainHard = 2.0f;
@@ -603,6 +607,18 @@ inline float helmEdge(const Helm& h, const V3& ps, V3& xs, uint8_t t, float allo
     if (t == 1) q.lim += allow;
     else q.out -= allow;
     if (!(helmKeep(q, ms, t, 0.0f) > 0.0f)) return 0.0f;
+    const V3 dv = (ms - m0) * 2.0f;
+    xs += dv;
+    return len(dv);
+}
+
+inline float helmEdgeRim(const Helm& h, const V3& ps, V3& xs) {
+    V3 ms = (ps + xs) * 0.5f;
+    const V3 m0 = ms;
+    HelmetShell::Q q;
+    if (!helmAsk(h, ms, q)) return 0.0f;
+    q.lim = std::max(q.lim, std::min(q.lim + h.sh->clearance(), q.out - h.sh->outClear()) - kRimSkin);
+    if (!(helmKeep(q, ms, 1, 0.0f) > 0.0f)) return 0.0f;
     const V3 dv = (ms - m0) * 2.0f;
     xs += dv;
     return len(dv);
@@ -2417,6 +2433,8 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
             }
         }
         if (!(gWeight > 1e-4f)) return;
+
+        if (q.helm && (HS[k] == 1 || HS[k - 1] == 1)) return;
         const V3 w0 = q.helmBack > 0.0f ? X[k] + (q.dHead.point(X[k]) - X[k]) * q.helmBack : X[k];
         V3 h = q.gIn.point(w0);
         const V3 h0 = h;
@@ -3017,6 +3035,7 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store) const {
         for (uint32_t i = 0; i < nO; ++i) { hst[i] = prev; hbx[i] = pbx; }
         const uint8_t* HS0 = &hSide[size_t(R.c0) * N];
         const uint8_t* tq = &tabC[(size_t(r) * Q + nO) * 4];
+        uint32_t rimAt = 0;
         for (uint32_t i = nO; i < Q; ++i, tq += 4) {
             const V3 e = out[i] - hm->c;
             if (dot(e, e) > hm->r2) { hst[i] = 0; hbx[i] = 0; prev = 0; continue; }
@@ -3029,7 +3048,10 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store) const {
             }
             const uint8_t sd = helmSide(*hm, hx, prev, was, &ps, hq);
             bool mv = sd && helmKeep(hq, hx, sd, 0.0f) > 0.0f;
-            if (sd != prev && (!sd || !prev) && helmEdge(*hm, ps, hx, sd ? sd : prev) > 0.0f) {
+            const bool rimOut = prev == 1 && !sd && hx.z < hm->sh->origin().z && !hm->sh->inFace(hx);
+            if (rimOut && !rimAt) rimAt = i;
+            if (sd != prev && (!sd || !prev) &&
+                (rimOut ? helmEdgeRim(*hm, ps, hx) : helmEdge(*hm, ps, hx, sd ? sd : prev)) > 0.0f) {
                 mv = true;
                 if (sd && hm->sh->query(hx, hq)) helmKeep(hq, hx, sd, 0.0f);
             }
@@ -3037,6 +3059,53 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store) const {
             hst[i] = sd;
             prev = sd;
             ps = hx;
+        }
+
+        if (rimAt && rimAt + 1 < Q) {
+            const float* aqR = &arcQ[size_t(r) * Q];
+
+            float lo = 0.0f, hi = 1.0f;
+            {
+                const V3 pa = hm->in.point(out[rimAt - 1]), pb = hm->in.point(out[rimAt]);
+                HelmetShell::Q cq;
+                for (int b = 0; b < 5; ++b) {
+                    const float mid = 0.5f * (lo + hi);
+                    if (helmAsk(*hm, pa + (pb - pa) * mid, cq)) lo = mid;
+                    else hi = mid;
+                }
+            }
+            const float aC = aqR[rimAt - 1] + (aqR[rimAt] - aqR[rimAt - 1]) * hi;
+            auto share = [&](uint32_t m) {
+                const float dA = aqR[m] - aC;
+                return dA < 0.0f ? 1.0f - smooth01(-dA / kRimRoundAbove) : 1.0f - smooth01(dA / kRimRoundArc);
+            };
+            uint32_t first = rimAt, last = rimAt;
+            while (first > nO && share(first - 1) > 0.0f) --first;
+            while (last + 2 < Q && hst[last + 1] == 0 && share(last + 1) > 0.0f) ++last;
+            for (int it = 0; it < kRimRoundIter; ++it) {
+                for (uint32_t m = first; m <= last; ++m) {
+                    if (m < rimAt && hst[m] != 1) continue;
+                    const float wm = share(m);
+                    if (!(wm > 0.0f)) continue;
+
+                    const V3 a = hm->in.point(out[m - 1]), b = hm->in.point(out[m + 1]);
+                    V3 xs = hm->in.point(out[m]);
+                    const float z = xs.z;
+                    xs += ((a + b) * 0.5f - xs) * wm;
+                    xs.z = z;
+                    HelmetShell::Q q;
+                    if (helmAsk(*hm, xs, q)) {
+                        if (q.r > q.lim) helmKeep(q, xs, 1, 0.0f);
+                        else if (q.r < q.flr && q.r > 1e-4f) xs = q.ro + (xs - q.ro) * (q.flr / q.r);
+                    } else if (m < rimAt) {
+                        continue;
+                    }
+                    out[m] = hm->out.point(xs);
+                }
+                V3 ps0 = hm->in.point(out[rimAt - 1]), x0 = hm->in.point(out[rimAt]);
+                if (helmEdgeRim(*hm, ps0, x0) > 0.0f) out[rimAt] = hm->out.point(x0);
+            }
+            hMoved += last - first + 1;
         }
     } else {
         std::memset(hst, 0, Q);
@@ -3597,6 +3666,8 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
         travelH = hp - trans(d.headPrev);
         travelT = trans(torsoNow) - trans(d.torsoPrev);
     }
+
+    d.shFrame.pads = !(std::fabs(travelT.z) > kPadStillSpeed * std::max(dt, 1e-4f));
     V3 feltH = travelH;
     if (fresh || teleport || !carryOk) {
         d.feelH.reset();
@@ -4467,6 +4538,8 @@ void Hang::write(const HangPose& poseNow, const layers::ShapeOut& out) {
         V3 W[kMaxQ], C[kMaxQ], H[kMaxQ];
         V3 Hown[kMaxQ];
         bool haveOwn = false;
+        V3 eyeDir[kMaxQ];
+        bool haveEye = false;
         float wf = (R.parent >= 0 && (d.rOK[r] & 1)) ? d.rWf[r] : 0.0f;
         bool fin = wf > 0.0f && d.evalRibbon(r, W, true);
         for (uint32_t i = 0; i < Q && fin; ++i) {
@@ -4520,7 +4593,9 @@ void Hang::write(const HangPose& poseNow, const layers::ShapeOut& out) {
                 std::copy(H, H + Q, Hown);
                 haveOwn = true;
             }
-            if (viewOn) viewRibbon(Q, C, H, &boneRel, &boneInv, &okBone, 0, camRel, faceK, minHalfK);
+
+            haveEye = viewOn && tanOn && out.tan.ownSide;
+            if (viewOn) viewRibbon(Q, C, H, &boneRel, &boneInv, &okBone, 0, camRel, faceK, minHalfK, haveEye ? eyeDir : nullptr);
             if (wf < 1.0f) for (uint32_t i = 0; i < Q; ++i) H[i] *= wf;
             d.rShown[r] = 1;
         } else {
@@ -4534,7 +4609,7 @@ void Hang::write(const HangPose& poseNow, const layers::ShapeOut& out) {
             o[0] = v0.x; o[1] = v0.y; o[2] = v0.z;
             o[4] = v1.x; o[5] = v1.y; o[6] = v1.z;
         }
-        if (tanOn) packStrandTangents(*out.tanRest, r, C, H, out.snap, out.tan, out.dyn4, haveOwn ? Hown : nullptr);
+        if (tanOn) packStrandTangents(*out.tanRest, r, C, H, out.snap, out.tan, out.dyn4, haveOwn ? Hown : nullptr, haveEye ? eyeDir : nullptr);
     };
     if (d.parallel && K >= 128) std::for_each(std::execution::par, d.order.begin(), d.order.end(), one);
     else for (uint32_t r = 0; r < K; ++r) one(r);

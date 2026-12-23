@@ -187,6 +187,7 @@ bool LoadConfig(Config& cfg) {
     F("fGearColliderSize", cfg.gearColliderSize, 0.0f, 20.0f);
     B("bBodyShell", cfg.bodyShell);
     F("fBodyShellMargin", cfg.bodyShellMargin, 0.0f, 3.0f);
+    B("bShoulderPads", cfg.shoulderPads);
     B("bCapeCollision", cfg.capeCollision);
     B("bWorldColliders", cfg.worldColliders);
     B("bHeadSDF", p.headSDF);
@@ -433,6 +434,9 @@ bool SaveConfig(const Config& c, std::string& pathOut) {
       << "bBodyShell=" << (c.bodyShell ? 1 : 0) << "\n"
       << "; distance the added hair keeps from that surface (units)\n"
       << "fBodyShellMargin=" << num(c.bodyShellMargin) << "\n"
+      << "; the added hair also keeps off shoulder pads and pauldrons as they are shaped (spikes, raised rims). Costs a\n"
+      << "; little CPU time with long hair; 0 = the outfit's rounded outline only\n"
+      << "bShoulderPads=" << (c.shoulderPads ? 1 : 0) << "\n"
       << "; with Dynamic Cloaks installed the added hair lies on the cape as it moves (needs bBodyShell=1)\n"
       << "bCapeCollision=" << (c.capeCollision ? 1 : 0) << "\n"
       << "; nearby world surfaces (beds, floors, walls, furniture) push the hair too\n"

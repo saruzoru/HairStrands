@@ -28,7 +28,7 @@
 #include <thread>
 
 namespace {
-constexpr const char* kVersion = "0.13.37";
+constexpr const char* kVersion = "0.13.41";
 
 using hsp::Cfg;
 
@@ -397,6 +397,14 @@ std::unordered_map<std::string, RestCache> g_restCache;
 
 std::unordered_map<const void*, std::chrono::steady_clock::time_point> g_detachedShapes;
 bool g_fallbackActive = false;
+
+bool g_frozen = false;
+bool TimeFrozen() {
+    auto* m = RE::Main::GetSingleton();
+    return m && m->GetRuntimeData().freezeTime;
+}
+
+float FrozenDt(const hs::StrandSim& sim) { return sim.needsStart() ? 1.0f / 60.0f : 0.0f; }
 bool g_fallbackRaceMenu = false;
 std::chrono::steady_clock::time_point g_fallbackSince{};
 
@@ -3407,7 +3415,7 @@ void ScheduleNpcs(RE::PlayerCharacter* player) {
             if (c.npcScenes) {
                 if (a->GetFormID() == speaker) reason = "dialogue";
                 else if (InOStimScene(a)) reason = "OStim scene";
-                else if (g_fallbackActive && pp.GetDistance(pos) < c.npcSceneRange) reason = "scene with you";
+                else if (g_fallbackActive && !TimeFrozen() && pp.GetDistance(pos) < c.npcSceneRange) reason = "scene with you";
             }
 
             const bool follower = member && a->IsPlayerTeammate();
@@ -3966,8 +3974,8 @@ void StepNpcs(float dt, const hs::V3& wind, RE::PlayerCharacter* player) {
         fi.grease = npcGrease;
         fi.cameraDist = cam.GetDistance(HeadPoint(a, s.headNode.get()));
         s.stride = NpcStride(s, fullRate, fi.cameraDist);
-        const float stepDt = s.accDt;
-        s.accDt = 0;
+        const float stepDt = g_frozen ? FrozenDt(in.sim) : s.accDt;
+        if (!g_frozen) s.accDt = 0;
         if (c.async) {
             in.jobMats = in.mats;
             in.jobCols = s.cols;
@@ -4173,7 +4181,7 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
                          g_lateFrames, n, NpcFullRateNow(), full, g_cutLogs == 20 ? " (no more of these lines)" : "");
         g_lateFrames = g_onTimeFrames = 0;
     }
-    if (g_pendingDt > 0) { dt += g_pendingDt; g_pendingDt = 0; }
+    if (g_pendingDt > 0 && !g_frozen) { dt += g_pendingDt; g_pendingDt = 0; }
     ++g_frame;
     ApplyPanelChanges();
 
@@ -4240,8 +4248,13 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
         for (auto& sp : g_npcs)
             if (sp->inst && !sp->inst->wispMode && sp->inst->sim.bounds(lo, hi)) g_hairZones.push_back({lo, hi});
     }
-    hsp::world::Gather(player, dt, underwater, Cfg(), g_world, &g_hairZones);
-    GatherNearbyBodies(player);
+    if (g_frozen) {
+        g_world.kick = {};
+        g_world.skippedHours = 0;
+    } else {
+        hsp::world::Gather(player, dt, underwater, Cfg(), g_world, &g_hairZones);
+        GatherNearbyBodies(player);
+    }
     frameIn.colliders = &g_world.colliders;
     frameIn.planes = &g_world.planes;
     frameIn.waterZ = g_world.waterZ;
@@ -4277,7 +4290,7 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
         for (auto& n : in.rigidBones)
             if (n && n->parent) n->world = n->parent->world * n->local;
 
-        if (in.actorID == 0x14) {
+        if (in.actorID == 0x14 && !g_frozen) {
             const char* whyRigid = nullptr;
             const bool wantRigid = WantPlayerRigid(in, player, whyRigid);
             if (in.rigid != wantRigid && !WorkerBusy()) {
@@ -4336,7 +4349,7 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
             in.jobPlanes = g_world.planes;
             in.jobIn = fin;
             in.jobP = Cfg().p;
-            in.jobDt = dt;
+            in.jobDt = g_frozen ? FrozenDt(in.sim) : dt;
             in.jobQueued = true;
             LayersQueue(in);
             ExtQueue(in);
@@ -4348,7 +4361,8 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
                 ExtQueue(in);
                 fin.tiePose = hsp::ext::TiePose(*in.ext);
             }
-            in.sim.step(in.mats, dt, Cfg().p, fin);
+            const float syncDt = g_frozen ? FrozenDt(in.sim) : dt;
+            in.sim.step(in.mats, syncDt, Cfg().p, fin);
             fin.tiePose = nullptr;
             in.workerMsSum += 0;
             {
@@ -4368,7 +4382,7 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
             in.aheadPrev.clear();
             UploadTangents(in);
             LayersSync(in, Cfg().p);
-            ExtSync(in, dt, Cfg().p, fin);
+            ExtSync(in, syncDt, Cfg().p, fin);
         }
         if (!in.wispMode) {
             ApplyLook(in, look);
@@ -4508,6 +4522,7 @@ void FallbackDrive() {
 
     const bool raceMenu = paused && Cfg().raceMenuHair && ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME);
     if (paused && !raceMenu) return;
+    const bool frozen = !raceMenu && TimeFrozen();
 
     static std::uint32_t s_lastFallbackFc = 0;
     auto* gfx = RE::BSGraphics::State::GetSingleton();
@@ -4526,13 +4541,15 @@ void FallbackDrive() {
         g_fallbackSince = now;
         if (g_fallbackSwitches++ < 3)
             spdlog::info("PlayerCharacter::Update silent for 250 ms ({}): driving the hair from the world render hook",
-                         raceMenu ? "RaceMenu" : "scene / paused AI");
+                         raceMenu ? "RaceMenu" : frozen ? "time is frozen: the hair keeps its pose" : "scene / paused AI");
     }
 
     const DWORD tid = ::GetCurrentThreadId();
     hsp::helmet::SetGpuReadThread(tid);
     g_fallbackRaceMenu = raceMenu;
-    OnPlayerUpdate(player, std::clamp(dt, 0.0f, 0.1f));
+    g_frozen = frozen;
+    OnPlayerUpdate(player, frozen ? 0.0f : std::clamp(dt, 0.0f, 0.1f));
+    g_frozen = false;
     g_fallbackRaceMenu = false;
     if (g_hookAltTid.load(std::memory_order_relaxed)) hsp::helmet::SetGpuReadThread(0ul);
 }
@@ -4727,7 +4744,9 @@ void HookedUpdate(RE::PlayerCharacter* a_this, float a_delta) {
     g_lastUpdate = std::chrono::steady_clock::now();
     if (g_fallbackActive) { g_fallbackActive = false; if (g_fallbackSwitches <= 3) spdlog::info("PlayerCharacter::Update is back: driving from it again"); }
     if (g_firstCall) { g_firstCall = false; spdlog::info("PlayerCharacter::Update reaches the plugin"); }
-    OnPlayerUpdate(a_this, a_delta);
+    g_frozen = TimeFrozen();
+    OnPlayerUpdate(a_this, g_frozen ? 0.0f : a_delta);
+    g_frozen = false;
 }
 
 void RedirectStrandTris() {
@@ -5168,7 +5187,7 @@ void hsp::report::SaveNow(const char* source) {
 }
 
 SKSEPluginInfo(
-    .Version = { 0, 13, 37, 0 },
+    .Version = { 0, 13, 41, 0 },
     .Name = "HairStrands",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <unordered_map>
 
 namespace hs {
 namespace {
@@ -143,14 +144,6 @@ bool TorsoBvh::cast(const V3& o, const V3& d, float tMin, float tMax, bool wantF
     }
     t = best;
     return hit;
-}
-
-V3 TorsoShell::axisAt(float h) const {
-    int s = 0;
-    while (s + 2 < nAx_ && h > axH_[s + 1]) ++s;
-    const float dh = axH_[s + 1] - axH_[s];
-    const float t = dh > 1e-6f ? (h - axH_[s]) / dh : 0.0f;
-    return axO_[s] + (axO_[s + 1] - axO_[s]) * t;
 }
 
 void TorsoShell::chartRay(float h, float th, V3& o, V3& d) const {
@@ -302,6 +295,115 @@ void TorsoShell::bakeLid(const std::vector<TorsoTri>& tris, float hLo, TorsoShel
     info.msLid = std::chrono::duration<float, std::milli>(clk::now() - t0).count();
 }
 
+void TorsoShell::bakePads(const TorsoShellInput& in, TorsoShellInfo& info) {
+    const auto t0 = std::chrono::steady_clock::now();
+    pad_[0].clear();
+    pad_[1].clear();
+    padMaxR_ = 0.0f;
+    padZLo_ = 1e30f;
+    padZHi_ = -1e30f;
+    if (!(opt_.padCell > 0.0f)) return;
+    const float band = opt_.padBand;
+    const float zLo = bind_[3].m[2][3] - opt_.lidBelow, zHi = zHeadNode_;
+    std::vector<TorsoTri> all;
+    std::vector<uint32_t> piece;
+    all.reserve(in.body.size() + in.padOnly.size());
+    for (const auto* v : {&in.body, &in.padOnly})
+        for (const TorsoTri& t : *v)
+            if (finite(t.a) && finite(t.b) && finite(t.c)) all.push_back(t);
+    {
+        const size_t nt = all.size();
+        std::unordered_map<uint64_t, uint32_t> vid;
+        vid.reserve(nt * 2);
+        std::vector<uint32_t> tv(nt * 3);
+        auto key = [](const V3& v) {
+            const auto q = [](float x) { return uint64_t(int64_t(std::lround(double(x) * 1024.0)) & 0x1FFFFF); };
+            return (q(v.x) << 42) | (q(v.y) << 21) | q(v.z);
+        };
+        for (size_t t = 0; t < nt; ++t) {
+            const V3* c[3] = {&all[t].a, &all[t].b, &all[t].c};
+            for (int k = 0; k < 3; ++k) tv[t * 3 + size_t(k)] = vid.emplace(key(*c[k]), uint32_t(vid.size())).first->second;
+        }
+        std::vector<uint32_t> par(nt);
+        std::iota(par.begin(), par.end(), 0u);
+        auto root = [&](uint32_t x) { while (par[x] != x) { par[x] = par[par[x]]; x = par[x]; } return x; };
+        std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> edge;
+        edge.reserve(nt * 3);
+        for (size_t t = 0; t < nt; ++t)
+            for (int k = 0; k < 3; ++k) {
+                const uint32_t a = tv[t * 3 + size_t(k)], b = tv[t * 3 + size_t((k + 1) % 3)];
+                if (a == b) continue;
+                const uint64_t e = (uint64_t(std::min(a, b)) << 32) | std::max(a, b);
+                auto it = edge.find(e);
+                if (it == edge.end()) { edge.emplace(e, std::make_pair(uint32_t(t), 1u)); continue; }
+                ++it->second.second;
+                const uint32_t ra = root(uint32_t(t)), rb = root(it->second.first);
+                if (ra != rb) par[ra] = rb;
+            }
+        std::vector<uint32_t> edges(nt, 0), open(nt, 0);
+        for (const auto& kv : edge) {
+            const uint32_t r = root(kv.second.first);
+            ++edges[r];
+            open[r] += kv.second.second == 1 ? 1u : 0u;
+        }
+        std::vector<TorsoTri> solid;
+        solid.reserve(nt);
+        for (size_t t = 0; t < nt; ++t) {
+            const uint32_t r = root(uint32_t(t));
+            if (open[r] * 20u <= edges[r]) {
+                solid.push_back(all[t]);
+                piece.push_back(r);
+            }
+        }
+        all.swap(solid);
+    }
+    for (int side = 0; side < 2; ++side) {
+        const float sx = side == 0 ? 1.0f : -1.0f;
+        V3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
+        uint32_t n = 0;
+        for (const TorsoTri& t : all)
+            for (const V3* v : {&t.a, &t.b, &t.c}) {
+                if (v->z < zLo || v->z > zHi) continue;
+                const V3 o = axisAt(v->z);
+                const float lat = (v->x - o.x) * sx, rr = std::sqrt((v->x - o.x) * (v->x - o.x) + (v->y - o.y) * (v->y - o.y));
+                if (lat < kPadSideIn - band || rr > opt_.maxRadius) continue;
+                lo = vmin(lo, *v);
+                hi = vmax(hi, *v);
+                padMaxR_ = std::max(padMaxR_, rr);
+                ++n;
+            }
+        if (n < 3) continue;
+        lo -= V3{band, band, band};
+        hi += V3{band, band, band};
+        lo.z = std::max(lo.z, zLo - band);
+        hi.z = std::min(hi.z, zHi + band);
+
+        const float xIn = axisAt(0.5f * (lo.z + hi.z)).x + sx * (kPadSideIn - band);
+        if (side == 0) lo.x = std::max(lo.x, xIn);
+        else hi.x = std::min(hi.x, xIn);
+        PadField::Info pi;
+        pad_[side].build(all, piece, lo, hi, opt_.padCell, band, pi);
+        if (pad_[side].on()) {
+            padZLo_ = std::min(padZLo_, pad_[side].lo().z);
+            padZHi_ = std::max(padZHi_, pad_[side].hi().z);
+        }
+        info.padTris += pi.tris;
+        info.padBlocks += pi.blocks;
+    }
+    padMaxR_ += band;
+    info.padBytes = pad_[0].bytes() + pad_[1].bytes();
+    info.msPad = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+bool TorsoShell::padDistance(float h, float th, float r, float& d) const {
+    if (!ok_) return false;
+    const V3 o = axisAt(h);
+    const float c = std::cos(th), sn = std::sin(th);
+    if (std::fabs(c * r) < kPadSideIn) return false;
+    V3 g;
+    return pad_[c >= 0.0f ? 0 : 1].sample(V3{o.x + c * r, o.y + sn * r, h}, d, g);
+}
+
 void TorsoShell::blendLid() {
     if (lid_.empty() || lidNr_ <= 0) return;
     const float dr = 1.0f / lidInvDr_;
@@ -355,6 +457,11 @@ bool TorsoShell::build(const TorsoShellInput& in, const TorsoShellOptions& optIn
     opt.lidBall = std::isfinite(opt.lidBall) ? std::clamp(opt.lidBall, 0.0f, 4.0f) : 0.0f;
     opt.lidDr = std::isfinite(opt.lidDr) ? std::clamp(opt.lidDr, 0.25f, 1.0f) : 0.5f;
     opt.lidBelow = std::isfinite(opt.lidBelow) ? std::clamp(opt.lidBelow, 0.0f, 20.0f) : 2.0f;
+    opt.padCell = std::isfinite(opt.padCell) && opt.padCell > 0.0f ? std::clamp(opt.padCell, 0.125f, 1.0f) : 0.0f;
+    opt.padBand = std::isfinite(opt.padBand) ? std::clamp(opt.padBand, 2.0f * std::max(opt.padCell, 0.125f), 4.0f) : 1.25f;
+    pad_[0].clear();
+    pad_[1].clear();
+    padMaxR_ = 0.0f;
     lid_.clear();
     lidNr_ = 0;
     opt_ = opt;
@@ -577,6 +684,7 @@ bool TorsoShell::build(const TorsoShellInput& in, const TorsoShellOptions& optIn
     }
     rowMax_.assign(size_t(rows_), 0.0f);
     for (int j = 0; j < rows_; ++j) rowMax_[size_t(j)] = std::max(rowTop[size_t(j)], rowTop[size_t(std::min(j + 1, rows_ - 1))]);
+    bakePads(in, info);
     info.rows = uint32_t(rows_);
     info.az = uint32_t(nAz_);
     info.maxR = maxR_;
@@ -664,7 +772,7 @@ void TorsoShell::frame(const Pose& p, Frame& f) const {
         hi = vmax(hi, p.o[s + 1]);
     }
 
-    const float pad = std::max(maxR_, (f.ov && f.ov->shellId_ == id_) ? f.ov->maxR_ : 0.0f) * p.s + 3.0f;
+    const float pad = std::max(std::max(maxR_, padMaxR_), (f.ov && f.ov->shellId_ == id_) ? f.ov->maxR_ : 0.0f) * p.s + 3.0f;
     lo -= V3{pad, pad, pad};
     hi += V3{pad, pad, pad};
     if (!finite(lo) || !finite(hi)) return;

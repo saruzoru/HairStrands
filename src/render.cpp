@@ -1866,7 +1866,7 @@ std::uintptr_t FindCallTo(const RenderCall& c) {
 }
 
 void ObserveCall() {
-    if (REL::Module::IsVR() || REL::Module::get().version() >= REL::Version(1, 7, 0, 0)) return;
+    if (REL::Module::IsVR()) return;
     RenderCall c{};
     c.fn = REL::Relocation<std::uintptr_t>{RELOCATION_ID(99938, 106583)}.address();
     if (!c.fn) return;
@@ -1879,14 +1879,8 @@ void ObserveCall() {
 void Install() {
     State& g = G();
     if (g.installed) return;
-    const auto ver = REL::Module::get().version();
     if (REL::Module::IsVR()) {
         g.why = "stereo render pass unverified";
-        spdlog::warn("renderer: NOT installed: {}", g.why);
-        return;
-    }
-    if (ver >= REL::Version(1, 7, 0, 0)) {
-        g.why = std::format("Skyrim {} not supported yet (hook offset unconfirmed on 1.7)", ver.string());
         spdlog::warn("renderer: NOT installed: {}", g.why);
         return;
     }

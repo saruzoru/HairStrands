@@ -32,7 +32,7 @@ The `tools/bind_scalp.py` converter is for the original 0.13.23 meshes. Current 
 
 ## Runtime
 
-Skyrim SE and AE require the matching SKSE and Address Library. Skyrim VR: built in, never run. VR requires SKSEVR and VR Address Library for SKSEVR. The custom renderer hook stays off on VR and Skyrim 1.7 or later. Please report VR issues. The renderer hook at SE 99938 / AE 106583 checks its call site at installation and still needs an SE test.
+Skyrim SE and AE require the matching SKSE and Address Library. Skyrim VR: built in, never run. VR requires SKSEVR and VR Address Library for SKSEVR. The custom renderer hook stays off on VR. Please report VR issues. The renderer hook at SE 99938 / AE 106583 checks its call site at installation and still needs an SE test.
 
 ## License
 

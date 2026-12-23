@@ -273,6 +273,7 @@ struct Panel {
         g.separator("Collisions");
         Check("Body", c.collisionsOn, "Keep strands outside the head, body and limbs.");
         Check("Armor and clothing", c.bodyShell, "Rest added length on the worn outfit and equipment.");
+        Check("Shoulder pad shapes", c.shoulderPads, "Keep added length off spiked and raised shoulder pads. Costs some CPU time.");
         Check("Moving capes", c.capeCollision, "Follow the cape as it moves. Requires Dynamic Cloaks.");
         Check("Weapons and shields", c.gearColliders, "Check for contact with weapons, shields and quivers.");
         Check("Floors and furniture", c.worldColliders, "Also checks walls. Can cost CPU time and catch hair on nearby objects.");

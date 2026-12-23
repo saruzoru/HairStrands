@@ -1348,10 +1348,12 @@ void Prepare(Set& g, D3D d3d) {
 
 static void PartRun(Part& s, const hs::StrandSim& sim, const std::vector<hs::M34>& mats, float dt, const hs::Params& p, const hs::FrameInput& in) {
     if (!s.jobWant || !s.hangOk) return;
+    if (dt == 0.0f && !s.runsAll) return;
     const auto t0 = std::chrono::steady_clock::now();
     s.wetSeen = hs::wet::LookWet(in.wetness, in.grease);
     s.hang.step(sim, mats, dt, p, s.jobParams, in, s.jobPose);
-    ++s.runsAll;
+    if (dt > 0.0f) ++s.runsAll;
+
     const auto t1 = std::chrono::steady_clock::now();
     if (s.jobUv && s.buf) {
         const std::uint32_t ver = s.hang.uvVersion();

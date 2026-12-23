@@ -31,6 +31,8 @@ struct Config {
     bool bodyShell = true;
     float bodyShellMargin = 0.2f;
 
+    bool shoulderPads = true;
+
     bool capeCollision = true;
     bool worldColliders = false;
 

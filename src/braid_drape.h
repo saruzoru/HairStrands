@@ -142,6 +142,7 @@ public:
     }
     void solve(float dt, float length) {
         if (!std::isfinite(dt) || !std::isfinite(length) || length < 0.001f) { reset(); return; }
+        if (valid_ && dt == 0.0f) return;
         Profile target = rest_;
         for (int i = 1; i < rows; ++i) {
             const float depth = samples_[i].surface();

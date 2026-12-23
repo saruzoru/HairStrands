@@ -666,7 +666,11 @@ EvalStats Evaluator::run(const V3* Gd, const EvalParams& p, const ShapeOut* out,
                 H[j] = (sj <= last ? minRotate(ra[sj], rb[sj], pr[j].halfSide) : pr[j].halfSide) * p.ws;
             }
             if (p.s < 1.0f)
-                for (size_t j = 0; j <= last; ++j) C[j] = A[j] + (C[j] - A[j]) * p.s;
+                for (size_t j = 0; j <= last; ++j) {
+                    const V3 off = C[j] - A[j];
+                    const float d2 = dot(off, off);
+                    C[j] = C[j] - off * ((1.0f - p.s) * (d2 > 1.0f ? 1.0f / d2 : 1.0f));
+                }
         }
         bool clamped = false;
         if (clampOn) {
@@ -730,13 +734,16 @@ EvalStats Evaluator::run(const V3* Gd, const EvalParams& p, const ShapeOut* out,
         const float wf = ok ? widthFactor(ch.rank, thr) : 0.0f;
         V3 Hown[kMaxP];
         bool haveOwn = false;
+        V3 eyeDir[kMaxP];
+        bool haveEye = false;
         if (wf > 0.0f) {
             nVis.fetch_add(1, std::memory_order_relaxed);
             if (viewOn && faceK > 0.0f && so.tan.ownSide && so.tanRest && so.tan.bytes) {
                 std::copy(H, H + P, Hown);
                 haveOwn = true;
             }
-            if (viewOn) viewRibbon(P, C, H, &boneRel, &boneInv, &okBone, 0, camRel, faceK, minHalfK);
+            haveEye = viewOn && so.tan.ownSide && so.tanRest && so.tan.bytes;
+            if (viewOn) viewRibbon(P, C, H, &boneRel, &boneInv, &okBone, 0, camRel, faceK, minHalfK, haveEye ? eyeDir : nullptr);
             if (wf < 1.0f) for (size_t j = 0; j < P; ++j) H[j] *= wf;
         } else {
             for (size_t j = 0; j < P; ++j) H[j] = {};
@@ -750,7 +757,7 @@ EvalStats Evaluator::run(const V3* Gd, const EvalParams& p, const ShapeOut* out,
         }
         if (so.tanRest && so.tan.bytes)
             packStrandTangents(*so.tanRest, c - b.shapes[ch.shape].firstChild, C, H, so.snap, so.tan, so.dyn4,
-                               haveOwn ? Hown : nullptr);
+                               haveOwn ? Hown : nullptr, haveEye ? eyeDir : nullptr);
     };
     const std::vector<uint32_t>& list = only ? *only : order_;
     if (p.parallel && list.size() > 64) std::for_each(std::execution::par, list.begin(), list.end(), one);

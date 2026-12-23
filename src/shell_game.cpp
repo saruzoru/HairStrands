@@ -306,6 +306,7 @@ struct Job {
     hs::shoulder::SleeveFit sleeves[2];
     hs::V3 idleShoulder[2];
     std::uint32_t posedTris = 0, standOff = 0;
+    std::vector<hs::TorsoTri> padOnly;
     float posedMax = 0.0f;
     std::vector<std::pair<std::string, std::string>> leftOut;
     float msPrep = 0.0f, msBake = 0.0f;
@@ -373,10 +374,10 @@ bool ShapeToSoup(Job& j, const ShapeCopy& sc, std::vector<hs::TorsoTri>& out, st
     std::vector<std::uint8_t> armBone(sc.nb, 0);
 
     std::vector<std::int8_t> limb(sc.nb, -1);
-    hs::V3 joint[2][3];
+    hs::V3 joint[2][4];
     hs::M34 armLocal[2];
     bool hasArm[2] = {};
-    bool hasJoint[2][3] = {};
+    bool hasJoint[2][4] = {};
     for (std::uint32_t b = 0; b < sc.nb; ++b) {
         const std::string low = Lower(sc.boneNames[b].c_str());
         for (const char* w : kArmWords)
@@ -384,9 +385,10 @@ bool ShapeToSoup(Job& j, const ShapeCopy& sc, std::vector<hs::TorsoTri>& out, st
         int side = -1;
         const auto kind = hs::shoulder::Classify(low, side);
         if (kind == hs::shoulder::kNone || side < 0) continue;
-        limb[b] = std::int8_t((kind == hs::shoulder::kClavicle ? 0 : 2) + side);
+        limb[b] = std::int8_t((kind == hs::shoulder::kClavicle ? 0 : (kind == hs::shoulder::kArm ? 2 : 4)) + side);
         int slot = -1;
-        if (low.find("clavicle") != std::string::npos) slot = 0;
+        if (kind == hs::shoulder::kPauldron) slot = 3;
+        else if (low.find("clavicle") != std::string::npos) slot = 0;
         else if (low.find("upperarm") != std::string::npos) slot = low.find("twist") == std::string::npos ? 1 : (low.find("twist1") != std::string::npos ? 2 : -1);
         hs::M34 inv;
         if (slot >= 0 && b < sc.skinToBone.size() && Invert(sc.skinToBone[b], inv)) {
@@ -398,8 +400,9 @@ bool ShapeToSoup(Job& j, const ShapeCopy& sc, std::vector<hs::TorsoTri>& out, st
     const hs::V3* jc[2] = {hasJoint[0][0] ? &joint[0][0] : nullptr, hasJoint[1][0] ? &joint[1][0] : nullptr};
     const hs::V3* ju[2] = {hasJoint[0][1] ? &joint[0][1] : (hasJoint[0][2] ? &joint[0][2] : nullptr),
                            hasJoint[1][1] ? &joint[1][1] : (hasJoint[1][2] ? &joint[1][2] : nullptr)};
+    const hs::V3* jp[2] = {hasJoint[0][3] ? &joint[0][3] : nullptr, hasJoint[1][3] ? &joint[1][3] : nullptr};
     hs::shoulder::Pose pose;
-    hs::shoulder::Make(j.bind[kSpine2], j.female, jc, ju, pose);
+    hs::shoulder::Make(j.bind[kSpine2], j.female, jc, ju, pose, jp);
     hs::M34 toSpine;
     if (pose.ok && Invert(j.bind[kSpine2], toSpine)) {
         for (int i = 0; i < 2; ++i)
@@ -407,9 +410,9 @@ bool ShapeToSoup(Job& j, const ShapeCopy& sc, std::vector<hs::TorsoTri>& out, st
     }
 
     auto drawnOf = [&](const hs::V3& p, const float* wl, float inv) -> hs::V3 {
-        if (!pose.ok || !hs::finite(p) || !(wl[0] + wl[1] + wl[2] + wl[3] > 0.0f)) return p;
-        const float wc[2] = {wl[0] * inv, wl[1] * inv}, wa[2] = {wl[2] * inv, wl[3] * inv};
-        const hs::V3 q = hs::shoulder::Move(pose, p, wc, wa);
+        if (!pose.ok || !hs::finite(p) || !(wl[0] + wl[1] + wl[2] + wl[3] + wl[4] + wl[5] > 0.0f)) return p;
+        const float wc[2] = {wl[0] * inv, wl[1] * inv}, wa[2] = {wl[2] * inv, wl[3] * inv}, wp[2] = {wl[4] * inv, wl[5] * inv};
+        const hs::V3 q = hs::shoulder::Move(pose, p, wc, wa, wp);
         return hs::finite(q) ? q : p;
     };
 
@@ -436,21 +439,21 @@ bool ShapeToSoup(Job& j, const ShapeCopy& sc, std::vector<hs::TorsoTri>& out, st
 
     if (sc.useLists && nBlocks == 1 && sc.blocks[0].lay.count == sc.whole) {
         const std::uint32_t n = sc.blocks[0].lay.count;
-        std::vector<float> tot(n, 0.0f), as(n, 0.0f), wl(std::size_t(n) * 4, 0.0f);
+        std::vector<float> tot(n, 0.0f), as(n, 0.0f), wl(std::size_t(n) * 6, 0.0f);
         for (const auto& bl : sc.lists) {
             if (bl.bone >= sc.nb) continue;
             for (const auto& e : bl.v) {
                 if (e.vert >= n || !(e.weight > 0.0f)) continue;
                 tot[e.vert] += e.weight;
                 if (armBone[bl.bone]) as[e.vert] += e.weight;
-                if (limb[bl.bone] >= 0) wl[std::size_t(e.vert) * 4 + std::size_t(limb[bl.bone])] += e.weight;
+                if (limb[bl.bone] >= 0) wl[std::size_t(e.vert) * 6 + std::size_t(limb[bl.bone])] += e.weight;
                 weights = true;
             }
         }
         if (weights)
             for (std::uint32_t v = 0; v < n; ++v) {
                 arm[0][v] = tot[v] > 1e-5f ? as[v] / tot[v] : 0.0f;
-                drawn[0][v] = drawnOf(pos[0][v], &wl[std::size_t(v) * 4], tot[v] > 1e-5f ? 1.0f / tot[v] : 0.0f);
+                drawn[0][v] = drawnOf(pos[0][v], &wl[std::size_t(v) * 6], tot[v] > 1e-5f ? 1.0f / tot[v] : 0.0f);
             }
     }
     if (!weights) {
@@ -472,7 +475,7 @@ bool ShapeToSoup(Job& j, const ShapeCopy& sc, std::vector<hs::TorsoTri>& out, st
             const std::uint8_t* e = &bl.bytes[std::size_t(v) * bl.lay.stride + bl.lay.skinOff];
             std::uint16_t hw[4];
             std::memcpy(hw, e, 8);
-            float tot = 0.0f, as = 0.0f, wl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float tot = 0.0f, as = 0.0f, wl[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             for (int k = 0; k < 4; ++k) {
                 const float w = HalfToF32(hw[k]);
                 if (!(w > 0.0f) || !std::isfinite(w)) continue;
@@ -506,6 +509,8 @@ bool ShapeToSoup(Job& j, const ShapeCopy& sc, std::vector<hs::TorsoTri>& out, st
 
                 if (pose.ok && (D[i0].z + D[i1].z + D[i2].z) * (1.0f / 3.0f) - pose.juTo[cx >= sx ? 0 : 1].z > kStandAbove) {
                     ++j.standOff;
+
+                    if (hs::finite(D[i0]) && hs::finite(D[i1]) && hs::finite(D[i2])) j.padOnly.push_back(hs::TorsoTri{D[i0], D[i1], D[i2]});
                     return;
                 }
                 const int side = cx >= sx ? 0 : 1;
@@ -566,6 +571,7 @@ void RunJob(Job& j) {
     }
     j.shapes.clear();
     j.shapes.shrink_to_fit();
+    in.padOnly = std::move(j.padOnly);
     j.tris = std::uint32_t(in.body.size());
     const auto t1 = Clock::now();
     j.msPrep = std::chrono::duration<float, std::milli>(t1 - t0).count();
@@ -919,6 +925,7 @@ std::uint64_t Fingerprint(RE::Actor* actor, const Actor& a) {
 
     h = Mix(h, Cfg().capeCollision ? hsp::cape::Stamp(a.id) : 0u);
     h = Mix(h, (Cfg().helmetHair && Cfg().helmetShell) ? 1u : 0u);
+    h = Mix(h, Cfg().shoulderPads ? 1u : 0u);
     if (auto* base = actor->GetActorBase()) {
         std::uint32_t bits = 0;
         std::memcpy(&bits, &base->weight, 4);
@@ -953,6 +960,7 @@ void BeginGather(Actor& a, RE::Actor* actor) {
     g->started = Clock::now();
     g->job = std::make_shared<Job>();
     g->job->dropHeadgear = Cfg().helmetHair && Cfg().helmetShell;
+    if (!Cfg().shoulderPads) g->job->opt.padCell = 0.0f;
     const auto& biped = actor->GetBiped(false);
     std::vector<RE::NiAVObject*> seen;
     if (biped) {
@@ -1171,7 +1179,7 @@ void FinishJob(Actor& a) {
     if (job->posedTris || job->standOff)
         spdlog::info("body shell: '{}' ({:08X}): bake {}: shoulders as the game draws them in the {} idle: {} triangles weighted to a clavicle or an arm "
                      "moved from the rest pose (a vertex at most {:.1f} units), {} shoulder pieces standing more than {:.1f} units over the shoulder "
-                     "joint left out",
+                     "joint left out of the table (kept in the pad field)",
                      a.label, a.id, a.bakes, job->female ? "female" : "male", job->posedTris, job->posedMax, job->standOff, kStandAbove);
 
     spdlog::info("body shell: '{}' ({:08X}): bake {}: the table rides on the upper spine up to {:.1f} units over the neck bone (a collar's top), "
@@ -1180,6 +1188,9 @@ void FinishJob(Actor& a) {
 
     spdlog::info("body shell: '{}' ({:08X}): bake {}: lid over {} columns ({} surface samples, ball {:.2f}) in {:.1f} ms", a.label, a.id, a.bakes,
                  in.lidCols, in.lidSamples, job->opt.lidBall, in.msLid);
+
+    spdlog::info("body shell: '{}' ({:08X}): bake {}: pad field over the shoulders from {} triangles, {} blocks of cells {:.2f} ({:.0f} kB) in {:.1f} ms",
+                 a.label, a.id, a.bakes, in.padTris, in.padBlocks, job->opt.padCell, double(in.padBytes) / 1024.0, in.msPad);
     if (!current) return;
     a.shell = std::move(job->shell);
     for (int i = 0; i < 2; ++i) {

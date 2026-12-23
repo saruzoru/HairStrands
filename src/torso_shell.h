@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "pad_field.h"
 #include "strand_sim.h"
 
 #include <algorithm>
@@ -43,6 +44,8 @@ struct TorsoShellInput {
     M34 bind[kBones];
     std::vector<TorsoTri> body;
     std::vector<TorsoTri> gear;
+
+    std::vector<TorsoTri> padOnly;
 };
 
 struct TorsoShellOptions {
@@ -60,6 +63,12 @@ struct TorsoShellOptions {
     float lidBall = 0.75f;
     float lidDr = 0.5f;
     float lidBelow = 2.0f;
+    float lidPushMax = 1.0f;
+
+    float padCell = 0.25f;
+    float padBand = 1.25f;
+    float padMoveMax = -1.0f;
+    float padUpMax = 2.0f;
 };
 
 struct TorsoShellInfo {
@@ -72,6 +81,9 @@ struct TorsoShellInfo {
     bool reusedBody = false;
     uint32_t lidCols = 0, lidSamples = 0;
     float msLid = 0.0f;
+    uint32_t padTris = 0, padBlocks = 0;
+    size_t padBytes = 0;
+    float msPad = 0.0f;
     float maxR = 0.0f;
     size_t bytes = 0;
     std::string err;
@@ -88,6 +100,9 @@ public:
     static constexpr float kLidSideIn = 4.5f, kLidSideOut = 7.0f;
 
     static constexpr float kLidPushMax = 1.0f;
+
+    static constexpr float kPadSideIn = 5.5f;
+    static constexpr float kPadTol = 0.1f;
 
     struct Pose {
         V3 o[kMaxNodes], n[kMaxNodes], x[kMaxNodes], y[kMaxNodes];
@@ -109,6 +124,8 @@ public:
         bool ok = false;
 
         const Overlay* ov = nullptr;
+
+        bool pads = true;
     };
     struct Q {
         float h = 0.0f, th = 0.0f;
@@ -157,6 +174,9 @@ public:
 
     float lidAbove(float h, float th, float r) const;
     bool hasLid() const { return !lid_.empty(); }
+    bool hasPads() const { return pad_[0].on() || pad_[1].on(); }
+
+    bool padDistance(float h, float th, float r, float& d) const;
 
     float chestTop() const { return zTop_; }
     float headNode() const { return zHeadNode_; }
@@ -166,18 +186,25 @@ public:
     int az() const { return nAz_; }
     float maxRadius() const { return maxR_; }
     const M34* bind() const { return bind_; }
-    size_t bytes() const { return tab_.size() * sizeof(Cell) + rowMax_.size() * 4 + lid_.size() * 4; }
+    size_t bytes() const { return tab_.size() * sizeof(Cell) + rowMax_.size() * 4 + lid_.size() * 4 + pad_[0].bytes() + pad_[1].bytes(); }
 
 private:
     struct Node { int bone = 0; float h = 0.0f; V3 off, nL, xL, yL; V3 o; };
 
     inline float lidAt(int i, int i1, float fu, float rb) const;
+
+    struct Loc { float t = 0.0f; V3 rel; bool ok = false; };
+
+    inline float pushShell(const Frame& f, V3& p, float need, float slack, V3& n, uint8_t& hint, bool& close, bool* ledge, float* height,
+                           float* capeSlack = nullptr, Loc* loc = nullptr) const;
+    inline bool padPush(const Frame& f, V3& p, float need, uint8_t& hint, bool& close, bool* ledge, const Loc* loc) const;
+    void bakePads(const TorsoShellInput& in, TorsoShellInfo& info);
     void bakeLid(const std::vector<TorsoTri>& tris, float hLo, TorsoShellInfo& info);
     void blendLid();
 
     struct Cell { uint16_t body = 0, hi = 0; };
     inline bool locate(const Frame& f, const V3& p, uint8_t& hint, float& t, V3& rel) const;
-    V3 axisAt(float h) const;
+    inline V3 axisAt(float h) const;
     bool ok_ = false;
     uint32_t id_ = 0;
     int nNodes_ = 0, nAz_ = 0, rows_ = 0;
@@ -195,6 +222,9 @@ private:
     std::vector<float> lid_;
     int lidNr_ = 0;
     float lidInvDr_ = 2.0f;
+    PadField pad_[2];
+    float padMaxR_ = 0.0f;
+    float padZLo_ = 1e30f, padZHi_ = -1e30f;
     TorsoShellOptions opt_;
 };
 
@@ -281,14 +311,17 @@ inline bool TorsoShell::locate(const Frame& f, const V3& p, uint8_t& hint, float
     return true;
 }
 
-inline float TorsoShell::push(const Frame& f, V3& p, float need, float slack, V3& n, uint8_t& hint, bool& close, bool* ledge, float* height) const {
+inline float TorsoShell::pushShell(const Frame& f, V3& p, float need, float slack, V3& n, uint8_t& hint, bool& close, bool* ledge, float* height,
+                                   float* capeSlack, Loc* loc) const {
     close = false;
+    if (capeSlack) *capeSlack = 0.0f;
     if (ledge) *ledge = false;
     if (height) *height = -1e30f;
     if (!((p.x >= f.lo.x) & (p.x <= f.hi.x) & (p.y >= f.lo.y) & (p.y <= f.hi.y) & (p.z >= f.lo.z) & (p.z <= f.hi.z))) return 0.0f;
     float t;
     V3 rel;
     if (!locate(f, p, hint, t, rel)) return 0.0f;
+    if (loc) { loc->t = t; loc->rel = rel; loc->ok = true; }
 
     const bool over = f.ov && f.ov->shellId_ == id_;
     const Cell* const tab = over ? f.ov->tab_.data() : tab_.data();
@@ -344,6 +377,7 @@ inline float TorsoShell::push(const Frame& f, V3& p, float need, float slack, V3
                     b = ob;
                 } else {
                     slack = std::max(slack, fade);
+                    if (capeSlack) *capeSlack = fade;
                 }
             }
         }
@@ -380,7 +414,7 @@ inline float TorsoShell::push(const Frame& f, V3& p, float need, float slack, V3
                     close = above < need + kNear;
                     return 0.0f;
                 }
-            } else if (need - above <= kLidPushMax) {
+            } else if (need - above <= opt_.lidPushMax || opt_.lidPushMax < 0.0f) {
                 lidMv = need - above;
             }
         }
@@ -470,6 +504,85 @@ inline float TorsoShell::push(const Frame& f, V3& p, float need, float slack, V3
     }
     const V3 nv = dir * dr + g.up * dz;
     return finish(nv, mv);
+}
+
+inline float TorsoShell::push(const Frame& f, V3& p, float need, float slack, V3& n, uint8_t& hint, bool& close, bool* ledge, float* height) const {
+    if (!(pad_[0].on() || pad_[1].on())) return pushShell(f, p, need, slack, n, hint, close, ledge, height);
+    V3 q = p, nv;
+    float cape = 0.0f;
+    Loc loc;
+    const bool moved = pushShell(f, q, need, 0.0f, nv, hint, close, ledge, height, &cape, &loc) > 0.0f;
+    if (padPush(f, q, need, hint, close, ledge, moved ? nullptr : &loc)) {
+        bool cl2 = false;
+        pushShell(f, q, need, 0.0f, nv, hint, cl2, nullptr, nullptr);
+        close = true;
+    } else if (!moved) {
+        return 0.0f;
+    }
+
+    const float off = std::max(std::max(slack, 0.0f) - cape, 0.0f);
+    const V3 tot = q - p;
+    const float m = len(tot);
+    if (!(m > 1e-7f) || !(m > off)) return 0.0f;
+    n = tot * (1.0f / m);
+    p += n * (m - off);
+    return m - off;
+}
+
+inline bool TorsoShell::padPush(const Frame& f, V3& p, float need, uint8_t& hint, bool& close, bool* ledge, const Loc* loc) const {
+    if (!f.pads) return false;
+    float t;
+    V3 rel;
+    if (loc && loc->ok) {
+        t = loc->t;
+        rel = loc->rel;
+    } else {
+        if (!((p.x >= f.lo.x) & (p.x <= f.hi.x) & (p.y >= f.lo.y) & (p.y <= f.hi.y) & (p.z >= f.lo.z) & (p.z <= f.hi.z))) return false;
+        if (!locate(f, p, hint, t, rel)) return false;
+    }
+    const Seg& g = f.seg[hint];
+    const float h = g.h0 + g.dh * t;
+    if (!(h >= padZLo_) || !(h <= padZHi_)) return false;
+    const V3 X = g.x0 + g.dx * t, Y = g.y0 + g.dy * t;
+    const float cx = dot(rel, X);
+    if (std::fabs(cx) < (kPadSideIn - 0.5f) * f.s) return false;
+    const float cy = dot(rel, Y), cl = std::sqrt(cx * cx + cy * cy);
+    const float r = len(rel);
+    if (!(cl > 1e-4f) || !(r > 1e-4f)) return false;
+    const float inv = 1.0f / f.s, c = cx / cl, sn = cy / cl, rb = r * inv;
+    const float lat = c * rb;
+    if (std::fabs(lat) < kPadSideIn) return false;
+    const V3 o = axisAt(h);
+    float d;
+    V3 gr;
+    if (!pad_[lat >= 0.0f ? 0 : 1].sample(V3{o.x + c * rb, o.y + sn * rb, h}, d, gr)) return false;
+
+    const float target = need > 0.0f ? std::max(need * inv - kPadTol, 0.5f * need * inv) : need * inv - kPadTol;
+    float mv = target - d;
+    const float gl = len(gr);
+    if (!(mv > 0.0f) || !(gl > 0.2f)) return false;
+    const V3 u = gr * (1.0f / gl);
+
+    if (u.z > 0.0f && opt_.lidPushMax >= 0.0f && mv * u.z > opt_.lidPushMax * inv) return false;
+    if (opt_.padMoveMax >= 0.0f && mv * f.s > opt_.padMoveMax) return false;
+    if (u.z > opt_.padUpMax) return false;
+
+    close = true;
+    if (ledge) *ledge = true;
+    const V3 dir = rel * (1.0f / r);
+    V3 tg{g.up.y * dir.z - g.up.z * dir.y, g.up.z * dir.x - g.up.x * dir.z, g.up.x * dir.y - g.up.y * dir.x};
+    tg = tg * (1.0f / std::max(len(tg), 1e-6f));
+    const float ur = u.x * c + u.y * sn, ut = u.y * c - u.x * sn;
+    p += (dir * ur + tg * ut + g.up * u.z) * (mv * f.s);
+    return true;
+}
+
+inline V3 TorsoShell::axisAt(float h) const {
+    int s = 0;
+    while (s + 2 < nAx_ && h > axH_[s + 1]) ++s;
+    const float dh = axH_[s + 1] - axH_[s];
+    const float t = dh > 1e-6f ? (h - axH_[s]) / dh : 0.0f;
+    return axO_[s] + (axO_[s + 1] - axO_[s]) * t;
 }
 
 inline float TorsoShell::lidAt(int i, int i1, float fu, float rb) const {

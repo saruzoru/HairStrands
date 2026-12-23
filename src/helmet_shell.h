@@ -74,6 +74,7 @@ public:
     bool rayExact(const V3& ro, const V3& dir, float& lim, float& out) const;
     const V3& origin() const { return O_; }
     float outClear() const { return opt_.outClear; }
+    float clearance() const { return opt_.clearance; }
 
     bool entersUnder(const Q& q) const { return q.r <= q.out - opt_.outClear + 0.15f; }
 

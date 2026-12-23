@@ -12,8 +12,10 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 
 namespace hsp::helmet {
@@ -240,8 +242,9 @@ bool PartHasVisibleGeometry(RE::NiAVObject* part) {
     bool any = false;
     RE::BSVisit::TraverseScenegraphGeometries(part, [&](RE::BSGeometry* g) {
         if (!g || g->GetAppCulled()) return RE::BSVisit::BSVisitControl::kContinue;
+
         int d = 0;
-        for (RE::NiAVObject* p = g->parent; p && p != part && d < 64; p = p->parent, ++d) {
+        for (RE::NiAVObject* p = (g == part ? nullptr : g->parent); p && p != part && d < 64; p = p->parent, ++d) {
             if (p->GetAppCulled()) return RE::BSVisit::BSVisitControl::kContinue;
         }
         const char* gn = g->name.c_str();
@@ -287,6 +290,48 @@ Gear3DState InspectHeadgear3D(RE::Actor* actor, const HeadgearInfo& info, bool c
         out.fingerprint *= 1099511628211ull;
     }
     return out;
+}
+
+std::string DescribeHeadgear3D(RE::Actor* actor, const HeadgearInfo& info) {
+    std::string s;
+    const auto& biped = actor->GetBiped(false);
+    if (!biped) return "no biped";
+    RE::NiAVObject* r3 = actor->Get3D(false);
+    RE::NiAVObject* r1 = actor->Get3D(true);
+    for (auto slot : kHeadgearBipedSlots) {
+        const auto& bo = biped->objects[slot];
+        if (!bo.item || !bo.partClone || !IsWornHeadgear(info, bo.item)) continue;
+        RE::NiAVObject* part = bo.partClone.get();
+        const char* pn = part->name.c_str();
+        std::string culledAbove = "-";
+        const char* top = "?";
+        int reached = 0;
+        int depth = 0;
+        for (RE::NiAVObject* n = part; n && depth < 64; n = n->parent, ++depth) {
+            if (n == r3) { reached = 3; break; }
+            if (n == r1) { reached = 1; break; }
+            if (n != part && n->GetAppCulled() && culledAbove == "-") culledAbove = n->name.c_str() ? n->name.c_str() : "(unnamed)";
+            top = n->name.c_str() ? n->name.c_str() : "(unnamed)";
+        }
+        int geo = 0, geoCulled = 0, geoProxy = 0;
+        RE::BSVisit::TraverseScenegraphGeometries(part, [&](RE::BSGeometry* g) {
+            if (!g) return RE::BSVisit::BSVisitControl::kContinue;
+            ++geo;
+            bool hidden = g->GetAppCulled();
+            for (RE::NiAVObject* p = (g == part ? nullptr : g->parent); p && p != part && !hidden; p = p->parent)
+                hidden = p->GetAppCulled();
+            const char* gn = g->name.c_str();
+            if (hidden) ++geoCulled;
+            else if ((gn && _strnicmp(gn, "Virtual", 7) == 0) || !g->GetGeometryRuntimeData().shaderProperty) ++geoProxy;
+            return RE::BSVisit::BSVisitControl::kContinue;
+        });
+        s += fmt::format("{}[slot {} part '{}' {}culled, hidden above: {}, {}, geometries {} ({} hidden, {} proxy)]",
+                         s.empty() ? "" : " ", int(slot), pn ? pn : "(unnamed)", part->GetAppCulled() ? "" : "not ",
+                         culledAbove, reached == 3 ? "in the 3D tree" : reached == 1 ? "in the first-person tree"
+                                                                       : fmt::format("NOT in the actor's tree (top '{}')", top),
+                         geo, geoCulled, geoProxy);
+    }
+    return s.empty() ? "no worn headgear part loaded" : s;
 }
 
 struct Tri {
@@ -1729,10 +1774,14 @@ void SyncActor(RE::Actor* actor, RE::BSDynamicTriShape* hairShape, hs::StrandSim
     if (g3.anyLoaded && !g3.anyDrawn) {
         if (inRaceMenu) {
             static std::uint64_t s_rmCulledSig = 0;
-            if (s_rmCulledSig != hg.sig) {
+            static std::chrono::steady_clock::time_point s_rmCulledAt{};
+            const auto now = std::chrono::steady_clock::now();
+            if (s_rmCulledSig != hg.sig || now - s_rmCulledAt > std::chrono::seconds(10)) {
+                const bool again = s_rmCulledSig == hg.sig;
                 s_rmCulledSig = hg.sig;
-                spdlog::info("helmet: '{}' headgear hidden/culled in RaceMenu (sig {:016x}); hair left unfitted",
-                             ActorName(actor), hg.sig);
+                s_rmCulledAt = now;
+                spdlog::info("helmet: '{}' headgear hidden/culled in RaceMenu (sig {:016x}){}; hair left unfitted: {}",
+                             ActorName(actor), hg.sig, again ? ", still" : "", DescribeHeadgear3D(actor, hg));
             }
         }
         if (anyState()) RestoreState(actor, hairShape, &sim, st, RestoreMode::Drop,
