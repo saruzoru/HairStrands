@@ -2161,7 +2161,35 @@ void SyncActor(RE::Actor* actor, RE::BSDynamicTriShape* hairShape, hs::StrandSim
         for (const Tri& t : headBVH.tris()) ft.push_back({t.a, t.b, t.c});
         if (sim.hasHelmetShell()) sim.clearHelmetShell();
         sfs.shellToSkin = headToHairSkin;
-        sfs.shellJob = hs::buildHelmetShellAsync(std::move(ht), std::move(ft), O, hs::shellOptionsFor(margin));
+        if (inRaceMenu && cfg.helmetShell) {
+            struct PreviewShell {
+                std::vector<hs::ShellTri> hat, face;
+                hs::V3 origin{};
+                float margin{};
+                std::shared_ptr<hs::ShellJob> job;
+            };
+            static PreviewShell cache;
+            auto same = [](const auto& a, const auto& b) {
+                if (a.size() != b.size()) return false;
+                for (std::size_t i = 0; i < a.size(); ++i) {
+                    if (!(hs::len(a[i].a-b[i].a) < 0.001f && hs::len(a[i].b-b[i].b) < 0.001f &&
+                          hs::len(a[i].c-b[i].c) < 0.001f)) return false;
+                }
+                return true;
+            };
+            if (!cache.job || !cache.job->shell || cache.margin != margin ||
+                !(hs::len(cache.origin-O) < 0.001f) || !same(ht, cache.hat) || !same(ft, cache.face)) {
+                auto job = std::make_shared<hs::ShellJob>();
+                auto sh = std::make_shared<hs::HelmetShell>();
+                if (sh->build(ht, ft, O, hs::shellOptionsFor(margin), job->info, 3)) job->shell = std::move(sh);
+                job->done.store(true, std::memory_order_release);
+                cache = { std::move(ht), std::move(ft), O, margin, std::move(job) };
+            }
+            sfs.shellJob = cache.job;
+            PollShell(actor, sfs, sim, cfg);
+        } else {
+            sfs.shellJob = hs::buildHelmetShellAsync(std::move(ht), std::move(ft), O, hs::shellOptionsFor(margin));
+        }
     }
 
     EnsureVisible(actor, hairShape, st);

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Saruzoru
 
 #include "pch.h"
+#include "drip_clock.h"
 #include "strand_sim.h"
 #include "config.h"
 #include "menu.h"
@@ -28,7 +29,7 @@
 #include <thread>
 
 namespace {
-constexpr const char* kVersion = "0.13.48";
+constexpr const char* kVersion = "0.13.49";
 
 using hsp::Cfg;
 
@@ -176,8 +177,9 @@ struct Instance {
     bool vcTried = false, vcOk = false;
     std::vector<std::shared_ptr<VCBuf>> vcBufs;
     float vcApplied = -1.0f;
-    float dripTimer = 0;
-    float dripNext = 1.0f;
+    hs::DripClock drip;
+    std::chrono::steady_clock::time_point lastDrop{};
+    float shortestGap = 0.0f, longestGap = 0.0f;
     bool coatMeshSet = false;
     int coatTries = 0;
     std::uint32_t coatTryFrame = 0;
@@ -1272,10 +1274,11 @@ void TickDrips(Instance& in, RE::Actor* actor, float dt, float wet, bool player,
         if (in.dripLogAt.time_since_epoch().count() != 0 && (in.dripN || in.dripNoTip || in.dripCapped))
             spdlog::info("'{}' ({:08X}): drips, last {:.0f} s: {} spawned (one drop each), {} from added-length tips, {} from main strand "
                          "tips; {} of them from a tip that did not hang free; mean {:.1f} units below the head bone; not spawned: {} no "
-                         "hanging tip found, {} at the cap of {} live drops; wet {:.0f}%, {:.1f} drops/s now, burst {:.1f} s left",
+                         "hanging tip found, {} at the cap of {} live drops; wet {:.0f}%, {:.1f} drops/s now, burst {:.1f} s left, gaps {:.1f} to {:.1f} ms",
                          in.name, in.actorID, std::chrono::duration<double>(now - in.dripLogAt).count(), in.dripN, in.dripExt, in.dripMain,
                          in.dripForced, in.dripN ? in.dripBelowSum / float(in.dripN) : 0.0f, in.dripNoTip, in.dripCapped, kDripMaxLive,
-                         wet * 100.0f, in.dripRateNow, in.dripBurst);
+                         wet * 100.0f, in.dripRateNow, in.dripBurst, in.shortestGap, in.longestGap);
+        in.shortestGap = in.longestGap = 0.0f;
         in.dripN = in.dripExt = in.dripMain = in.dripForced = in.dripNoTip = in.dripCapped = 0;
         in.dripBelowSum = 0;
         in.dripLogAt = now;
@@ -1288,7 +1291,8 @@ void TickDrips(Instance& in, RE::Actor* actor, float dt, float wet, bool player,
     auto* cell = off ? nullptr : actor->GetParentCell();
     if (off || !cell) {
         in.dripUnder = under;
-        in.dripTimer = 0;
+        in.drip.reset();
+        in.lastDrop = {};
         in.dripRateNow = 0;
         in.dripPosSet = false;
         return;
@@ -1305,7 +1309,6 @@ void TickDrips(Instance& in, RE::Actor* actor, float dt, float wet, bool player,
         in.dripBurst = std::max(0.0f, in.dripBurst - d);
     }
     in.dripRateNow = rate;
-    in.dripTimer = std::min(in.dripTimer + d * rate, 6.0f);
 
     const RE::NiPoint3 ap = actor->GetPosition();
     hs::V3 move{};
@@ -1313,7 +1316,7 @@ void TickDrips(Instance& in, RE::Actor* actor, float dt, float wet, bool player,
     if (!(hs::len(move) < 40.0f)) move = hs::V3{};
     in.dripPos = ap;
     in.dripPosSet = true;
-    if (in.dripTimer < in.dripNext) return;
+    if (!(d > 0.0f && rate > 0.0f)) return;
 
     if (!in.dripSeeded) {
         in.dripSeeded = true;
@@ -1324,6 +1327,7 @@ void TickDrips(Instance& in, RE::Actor* actor, float dt, float wet, bool player,
         return std::uint32_t(in.dripSeed >> 33);
     };
     auto rnd01 = [&]() { return float(rnd() & 0xFFFFFFu) / float(0x1000000); };
+    if (!in.drip.tick(d, rate, g_frame, now, rnd01)) return;
     const auto& L = in.sim.layout();
     const std::uint32_t S = L.strands, P = L.points;
     if (S == 0 || P < 3) return;
@@ -1365,10 +1369,7 @@ void TickDrips(Instance& in, RE::Actor* actor, float dt, float wet, bool player,
     if (const float ll = hs::len(lead); ll > 30.0f) lead *= 30.0f / ll;
     const float scale = Cfg().dripScale * (0.75f + 0.45f * w);
     std::erase_if(g_dripLive, [&](const auto& t) { return t <= now; });
-
-    for (int k = 0; k < 6 && in.dripTimer >= in.dripNext; ++k) {
-        in.dripTimer -= in.dripNext;
-        in.dripNext = std::clamp(-std::log(std::max(1.0f - rnd01(), 1e-6f)), 0.15f, 3.0f);
+    {
         const float dropScale = scale * (0.7f + 0.6f * rnd01());
         hs::V3 q{};
         float best = 0.0f;
@@ -1380,13 +1381,19 @@ void TickDrips(Instance& in, RE::Actor* actor, float dt, float wet, bool player,
             const float sc = hangs(tip, above, !ext);
             if (sc > best) { best = sc; q = tip; bestExt = ext; }
         }
-        if (!(best > 0.0f)) { ++in.dripNoTip; continue; }
-        if (g_dripLive.size() >= kDripMaxLive) { ++in.dripCapped; continue; }
+        if (!(best > 0.0f)) { ++in.dripNoTip; return; }
+        if (g_dripLive.size() >= kDripMaxLive) { ++in.dripCapped; return; }
         const hs::V3 at = q + lead;
 
         RE::BSTempEffectParticle::Spawn(cell, kDripLife, "HairStrands\\hairdrip.nif", RE::NiPoint3{0.0f, 0.0f, 1.0f},
                                         RE::NiPoint3{at.x, at.y, at.z - 0.3f}, dropScale, 7, nullptr);
         g_dripLive.push_back(now + std::chrono::milliseconds(int(kDripLife * 1000.0f)));
+        if (in.lastDrop != std::chrono::steady_clock::time_point{}) {
+            const float gap = std::chrono::duration<float, std::milli>(now - in.lastDrop).count();
+            if (!in.shortestGap || gap < in.shortestGap) in.shortestGap = gap;
+            in.longestGap = std::max(gap, in.longestGap);
+        }
+        in.lastDrop = now;
         ++in.dripN;
         ++(bestExt ? in.dripExt : in.dripMain);
         if (best < 1.0f) ++in.dripForced;
@@ -2175,7 +2182,9 @@ void PollDiscover(RE::PlayerCharacter* player) {
     const auto now = std::chrono::steady_clock::now();
     const bool window = now < g_pollUntil;
     if (window && g_instances.empty()) g_pollSawNone = true;
-    const bool due = (window && g_instances.empty()) ? (now - g_lastPoll >= std::chrono::milliseconds(200)) : (g_frame % 30 == 0);
+    const bool due = (window && g_instances.empty())
+        ? (g_fallbackRaceMenu || now - g_lastPoll >= std::chrono::milliseconds(200))
+        : (g_frame % 30 == 0);
     if (due) {
         g_lastPoll = now;
         Discover(player);
@@ -4227,6 +4236,15 @@ std::uint64_t g_playerUpdates = 0;
 void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
     std::lock_guard lk(g_hairLock);
     ++g_playerUpdates;
+    if (g_fallbackRaceMenu && WorkerBusy()) {
+        auto* tree = player ? player->Get3D(false) : nullptr;
+        for (auto& ip : g_instances) {
+            if (tree && ip->shape && !InTree(ip->shape.get(), tree)) {
+                WaitWorkerIdleFor(8);
+                break;
+            }
+        }
+    }
     if (WorkerBusy()) {
         if (std::isfinite(dt) && dt > 0) g_pendingDt = std::min(g_pendingDt + dt, 0.25f);
         ++g_lateFrames;
@@ -4396,6 +4414,14 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
         const bool useWg = Cfg().collisionsOn;
         if (useWg) wg = {&in.mats, &g_world.colliders, &g_world.planes, Cfg().p.colliderMargin, Cfg().p.headMargin};
         bool haveResult = true;
+        const bool previewFit = g_fallbackRaceMenu && !in.wispMode && in.sim.hasHelmetFit()
+                             && !in.resultReady && in.heldPose.empty();
+        if (previewFit && Cfg().async) {
+            in.sim.step(in.mats, 1.0f / 120.0f, Cfg().p, fin);
+            in.jobDt = 1.0f / 120.0f;
+            in.workerMs = 0;
+            in.resultReady = true;
+        }
         if (in.wispMode) {
             StepWisp(in, dt, fin);
         } else if (Cfg().async) {
@@ -4420,8 +4446,13 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
                     }
                 }
                 UploadTangents(in);
-                LayersAfterWrite(in);
-                ExtAfterWrite(in);
+                if (previewFit) {
+                    spdlog::info("RaceMenu: first helmet pose for '{}' written={}, shell={}", in.name,
+                                 !in.heldPose.empty(), in.sim.hasHelmetShell());
+                } else {
+                    LayersAfterWrite(in);
+                    ExtAfterWrite(in);
+                }
                 in.resultReady = false;
                 in.workerMsSum += in.workerMs;
             } else {
@@ -4599,12 +4630,13 @@ std::chrono::steady_clock::time_point g_lastUpdate{}, g_lastFallback{};
 unsigned g_fallbackSwitches = 0;
 void FallbackDrive() {
     const auto now = std::chrono::steady_clock::now();
-    if (g_lastUpdate.time_since_epoch().count() == 0 || now - g_lastUpdate < std::chrono::milliseconds(250)) return;
+    if (g_lastUpdate.time_since_epoch().count() == 0) return;
     auto* ui = RE::UI::GetSingleton();
     const bool paused = ui && ui->GameIsPaused();
 
     const bool raceMenu = paused && Cfg().raceMenuHair && ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME);
     if (paused && !raceMenu) return;
+    if (now - g_lastUpdate < std::chrono::milliseconds(raceMenu ? 8 : 250)) return;
     const bool frozen = !raceMenu && TimeFrozen();
 
     static std::uint32_t s_lastFallbackFc = 0;
@@ -5289,7 +5321,7 @@ void hsp::report::SaveNow(const char* source) {
 }
 
 SKSEPluginInfo(
-    .Version = { 0, 13, 48, 0 },
+    .Version = { 0, 13, 49, 0 },
     .Name = "HairStrands",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,
