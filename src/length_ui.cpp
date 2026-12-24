@@ -37,7 +37,7 @@ constexpr const char* kAddSliders = "_root.RaceSexMenuBaseInstance.RaceSexPanels
 constexpr const char* kSetSliderParameters = "_root.RaceSexMenuBaseInstance.RaceSexPanelsInstance.RSM_SetSliderParameters";
 constexpr const char* kCustomSliders = "_root.RaceSexMenuBaseInstance.RaceSexPanelsInstance.customSliders";
 
-constexpr const char* kSliderName[kKinds] = {"Length", "Length Variation", "Length Taper", "Curl", "Grease"};
+constexpr const char* kSliderName[kKinds] = {"Length", "Uneven Ends", "Thin Ends", "Curl", "Grease"};
 constexpr const char* kHeaderName = "\xE2\x86\x93 Experimental \xE2\x86\x93";
 constexpr const char* kHeaderCallback = "HairStrandsExperimental";
 constexpr const char* kCallback[kKinds] = {"HairStrandsLength", "HairStrandsLengthVariation", "HairStrandsLengthTaper",
@@ -365,7 +365,7 @@ void OnLoad(SKSE::SerializationInterface* intfc) {
             }
             g_epoch.fetch_add(1, std::memory_order_relaxed);
             spdlog::info("hair length: {} character(s) loaded from the save (record version {}), {} dropped; the player's length {:.2f}{}, "
-                         "variation {:.2f}, taper {:.2f}, curl {:.2f}, grease {:.2f}", kept, version, dropped, For(kPlayer),
+                         "uneven ends {:.2f}, thin ends {:.2f}, curl {:.2f}, grease {:.2f}", kept, version, dropped, For(kPlayer),
                          HasOwn(kPlayer) ? "" : " (the default)", For(kPlayer, Kind::kVariation), For(kPlayer, Kind::kTaper),
                          For(kPlayer, Kind::kCurl), For(kPlayer, Kind::kGrease));
         }

@@ -12,6 +12,9 @@
 
 namespace hsp::helmet {
 void RegisterEvents();
+
+RE::TESObjectARMO* WornArmor(RE::Actor* actor, RE::BGSBipedObjectForm::BipedObjectSlot slot);
+bool VisibleHairHelmet(RE::Actor* actor, const Config& cfg);
 bool HasOpenHeadgear(RE::Actor* actor, const Config& cfg);
 int HeadgearShelterClass(RE::Actor* actor);
 

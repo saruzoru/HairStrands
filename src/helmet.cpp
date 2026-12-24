@@ -6,11 +6,13 @@
 #include "helmet_shell.h"
 #include "ear_tables.h"
 #include "headgear_words.h"
+#include "kept_pieces.h"
 
 #include <d3d11.h>
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cstring>
@@ -121,6 +123,15 @@ std::uint32_t GetEquipEpoch(RE::FormID id) {
     return it != g_equipEpochs.end() ? it->second : 0u;
 }
 
+struct Worn {
+    RE::Actor* actor = nullptr;
+    std::uint32_t epoch = 0;
+    std::chrono::steady_clock::time_point read{}, changed{};
+    std::array<RE::TESObjectARMO*, 5> item{};
+};
+std::mutex g_wornMutex;
+std::unordered_map<RE::FormID, Worn> g_worn;
+
 enum class HeadgearKind { None, Open, Closed };
 
 struct HeadgearInfo {
@@ -164,7 +175,7 @@ HeadgearInfo InspectHeadgear(RE::Actor* actor, const Config* cfg) {
     std::vector<RE::TESObjectARMO*> worn;
     RE::TESObjectARMO* hairItem = nullptr;
     for (Slot s : kInspectSlots) {
-        if (auto* a = actor->GetWornArmor(s, false)) {
+        if (auto* a = hsp::helmet::WornArmor(actor, s)) {
             if (s == Slot::kHair) hairItem = a;
             if (std::find(worn.begin(), worn.end(), a) == worn.end()) worn.push_back(a);
         }
@@ -1002,6 +1013,27 @@ FitEval EvaluatePoint(const hs::V3& V, const hs::V3& O, const MeshBVH& helmetBVH
     return res;
 }
 
+bool ReadKeptTriangles(RE::BSDynamicTriShape* hair, std::uint32_t first, std::uint32_t count, std::vector<std::uint32_t>& out) {
+    out.clear();
+    auto* si = hair ? hair->GetGeometryRuntimeData().skinInstance.get() : nullptr;
+    auto* sp = si ? si->skinPartition.get() : nullptr;
+    if (!sp || !sp->partitions.data()) return false;
+    const std::uint32_t end = first + count;
+    for (std::uint32_t pi = 0; pi < sp->numPartitions; ++pi) {
+        const auto& pt = sp->partitions[pi];
+        const std::uint16_t* tris = pt.triList ? pt.triList : (pt.buffData ? pt.buffData->rawIndexData : nullptr);
+        if (!tris) continue;
+        for (std::uint32_t t = 0; t < pt.triangles; ++t) {
+            const std::uint32_t a = tris[t * 3 + 0], b = tris[t * 3 + 1], c = tris[t * 3 + 2];
+            if (a < first || b < first || c < first || a >= end || b >= end || c >= end) continue;
+            out.push_back(a - first);
+            out.push_back(b - first);
+            out.push_back(c - first);
+        }
+    }
+    return !out.empty();
+}
+
 struct DismBackup {
     RE::NiPointer<RE::BSDismemberSkinInstance> dism;
     std::vector<std::uint16_t> slots;
@@ -1033,6 +1065,12 @@ struct ShapeFitState {
     bool active = false;
 
     std::shared_ptr<hs::ShellJob> shellJob;
+
+    hs::KeptPieces keptPieces;
+    std::uint64_t keptKey = 0;
+    bool keptReadFailed = false;
+    std::vector<std::uint8_t> keptGone;
+    std::uint64_t keptGoneSig = 0;
     hs::M34 shellToSkin{};
 };
 
@@ -1056,7 +1094,7 @@ struct ActorState {
     bool hoodLogged = false;
 };
 
-std::unordered_map<RE::FormID, ActorState> g_actors;
+auto& g_actors = *new std::unordered_map<RE::FormID, ActorState>();
 
 bool HasRecords(const ActorState& st) {
     return !st.dismBackups.empty() || !st.unculledNodes.empty() || !st.dynBackups.empty();
@@ -1111,7 +1149,7 @@ void QueueReset3D(RE::Actor* actor, std::uint32_t partitions, const char* why) {
     });
 }
 
-std::unordered_map<RE::FormID, std::vector<RE::NiPointer<RE::BSDynamicTriShape>>> g_addedHair;
+auto& g_addedHair = *new std::unordered_map<RE::FormID, std::vector<RE::NiPointer<RE::BSDynamicTriShape>>>();
 
 void CollectActorHairShapes(RE::Actor* actor, RE::BSDynamicTriShape* primary,
                             std::vector<RE::BSDynamicTriShape*>& out) {
@@ -1625,6 +1663,73 @@ void PollShell(RE::Actor* actor, ShapeFitState& sfs, hs::StrandSim& sim, const C
                  in.ms, in.threads, cfg.helmetShell ? "in use" : "not used (bHelmetShell=0)");
 }
 
+struct KeptCut {
+    std::vector<std::uint8_t> gone;
+    std::vector<hs::KeptLeft> left;
+    std::vector<std::int32_t> endOf;
+};
+KeptCut HideCutPieces(RE::Actor* actor, RE::BSDynamicTriShape* hairShape, const hs::StrandSim& sim, ShapeFitState& sfs,
+                      std::uint64_t sig, const std::vector<hs::V3>& kHead, const std::vector<hs::V3>& Vhead, const hs::V3& O,
+                      const MeshBVH& helmetBVH, const MeshBVH& headBVH, std::vector<std::uint8_t>& hide) {
+    KeptCut cut;
+    const auto& L = sim.layout();
+    std::uint64_t key = 1469598103934665603ull;
+    for (const hs::V3& v : sim.keptRest())
+        for (const float f : {v.x, v.y, v.z}) key = (key ^ std::bit_cast<std::uint32_t>(f)) * 1099511628211ull;
+    if (sfs.keptPieces.of.size() != kHead.size() || sfs.keptKey != key) {
+        std::vector<std::uint32_t> tris;
+        sfs.keptKey = key;
+        sfs.keptGone.clear();
+        if (L.extra > L.cap && !ReadKeptTriangles(hairShape, sim.vertexCount(), L.extra, tris)) {
+            sfs.keptPieces = {};
+            if (!sfs.keptReadFailed) spdlog::warn("helmet: '{}': missing kept triangles, retrying at next fit", ActorName(actor));
+            sfs.keptReadFailed = true;
+            return cut;
+        }
+        sfs.keptReadFailed = false;
+        if (L.extra <= L.cap || !hs::findKeptPieces(kHead, L.cap, tris, sfs.keptPieces)) {
+            sfs.keptPieces = {};
+            sfs.keptPieces.of.assign(kHead.size(), -1);
+            sfs.keptPieces.area.assign(kHead.size(), 0.0f);
+        }
+    }
+    const hs::KeptPieces& p = sfs.keptPieces;
+    if (p.count == 0) return cut;
+    auto metal = [&](const hs::V3& from, const hs::V3& dir, float reach, float& t) {
+        return helmetBVH.intersectClosest(from, dir, reach, t);
+    };
+    auto off = [&](const hs::V3& v) {
+        const hs::V3 ro{O.x, O.y, std::min(O.z, v.z)};
+        const float l = hs::len(v - ro);
+        float t = 0.0f;
+        if (l < 1e-3f || headBVH.empty() || !headBVH.intersectFarthest(ro, (v - ro) * (1.0f / l), l + 4.0f, t)) return l;
+        return l - t;
+    };
+    cut.left = hs::keptLeft(p, kHead, hs::keptOpen(p, kHead, O, metal), cut.endOf);
+    if (cut.left.size() != p.count) return {};
+    const bool known = sfs.keptGoneSig == sig && sfs.keptGone.size() == p.count;
+    cut.gone.assign(p.count, 0);
+    std::uint32_t n = 0;
+    for (std::uint32_t i = 0; i < p.count; ++i)
+        n += cut.gone[i] = hs::keptSlab(p, i, cut.left[i], kHead, cut.endOf, O, Vhead, L.strands, L.points, known && sfs.keptGone[i], off) ? 1 : 0;
+    sfs.keptGone = cut.gone;
+    sfs.keptGoneSig = sig;
+    if (n) {
+        const std::uint32_t with = hs::hideWithKept(
+            p, cut.gone, kHead, Vhead, L.strands, L.points,
+            [&](const hs::V3& v) {
+                const hs::V3 ro{O.x, O.y, std::min(O.z, v.z)};
+                const float l = hs::len(v - ro);
+                float t = 0.0f;
+                return l > 1e-3f && !metal(ro, (v - ro) * (1.0f / l), 60.0f, t);
+            },
+            off, hide);
+        spdlog::info("helmet: '{}': {} of {} pieces of the kept cards hidden whole (only a slab left below the rim), {} strands with them",
+                     ActorName(actor), n, p.count, with);
+    }
+    return cut;
+}
+
 }
 
 void RegisterEvents() {
@@ -1634,6 +1739,50 @@ void RegisterEvents() {
         g_registered = true;
         spdlog::info("helmet: TESEquipEvent sink registered");
     }
+}
+
+RE::TESObjectARMO* WornArmor(RE::Actor* actor, Slot slot) {
+    static constexpr std::array<Slot, 5> kSlots{Slot::kHead, Slot::kHair, Slot::kLongHair, Slot::kCirclet, Slot::kBody};
+    if (!actor) return nullptr;
+    const std::size_t k = std::size_t(std::find(kSlots.begin(), kSlots.end(), slot) - kSlots.begin());
+    if (k >= kSlots.size()) return actor->GetWornArmor(slot, false);
+    using namespace std::chrono_literals;
+    const RE::FormID id = actor->GetFormID();
+    const std::uint32_t epoch = GetEquipEpoch(id);
+    const auto now = std::chrono::steady_clock::now();
+    Worn w;
+    w.changed = now;
+    {
+        std::lock_guard lock(g_wornMutex);
+        if (auto it = g_worn.find(id); it != g_worn.end() && it->second.actor == actor && it->second.epoch == epoch) {
+            const auto keep = now - it->second.changed < 500ms ? 4ms : 250ms;
+            if (now - it->second.read < keep) return it->second.item[k];
+            w.changed = it->second.changed;
+        }
+    }
+    w.actor = actor;
+    w.epoch = epoch;
+    w.read = now;
+    for (const auto& [object, data] : actor->GetInventory([](RE::TESBoundObject& o) { return o.IsArmor(); }, false)) {
+        if (data.first <= 0 || !data.second || !data.second->IsWorn()) continue;
+        auto* armor = object->As<RE::TESObjectARMO>();
+        for (std::size_t i = 0; armor && i < kSlots.size(); ++i)
+            if (!w.item[i] && armor->HasPartOf(kSlots[i])) w.item[i] = armor;
+    }
+    std::lock_guard lock(g_wornMutex);
+    if (g_worn.size() > 256) g_worn.clear();
+    g_worn[id] = w;
+    return w.item[k];
+}
+
+bool VisibleHairHelmet(RE::Actor* actor, const Config& cfg) {
+    auto* item = WornArmor(actor, Slot::kHair);
+    if (!item) return false;
+    auto hg = InspectHeadgear(actor, &cfg);
+    if (hg.kind != HeadgearKind::Open || hg.isHood || hg.hasBodySlot) return false;
+    hg.armors = {item};
+    auto* ui = RE::UI::GetSingleton();
+    return InspectHeadgear3D(actor, hg, ui && ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME)).anyDrawn;
 }
 
 bool HasOpenHeadgear(RE::Actor* actor, const Config& cfg) {
@@ -1660,7 +1809,7 @@ bool HeadgearHidesHair(RE::Actor* actor) {
     static constexpr Slot kSlots[4] = {Slot::kHead, Slot::kHair, Slot::kLongHair, Slot::kCirclet};
     std::uint32_t mask = 0;
     for (Slot s : kSlots) {
-        auto* a = actor->GetWornArmor(s, false);
+        auto* a = WornArmor(actor, s);
         if (!a) continue;
         mask |= a->GetSlotMask().underlying();
         for (auto* arma : a->armorAddons)
@@ -1936,25 +2085,56 @@ void SyncActor(RE::Actor* actor, RE::BSDynamicTriShape* hairShape, hs::StrandSim
             else if (ev.tuck > 0.01f) ++partCount;
         }
     }
-    sim.setHelmetFit(deltaSkin, tuck, hide, originSkin);
 
     const std::uint32_t strandVerts = sim.vertexCount();
     const bool simOwnsKept = sim.layout().extra > 0 && sim.keptRest().size() == sim.layout().extra;
-    if (simOwnsKept) {
-        const auto& kRest = sim.keptRest();
-        const std::size_t K = kRest.size();
-        std::vector<hs::V3> kDelta(K);
-        std::vector<float> kTuck(K, 0.0f);
-        std::vector<std::uint8_t> kHide(K, 0);
-        for (std::size_t k = 0; k < K; ++k) {
-            const FitEval ev = EvaluatePoint(hairToHead.point(kRest[k]), O, helmetBVH, headBVH, rim, hoodTrim, cfg);
-            kTuck[k] = ev.tuck;
-            kHide[k] = ev.hide ? 1 : 0;
-            if (!ev.hide) {
-                const hs::V3 fitSkin = headToHairSkin.point(ev.pos);
-                kDelta[k] = fitSkin - kRest[k];
-            }
+    const auto& kRest = sim.keptRest();
+    const std::size_t K = simOwnsKept ? kRest.size() : 0;
+    std::vector<hs::V3> kDelta(K), kHead(K), kPos(K);
+    std::vector<float> kTuck(K, 0.0f), kPush(K, 0.0f);
+    std::vector<std::uint8_t> kHide(K, 0);
+    for (std::size_t k = 0; k < K; ++k) {
+        kHead[k] = hairToHead.point(kRest[k]);
+        const FitEval ev = EvaluatePoint(kHead[k], O, helmetBVH, headBVH, rim, hoodTrim, cfg);
+        kPos[k] = ev.hide ? kHead[k] : ev.pos;
+        kPush[k] = ev.push;
+        kTuck[k] = ev.tuck;
+        kHide[k] = ev.hide ? 1 : 0;
+        if (!ev.hide) {
+            const hs::V3 fitSkin = headToHairSkin.point(ev.pos);
+            kDelta[k] = fitSkin - kRest[k];
         }
+    }
+
+    std::vector<std::uint32_t> braidTufts;
+    const auto keptStart = std::chrono::steady_clock::now();
+    if (K && !hoodTrim) {
+        const KeptCut cut = HideCutPieces(actor, hairShape, sim, sfs, hg.sig, kHead, Vhead, O, helmetBVH, headBVH, hide);
+        if (!cut.gone.empty()) {
+            auto skin = [&](const hs::V3& from, const hs::V3& dir, float reach, float& t) {
+                return !headBVH.empty() && headBVH.intersectFarthest(from, dir, reach, t);
+            };
+            const std::vector<float> own = kPush;
+            std::vector<std::uint8_t> led(K, 0);
+            const std::uint32_t ends = hs::leadKeptEnds(sfs.keptPieces, kHead, cut.endOf, cut.left, cut.gone, O, skin, kPos, kPush);
+            for (std::size_t k = 0; k < K; ++k) {
+                if (kPush[k] > own[k]) {
+                    led[k] = 1;
+                    kTuck[k] = std::max(kTuck[k], TuckFromDepth(kPush[k], margin));
+                    kDelta[k] = headToHairSkin.point(kPos[k]) - kRest[k];
+                }
+                if (sfs.keptPieces.of[k] >= 0 && cut.gone[std::size_t(sfs.keptPieces.of[k])]) kHide[k] = 1;
+            }
+            if (ends)
+                hs::rideKept(kHead, kPos, led, Vhead, S, P, O, skin, [&](std::size_t i, const hs::V3& v) {
+                    if (i % P == 0 && !hide[i]) braidTufts.push_back(std::uint32_t(i / P));
+                    if (!hide[i]) deltaSkin[i] = headToHairSkin.point(v) - restC[i];
+                });
+        }
+    }
+    const float keptMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - keptStart).count();
+    sim.setHelmetFit(deltaSkin, tuck, hide, originSkin, braidTufts);
+    if (simOwnsKept) {
         sim.setKeptHelmetFit(kDelta, kTuck, kHide);
 
         auto& dyn = hairShape->GetDynamicTrishapeRuntimeData();
@@ -2004,13 +2184,14 @@ void SyncActor(RE::Actor* actor, RE::BSDynamicTriShape* hairShape, hs::StrandSim
     sfs.builtGear3d = gear3d;
     if (dbg) HelmetDebugFit(actor, headNode, sim, helmetBVH, headBVH, O, margin, Vhead, fitHead, tuck, hide, hairToHead);
     spdlog::info("helmet: fitted '{}' ({} pts: {} pinned, {} partly tucked, {} free, {} hidden; deepest push {:.2f}{}, "
-                 "tris={}, headTris={}, x=[{:.1f},{:.1f}] y=[{:.1f},{:.1f}] z=[{:.1f},{:.1f}])",
+                 "tris={}, headTris={}, x=[{:.1f},{:.1f}] y=[{:.1f},{:.1f}] z=[{:.1f},{:.1f}]), {:.2f} ms total, {:.2f} ms kept pieces ({} tufts)",
                  ActorName(actor), N, pinnedCount, partCount, N - pinnedCount - partCount - hiddenCount, hiddenCount, deepest,
                  isHood ? (hoodTrim ? ", hood trim" : ", hood open") : ", open helmet",
                  helmetBVH.triCount(), headBVH.triCount(),
                  helmetBVH.min().x, helmetBVH.max().x,
                  helmetBVH.min().y, helmetBVH.max().y,
-                 helmetBVH.min().z, helmetBVH.max().z);
+                 helmetBVH.min().z, helmetBVH.max().z,
+                 std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - now).count(), keptMs, braidTufts.size());
 }
 
 void RestoreActor(RE::FormID id, RE::Actor* actor, RE::BSDynamicTriShape* hairShape, hs::StrandSim* sim, bool mayRehide) {
@@ -2044,6 +2225,10 @@ void ResetAll(bool mayRehide) {
         st.shapes.clear();
     }
     g_actors.clear();
+    {
+        std::lock_guard lock(g_wornMutex);
+        g_worn.clear();
+    }
     std::lock_guard lock(g_dirtyMutex);
     g_equipEpochs.clear();
 }

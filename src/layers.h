@@ -61,6 +61,11 @@ inline float widthFactor(float rank, float threshold) {
     return t <= 0.0f ? 0.0f : (t >= 1.0f ? 1.0f : t);
 }
 
+struct Tail {
+    const float* v = nullptr;
+    uint32_t points = 0;
+    uint8_t code = 0;
+};
 struct EvalParams {
     float s = 1.0f;
     float ws = 1.0f;
@@ -73,6 +78,11 @@ struct EvalParams {
     V3 cam{};
     float focalPx = 0.0f, faceCamera = 0.0f, minPixelWidth = 0.0f;
     bool parallel = true;
+
+    const std::vector<PointSkin>* skin = nullptr;
+    const std::vector<M34>* mats = nullptr;
+
+    const std::vector<Tail>* tails = nullptr;
 
     bool legacyExtrapolate = false;
 };
@@ -135,6 +145,7 @@ private:
     std::vector<V3> tau_;
     std::vector<V3> restTn_;
     std::vector<uint32_t> order_;
+    std::vector<uint8_t> gone_;
     std::vector<uint8_t> jEnd_;
     std::vector<V3> restG_;
     std::vector<V3> restC_;
@@ -142,6 +153,8 @@ private:
     uint32_t overrun_ = 0;
     float overrunMax_ = 0.0f;
 };
+
+void childSkin(const Binding& b, const std::vector<PointSkin>& pointSkin, std::vector<PointSkin>& out);
 
 void guidesForStrands(const std::vector<V3>& centres, const std::vector<PointSkin>& skin, const std::vector<M34>& mats,
                       uint32_t headBone, const M34& bone, const std::vector<uint32_t>& strands, uint32_t P0, std::vector<V3>& io);

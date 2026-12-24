@@ -181,6 +181,7 @@ public:
     void followTorso(const HangPose& solved, const M34& shapeNow, const M34& torsoNow, float* dyn4) const;
 
     HangPose drawnPose(const HangPose& now) const;
+    const TorsoShell* shellInUse() const noexcept;
 
     float lengthNow() const;
     bool anythingShown() const;

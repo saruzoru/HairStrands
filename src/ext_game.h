@@ -81,6 +81,8 @@ std::uint32_t ParentCuts(const Set& s, std::uint32_t strands, std::vector<std::u
 std::uint32_t TipCount(const Set& s);
 
 bool TipOf(const Set& s, std::uint32_t pick, hs::V3& tip, hs::V3& above);
+
+void Tails(const Set& s, std::uint32_t strands, std::vector<hs::layers::Tail>& out);
 float LengthNow(const Set& s);
 void ResetSim(Set& s);
 

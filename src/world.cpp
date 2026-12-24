@@ -48,7 +48,7 @@ constexpr CapsuleDef kCapsules[] = {
 constexpr RE::BIPED_OBJECT kGearSlots[] = {RE::BIPED_OBJECT::kShield, RE::BIPED_OBJECT::kTwoHandMelee, RE::BIPED_OBJECT::kBow,
                                            RE::BIPED_OBJECT::kStaff, RE::BIPED_OBJECT::kCrossbow, RE::BIPED_OBJECT::kQuiver};
 
-BodyCache g_playerBody;
+BodyCache& g_playerBody = *new BodyCache();
 float g_armourTimer = 0;
 float g_armourFactor = 0;
 float g_wet = 0;
@@ -263,7 +263,7 @@ void RegisterEvents() {
 
 float ArmourFactor(RE::Actor* actor) {
     if (!actor) return 0.0f;
-    if (auto* body = actor->GetWornArmor(RE::BGSBipedObjectForm::BipedObjectSlot::kBody))
+    if (auto* body = hsp::helmet::WornArmor(actor, RE::BGSBipedObjectForm::BipedObjectSlot::kBody))
         return body->IsHeavyArmor() ? 1.0f : (body->IsLightArmor() ? 0.6f : 0.25f);
     return 0.0f;
 }

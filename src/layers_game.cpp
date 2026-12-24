@@ -153,7 +153,9 @@ void UploadDirty(ShapeSlot& sl, std::uint32_t P) {
     auto& b = *sl.buf;
     if (auto* q = b.qp.load(std::memory_order_acquire)) hsp::tangpu::Drain(*q);
     static std::vector<std::pair<std::uint32_t, std::uint32_t>> runs;
-    hs::dirtyRuns(sl.dirty.data(), std::uint32_t(sl.dirty.size()), 16, runs);
+    static std::vector<std::uint8_t> now;
+    hs::takeDirty(sl.dirty, sl.turn++, 3, now);
+    hs::dirtyRuns(now.data(), std::uint32_t(now.size()), 16, runs);
     const std::uint32_t per = P * 2;
     for (const auto& [a, e] : runs) {
         const std::uint32_t v0 = a * per, v1 = std::min(e * per, b.count);
@@ -162,7 +164,6 @@ void UploadDirty(ShapeSlot& sl, std::uint32_t P) {
         ctx->UpdateSubresource(b.target, 0, &box, b.data.data() + std::size_t(v0) * b.stride, 0, 0);
         sl.tanKB += double(v1 - v0) * b.stride / 1024.0;
     }
-    std::fill(sl.dirty.begin(), sl.dirty.end(), std::uint8_t(0));
 }
 
 void QueueDirty(ShapeSlot& sl, std::uint8_t* dirty, std::uint32_t units, std::uint32_t per) {
@@ -405,12 +406,42 @@ void MirrorLook(Set& s) {
 bool HeadgearWorn(RE::Actor* a) {
     using Slot = RE::BGSBipedObjectForm::BipedObjectSlot;
     for (Slot sl : {Slot::kHead, Slot::kHair, Slot::kLongHair, Slot::kCirclet})
-        if (a->GetWornArmor(sl, false)) return true;
+        if (hsp::helmet::WornArmor(a, sl)) return true;
     return false;
 }
 
-std::vector<std::unique_ptr<Set>> g_deferred;
+auto& g_deferred = *new std::vector<std::unique_ptr<Set>>();
 std::atomic<bool> g_taskQueued{false};
+
+void SyncBones(Set& s) {
+    if (s.s2b.empty() || !s.layer0) return;
+    auto* s0 = s.layer0->GetGeometryRuntimeData().skinInstance.get();
+    const std::uint32_t nb = std::uint32_t(s.s2b.size());
+    if (!s0 || !s0->skinData || !s0->bones || !s0->boneWorldTransforms || s0->skinData->GetBoneCount() != nb) return;
+    s.bones.resize(nb);
+    for (std::uint32_t b = 0; b < nb; ++b) {
+        auto* n = s0->bones[b] ? static_cast<RE::NiAVObject*>(s0->bones[b]) : s.headBone.get();
+        if (!n || (s.bones[b].get() == n && s.synced)) continue;
+        for (auto& sl : s.shapes) {
+            auto* sk = sl->shape ? sl->shape->GetGeometryRuntimeData().skinInstance.get() : nullptr;
+            if (!sk || !sk->bones || !sk->boneWorldTransforms) continue;
+            sk->bones[b] = n;
+            sk->boneWorldTransforms[b] = &n->world;
+        }
+        s.bones[b] = RE::NiPointer<RE::NiAVObject>(n);
+    }
+    s.synced = true;
+}
+
+void LayerMats(const Set& s, std::vector<hs::M34>& out) {
+    out.clear();
+    if (!s.s2b.empty() && s.bones.size() == s.s2b.size()) {
+        for (std::size_t b = 0; b < s.bones.size(); ++b)
+            out.push_back(s.bones[b] ? ToM34(s.bones[b]->world * s.s2b[b]) : hs::M34::zero());
+    } else if (s.headBone) {
+        out.push_back(ToM34(s.headBone->world * s.skinToBone));
+    }
+}
 
 void FinishDetach(Set& s) {
     for (auto& sl : s.shapes) {
@@ -471,14 +502,20 @@ std::unique_ptr<Set> TryAttach(const AttachIn& in, AttachResult& res, std::strin
     {
         std::vector<float> w;
         w.reserve(bin.N);
-        for (std::uint32_t k = 0; k < bin.N && std::size_t(k) * bin.P < bin.points.size(); ++k) {
-            const auto& h = bin.points[std::size_t(k) * bin.P].halfSide;
-            const float l = 2.0f * std::sqrt(h.x * h.x + h.y * h.y + h.z * h.z);
-            if (std::isfinite(l) && l > 0.0f) w.push_back(l);
+        for (std::uint32_t k = 0; k < bin.N; ++k) {
+            const std::size_t base = std::size_t(k) * bin.P;
+            if (base + bin.P > bin.points.size()) break;
+            float widest2 = 0.0f;
+            for (std::uint32_t j = 0; j < bin.P; ++j) {
+                const auto& h = bin.points[base + j].halfSide;
+                const float d2 = h.x * h.x + h.y * h.y + h.z * h.z;
+                if (std::isfinite(d2)) widest2 = std::max(widest2, d2);
+            }
+            if (widest2 > 0.0f) w.push_back(2.0f * std::sqrt(widest2));
         }
         if (!w.empty()) {
             std::nth_element(w.begin(), w.begin() + w.size() / 2, w.end());
-            set->rootWidth = w[w.size() / 2];
+            set->peakWidth = w[w.size() / 2];
         }
     }
 
@@ -532,9 +569,14 @@ std::unique_ptr<Set> TryAttach(const AttachIn& in, AttachResult& res, std::strin
             res = AttachResult::kRefused;
             return nullptr;
         }
-        if (skin->skinData->GetBoneCount() != 1) { res = AttachResult::kRefused; why = std::format("layer {} is skinned to {} bones (expected 1)", k + 1, skin->skinData->GetBoneCount()); return nullptr; }
 
-        if (hsp::OwnBoneTransforms(skin, pskin, 1)) spdlog::info("layers: '{}' layer {}: the clone's bone transform list was the loaded mesh's: it got its own", in.name, k + 1);
+        const std::uint32_t nb = skin->skinData->GetBoneCount();
+        const std::uint32_t nb0 = s0 && s0->skinData ? s0->skinData->GetBoneCount() : 0;
+        if (nb != 1 && (nb != nb0 || !in.pointSkin)) { res = AttachResult::kRefused; why = std::format("layer {} is skinned to {} bones, the hair to {}", k + 1, nb, nb0); return nullptr; }
+        if (k == 0) for (std::uint32_t b = 0; nb > 1 && b < nb; ++b) set->s2b.push_back(skin->skinData->GetBoneDataSkinToBone(b));
+        else if (set->s2b.size() != (nb > 1 ? nb : 0)) { res = AttachResult::kRefused; why = "the layers are skinned differently from each other"; return nullptr; }
+
+        if (hsp::OwnBoneTransforms(skin, pskin, nb)) spdlog::info("layers: '{}' layer {}: the clone's bone transform list was the loaded mesh's: it got its own", in.name, k + 1);
         {
             auto& d1 = sh->GetDynamicTrishapeRuntimeData();
             auto& d0 = ps->GetDynamicTrishapeRuntimeData();
@@ -571,13 +613,25 @@ std::unique_ptr<Set> TryAttach(const AttachIn& in, AttachResult& res, std::strin
     set->headBone = RE::NiPointer<RE::NiAVObject>(head);
     set->headIdx = in.headIdx;
     float s2bDiff = -1.0f;
+    if (!set->s2b.empty()) {
+        float worst = 0.0f;
+        for (std::size_t b = 0; b < set->s2b.size(); ++b) {
+            const hs::M34 x = ToM34(set->s2b[b]), y = ToM34(s0->skinData->GetBoneDataSkinToBone(std::uint32_t(b)));
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 4; ++c) worst = std::max(worst, std::fabs(x.m[r][c] - y.m[r][c]));
+        }
+        if (!(worst < 0.05f)) { res = AttachResult::kRefused; why = std::format("the layers' bone data differ from the hair's by {:.2f}: run layers_skin.py", worst); return nullptr; }
+        hs::layers::childSkin(bin, *in.pointSkin, set->skin);
+    }
     for (auto& sl : set->shapes) {
         auto& g = sl->shape->GetGeometryRuntimeData();
         auto* skin = g.skinInstance.get();
-        skin->bones[0] = head;
-        skin->boneWorldTransforms[0] = &head->world;
+        for (std::uint32_t b = 0, n = skin->skinData->GetBoneCount(); b < n; ++b) {
+            skin->bones[b] = head;
+            skin->boneWorldTransforms[b] = &head->world;
+        }
         skin->rootParent = (s0 && s0->rootParent) ? s0->rootParent : static_cast<RE::NiAVObject*>(in.layer0->parent);
-        if (sl->index == 0) set->skinToBone = skin->skinData->GetBoneDataSkinToBone(0);
+        if (sl->index == 0) set->skinToBone = set->s2b.empty() ? skin->skinData->GetBoneDataSkinToBone(0) : set->s2b[in.headIdx];
         g.alphaProperty = g0.alphaProperty;
         if (hairMat) CopyMaterial(sl->shape.get(), hairMat);
         if (auto* prop = g.shaderProperty.get()) prop->SetFlags(RE::BSShaderProperty::EShaderPropertyFlag8::kCastShadows, false);
@@ -594,6 +648,7 @@ std::unique_ptr<Set> TryAttach(const AttachIn& in, AttachResult& res, std::strin
     set->parent = RE::NiPointer<RE::NiNode>(in.layer0->parent);
     set->layer0 = RE::NiPointer<RE::BSDynamicTriShape>(in.layer0);
     set->cloneRoot = RE::NiPointer<RE::NiNode>(clRoot);
+    SyncBones(*set);
     RE::NiUpdateData ud{};
     for (auto& sl : set->shapes) {
         auto* sh = sl->shape.get();
@@ -616,9 +671,9 @@ std::unique_ptr<Set> TryAttach(const AttachIn& in, AttachResult& res, std::strin
     for (auto& sl : set->shapes) counts += std::format("{}{}", counts.empty() ? "" : " + ", sl->verts);
     spdlog::info("layers: '{}' ({:08X}): {} x {} verts attached ({}; {} children x {} points, binding {} KB, loaded in {:.1f} ms): head bone '{}', "
                  "its skin-to-bone vs layer 0's differs by {:.2e}; hair material {}, shadows off; layer 0's vertex data is {:.2f} units off its NIF "
-                 "(weight morph / last pose); {}",
+                 "(weight morph / last pose); skinned to {} bone(s); {}",
                  set->name, set->actorID, set->shapes.size(), counts, nifRel, bin.N, bin.P, bin.bytes / 1024, loadMs, head->name.c_str(),
-                 s2bDiff, hairMat ? "copied" : "NOT FOUND", liveDev, probe);
+                 s2bDiff, hairMat ? "copied" : "NOT FOUND", liveDev, std::max<std::size_t>(set->s2b.size(), 1), probe);
 
     if (LogOnce("overrun|" + binRel))
         spdlog::info("layers: '{}': {} of {} children would reach past a guide's tip{}", binRel, set->ev.overrunChildren(), bin.N,
@@ -668,8 +723,11 @@ void FlushDeferred() {
 bool Maintain(Set& s, RE::Actor* actor, const hs::StrandSim& sim) {
     const auto& c = Cfg();
     ++s.frames;
+    SyncBones(s);
     bool want = c.enabled && c.hairLayers && (s.player || c.hairLayersNPCs) && actor && Alive(s);
-    if (want && s.player)
+    auto* ui = s.player ? RE::UI::GetSingleton() : nullptr;
+    const bool raceMenu = ui && ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME);
+    if (want && s.player && !raceMenu)
         if (auto* pc = RE::PlayerCamera::GetSingleton(); pc && pc->IsInFirstPerson()) want = false;
 
     if (want && s.lengthOn && !c.hairLayersWithLength) want = false;
@@ -695,26 +753,28 @@ bool Maintain(Set& s, RE::Actor* actor, const hs::StrandSim& sim) {
     if (want) {
         auto* cam = RE::Main::WorldRootCamera();
         if (cam) d = cam->world.translate.GetDistance(s.headBone->world.translate);
-        float D = std::max(c.layerDistance, 1.0f);
+        const float D = std::max(c.layerDistance, 1.0f);
+        float full = D;
 
         const float minPx = s.player ? c.layerMinPixelsPlayer : c.layerMinPixels;
-        if (minPx > 0.0f && s.rootWidth > 0.0f) {
+        if (!raceMenu && minPx > 0.0f && s.peakWidth > 0.0f) {
             float f = hsp::render::RenderFocalPx();
             if (!(f > 0.0f)) {
                 const float top = cam ? cam->GetRuntimeData2().viewFrustum.fTop : 0.0f;
                 f = (top > 0.05f && top < 5.0f) ? 540.0f / top : 1048.0f;
             }
-            const float w = s.rootWidth * std::clamp(c.layerWidth, 0.05f, 2.0f);
-            D = std::min(D, std::max(f * w / minPx, 1.0f));
+            const float w = s.peakWidth * std::clamp(c.layerWidth, 0.05f, 2.0f);
+            full = std::min(D, std::max(f * w / minPx, 1.0f));
         }
+
+        const float share = !raceMenu && std::isfinite(d) ? std::clamp(full / std::max(d, 1.0f), 0.35f, 1.0f) : 1.0f;
+        s.widen = 1.0f / share;
         s.distLimit = D;
-        s.distLimitMin = std::min(s.distLimitMin, D);
+        s.distLimitMin = std::min(s.distLimitMin, full);
         fade = std::isfinite(d) ? std::clamp((D - d) / (0.25f * D), 0.0f, 1.0f) : 0.0f;
 
-        if (s.player) {
-            auto* ui = RE::UI::GetSingleton();
-            if (ui && ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME)) fade = 1.0f;
-        }
+        if (raceMenu) fade = 1.0f;
+        fade *= share;
         want = fade > 0.0f;
     }
 
@@ -743,13 +803,13 @@ bool Maintain(Set& s, RE::Actor* actor, const hs::StrandSim& sim) {
             double kb = 0;
             for (auto& sl : s.shapes) { kb += sl->tanKB; sl->tanKB = 0; }
             const double r = std::max<std::uint32_t>(s.runs, 1), pr = std::max<std::uint32_t>(s.presents, 1);
-            spdlog::info("'{}': layers: shown {:.0f}% of {} frames (nearest {:.0f} units, drawn within {:.0f} (root {:.3f} x {:.2f} "
+            spdlog::info("'{}': layers: shown {:.0f}% of {} frames (nearest {:.0f} units, all of them within {:.0f} (peak {:.3f} x {:.2f} "
                          "wide), fade down to {:.2f}); worker {:.3f} ms/step (drawn centres "
                          "{:.3f}, guides {:.3f}, children {:.3f}) over {} steps; main thread {:.3f} ms/frame (copy + uploads); live tangents {:.0f} "
                          "KB/frame; clamped children {:.1f}/step, non-finite {}; follow-up to the drawn hair {:.3f} ms/frame ({} of {} presents; "
                          "write guard moved {} strands, {} children evaluated again; largest guide change {:.2f} units)",
                          s.name, 100.0 * s.shownFrames / std::max<std::uint32_t>(s.frames, 1), s.frames, s.distMin < 1e8f ? s.distMin : 0.0f,
-                         s.distLimitMin < 1e8f ? s.distLimitMin : 0.0f, s.rootWidth, c.layerWidth, s.fadeMin, (s.msCentres + s.msGuides + s.msEval) / r, s.msCentres / r, s.msGuides / r, s.msEval / r, s.runs,
+                         s.distLimitMin < 1e8f ? s.distLimitMin : 0.0f, s.peakWidth, c.layerWidth, s.fadeMin, (s.msCentres + s.msGuides + s.msEval) / r, s.msCentres / r, s.msGuides / r, s.msEval / r, s.runs,
 
                          s.msMain / std::max<std::uint32_t>(s.frames, 1), kb / pr, double(s.clamped) / r, s.nonFinite,
                          s.msFollow / std::max<std::uint32_t>(s.frames, 1), s.followRuns, s.presents, s.guardStrands, s.guardChildren, s.followMax);
@@ -789,6 +849,7 @@ void Prepare(Set& s, D3D d3d) {
     }
     for (auto& sl : s.shapes) sl->tanOn = d3d != D3D::kNone && c.liveTangents && sl->tanReady && Private(*sl) && sl->buf->target;
     s.jobP = ep;
+    s.jobWiden = s.widen;
 }
 
 constexpr bool kFollowBones = false;
@@ -821,20 +882,27 @@ void Run(Set& s, const hs::StrandSim& sim, const std::vector<hs::M34>& mats, con
         sim.write(nullptr, nullptr, nullptr, nullptr, s.centres.data());
     }
     const auto t1 = std::chrono::steady_clock::now();
-    hs::layers::guidesFromCentres(s.centres, sim.pointSkin(), mats, s.headIdx, s.jobP.bone, s.guides);
+    if (!s.skin.empty()) s.guides = s.centres;
+    else hs::layers::guidesFromCentres(s.centres, sim.pointSkin(), mats, s.headIdx, s.jobP.bone, s.guides);
     const auto t2 = std::chrono::steady_clock::now();
+    s.runMats = mats;
     hs::layers::EvalParams ep = s.jobP;
+    if (!s.skin.empty()) { ep.skin = &s.skin; ep.mats = &s.runMats; }
+    if (!s.tails.empty()) {
+        for (std::size_t g = 0; g < s.tails.size(); ++g)
+            if (s.tails[g].v && sim.strandReversed(std::uint32_t(g))) s.tails[g].code |= 0x80;
+        ep.tails = &s.tails;
+    }
     const float wet = std::clamp(sim.lookWetness(), 0.0f, 1.0f);
     const bool under = sim.stats().underwater > 0.5f;
     ep.s = under ? 1.0f : 1.0f - std::clamp(p.wetCollapse * wet, 0.0f, 1.0f);
     ep.ws = under ? 1.0f : 1.0f - std::clamp(p.wetThin * wet, 0.0f, 0.9f);
-    ep.ws *= std::clamp(Cfg().layerWidth, 0.05f, 2.0f);
+    ep.ws *= std::clamp(Cfg().layerWidth, 0.05f, 2.0f) * s.jobWiden;
     for (std::size_t k = 0; k < s.shapes.size(); ++k) s.shapes[k]->evaluated = s.ev.shapeVisible(std::uint32_t(k), ep.fade);
     std::vector<hs::layers::ShapeOut> so;
     ShapeOuts(s, so);
     const auto st = s.ev.run(s.guides.data(), ep, so.data());
     const auto t3 = std::chrono::steady_clock::now();
-    s.runMats = mats;
     s.runBone = s.jobP.bone;
     s.runP = ep;
     s.msCentres += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -924,7 +992,11 @@ void Present(Set& s, D3D d3d, const std::vector<hs::M34>* mats, const hs::Strand
                 if (sl.tanOn) {
                     sl.tanWriting = true;
                     if (d3d == D3D::kNow) UploadDirty(sl, P);
-                    else if (d3d == D3D::kQueue) QueueDirty(sl, sl.dirty.data(), std::uint32_t(sl.dirty.size()), P * 2);
+                    else if (d3d == D3D::kQueue) {
+                        static std::vector<std::uint8_t> now;
+                        hs::takeDirty(sl.dirty, sl.turn++, 3, now);
+                        QueueDirty(sl, now.data(), std::uint32_t(now.size()), P * 2);
+                    }
                 }
                 any = true;
             }
@@ -979,7 +1051,12 @@ bool RegisterMV(Set& s, ShapeSlot& sl) {
     const std::size_t np = std::size_t(sl.children) * bin.P;
     m.boneIdx.assign(np * 4, 0u);
     m.weights.assign(np * 4, 0.0f);
-    for (std::size_t i = 0; i < np; ++i) m.weights[i * 4] = 1.0f;
+    const std::size_t p0 = std::size_t(bin.shapes[sl.index].firstChild) * bin.P;
+    for (std::size_t i = 0; i < np; ++i) {
+        if (s.skin.size() >= p0 + np)
+            for (int q = 0; q < 4; ++q) { m.boneIdx[i * 4 + q] = s.skin[p0 + i].bone[q]; m.weights[i * 4 + q] = s.skin[p0 + i].w[q]; }
+        else m.weights[i * 4] = 1.0f;
+    }
     auto* lm = MaterialOf(sl.shape.get());
     if (lm && lm->diffuseTexture && lm->diffuseTexture->rendererTexture) m.diffuse = lm->diffuseTexture->rendererTexture->resourceView;
     if (!m.diffuse) return false;
@@ -994,7 +1071,9 @@ bool RegisterMV(Set& s, ShapeSlot& sl) {
 void ReportShapes(const Set& s, std::vector<hsp::report::Shape>& out) {
     if (!s.binding || !s.headBone) return;
     const hs::layers::Binding& B = *s.binding;
-    const hs::M34 m = ToM34(s.headBone->world * s.skinToBone);
+    std::vector<hs::M34> mats;
+    LayerMats(s, mats);
+    if (mats.empty()) return;
     for (const auto& slp : s.shapes) {
         if (!slp || !slp->shape || slp->index >= B.shapes.size()) continue;
         const ShapeSlot& sl = *slp;
@@ -1017,7 +1096,15 @@ void ReportShapes(const Set& s, std::vector<hsp::report::Shape>& out) {
             RE::BSSpinLockGuard guard(dyn.lock);
             if (!dyn.dynamicData || dyn.dataSize < nv * 16u) continue;
             const float* fp = static_cast<const float*>(dyn.dynamicData);
+            const std::size_t p0 = std::size_t(rec.firstChild) * P;
             for (std::size_t v = 0; v < nv; ++v) {
+                hs::M34 m = mats[0];
+                if (s.skin.size() > p0 + v / 2) {
+                    const hs::PointSkin& k = s.skin[p0 + v / 2];
+                    m = hs::M34::zero();
+                    for (int q = 0; q < 4; ++q)
+                        if (k.w[q] > 0.0f && k.bone[q] < mats.size()) m.addScaled(mats[k.bone[q]], k.w[q]);
+                }
                 const hs::V3 w = m.point({fp[v * 4], fp[v * 4 + 1], fp[v * 4 + 2]});
                 r.world[v * 3] = w.x; r.world[v * 3 + 1] = w.y; r.world[v * 3 + 2] = w.z;
             }
@@ -1042,10 +1129,13 @@ void SubmitMotion(Set& s, bool workerBusy) {
     if (!s.binding || !s.headBone) return;
     static std::uint32_t tick = 0;
     ++tick;
-    float bones[12];
-    const hs::M34 mt = ToM34(s.headBone->world * s.skinToBone);
-    for (int r = 0; r < 3; ++r)
-        for (int c = 0; c < 4; ++c) bones[r * 4 + c] = mt.m[r][c];
+    static std::vector<hs::M34> mats;
+    static std::vector<float> bones;
+    LayerMats(s, mats);
+    bones.resize(mats.size() * 12);
+    for (std::size_t b = 0; b < mats.size(); ++b)
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 4; ++c) bones[b * 12 + r * 4 + c] = mats[b].m[r][c];
     for (auto& slp : s.shapes) {
         auto& sl = *slp;
         if (!sl.shape || sl.culled || sl.shape->GetAppCulled()) continue;
@@ -1057,7 +1147,7 @@ void SubmitMotion(Set& s, bool workerBusy) {
         auto& dyn = sl.shape->GetDynamicTrishapeRuntimeData();
         RE::BSSpinLockGuard guard(dyn.lock);
         if (!dyn.dynamicData || dyn.dataSize < sl.verts * 16u) continue;
-        if (!hsp::render::SubmitHairFrame(sl.mvKey, static_cast<const float*>(dyn.dynamicData), sl.verts, bones, 1)) sl.mvKey = 0;
+        if (!hsp::render::SubmitHairFrame(sl.mvKey, static_cast<const float*>(dyn.dynamicData), sl.verts, bones.data(), mats.size())) sl.mvKey = 0;
     }
 }
 

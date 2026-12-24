@@ -295,6 +295,131 @@ void TorsoShell::bakeLid(const std::vector<TorsoTri>& tris, float hLo, TorsoShel
     info.msLid = std::chrono::duration<float, std::milli>(clk::now() - t0).count();
 }
 
+constexpr float kRidge = 4.0f;
+void TorsoShell::dropThin(std::vector<float>& cell, float hLo, TorsoShellInfo& info) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const float rad = opt_.thin;
+    if (!(rad > 0.0f) || lid_.empty()) return;
+    const float dTh = 2.0f * kPi / float(nAz_), dr = 1.0f / lidInvDr_;
+    const int nj = rows_ - 1, j0 = std::clamp(int((hLo - hBase_) * invDh_) + 1, 0, nj);
+    const auto turn = [&](int i) { return i < 0 ? i + nAz_ : (i >= nAz_ ? i - nAz_ : i); };
+
+    std::vector<float> low(cell.size(), 0.0f), open(cell.size(), 0.0f);
+    const int up = int(rad * invDh_);
+    auto disc = [&](int j, float R, auto&& f) {
+        for (int dj = -up; dj <= up; ++dj) {
+            const int jj = j + dj;
+            if (jj < j0 || jj >= nj) continue;
+            const float h = float(dj) * dh_;
+            const int w = std::min(nAz_ / 2 - 1, int(std::sqrt(std::max(0.0f, rad * rad - h * h)) / (std::max(R, 1.0f) * dTh)));
+            f(jj, w);
+        }
+    };
+    for (int j = j0; j < nj; ++j)
+        for (int i = 0; i < nAz_; ++i) {
+            const float R = cell[size_t(j) * size_t(nAz_) + size_t(i)];
+            if (!(R > 0.0f)) continue;
+            float m = R;
+            disc(j, R, [&](int jj, int w) {
+                const float* row = &cell[size_t(jj) * size_t(nAz_)];
+                for (int di = -w; di <= w; ++di) m = std::min(m, row[turn(i + di)]);
+            });
+            low[size_t(j) * size_t(nAz_) + size_t(i)] = m;
+        }
+    for (int j = j0; j < nj; ++j)
+        for (int i = 0; i < nAz_; ++i) {
+            const float R = cell[size_t(j) * size_t(nAz_) + size_t(i)], m = low[size_t(j) * size_t(nAz_) + size_t(i)];
+            if (!(R > 0.0f)) continue;
+            disc(j, R, [&](int jj, int w) {
+                float* row = &open[size_t(jj) * size_t(nAz_)];
+                for (int di = -w; di <= w; ++di) {
+                    float& o = row[turn(i + di)];
+                    o = std::max(o, m);
+                }
+            });
+        }
+    for (const float slope : {0.0f, 0.577f, -0.577f})
+        for (int j = j0; j < nj; ++j)
+            for (int i = 0; i < nAz_; ++i) {
+                float m = cell[size_t(j) * size_t(nAz_) + size_t(i)];
+                if (!(m > open[size_t(j) * size_t(nAz_) + size_t(i)] + 0.25f)) continue;
+                const float s = std::max(m, 1.0f) * dTh, dj = s * slope * invDh_;
+                const int w = std::min(nAz_ / 2 - 1, int(0.5f * kRidge / (s * std::sqrt(1.0f + slope * slope))));
+                auto line = [&](auto&& f) {
+                    for (int di = -w; di <= w; ++di) {
+                        const int jj = j + int(std::floor(float(di) * dj + 0.5f));
+                        if (jj >= j0 && jj < nj) f(size_t(jj) * size_t(nAz_) + size_t(turn(i + di)));
+                    }
+                };
+                line([&](size_t c) { m = std::min(m, cell[c]); });
+                line([&](size_t c) { open[c] = std::max(open[c], m); });
+            }
+
+    const size_t nCol = lid_.size();
+    std::vector<float> lowL(lid_), openL(nCol, -1e30f);
+    const int reachK = int(rad * lidInvDr_);
+    auto discL = [&](int k, auto&& f) {
+        const float rk = float(k) * dr;
+        for (int q = std::max(1, k - reachK); q <= std::min(lidNr_ - 1, k + reachK); ++q) {
+            const float rq = float(q) * dr, c = (rk * rk + rq * rq - rad * rad) / (2.0f * rk * rq);
+            if (c > 1.0f) continue;
+            f(q, c <= -1.0f ? nAz_ / 2 - 1 : std::min(nAz_ / 2 - 1, int(std::acos(c) / dTh)));
+        }
+    };
+    for (int k = 1; k < lidNr_; ++k)
+        discL(k, [&](int q, int w) {
+            for (int i = 0; i < nAz_; ++i) {
+                float& m = lowL[size_t(i) * size_t(lidNr_) + size_t(k)];
+                for (int di = -w; di <= w; ++di) m = std::min(m, lid_[size_t(turn(i + di)) * size_t(lidNr_) + size_t(q)]);
+            }
+        });
+    for (int k = 1; k < lidNr_; ++k)
+        discL(k, [&](int q, int w) {
+            for (int i = 0; i < nAz_; ++i) {
+                float& o = openL[size_t(i) * size_t(lidNr_) + size_t(k)];
+                for (int di = -w; di <= w; ++di) o = std::max(o, lowL[size_t(turn(i + di)) * size_t(lidNr_) + size_t(q)]);
+            }
+        });
+    for (int k = 1; k < lidNr_; ++k) {
+        const int w = std::min(nAz_ / 2 - 1, int(0.5f * kRidge / (float(k) * dr * dTh)));
+        for (int i = 0; i < nAz_; ++i) {
+            float m = lid_[size_t(i) * size_t(lidNr_) + size_t(k)];
+            if (!(m > openL[size_t(i) * size_t(lidNr_) + size_t(k)] + 0.25f)) continue;
+            for (int di = -w; di <= w; ++di) m = std::min(m, lid_[size_t(turn(i + di)) * size_t(lidNr_) + size_t(k)]);
+            for (int di = -w; di <= w; ++di) {
+                float& o = openL[size_t(turn(i + di)) * size_t(lidNr_) + size_t(k)];
+                o = std::max(o, m);
+            }
+        }
+    }
+
+    for (int j = j0; j < nj; ++j)
+        for (int i = 0; i < nAz_; ++i) {
+            float& R = cell[size_t(j) * size_t(nAz_) + size_t(i)];
+            const float o = open[size_t(j) * size_t(nAz_) + size_t(i)];
+            if (!(R > o + 0.25f)) continue;
+            const int k = std::clamp(int((R - 0.5f) * lidInvDr_ + 0.5f), 1, lidNr_ - 1);
+            if (openL[size_t(i) * size_t(lidNr_) + size_t(k)] >= hBase_ + (float(j) + 0.5f) * dh_ - 0.5f) continue;
+            R = o;
+            ++info.thinCells;
+        }
+
+    for (int i = 0; i < nAz_; ++i)
+        for (int k = 1; k < lidNr_; ++k) {
+            float& L = lid_[size_t(i) * size_t(lidNr_) + size_t(k)];
+            const float o = openL[size_t(i) * size_t(lidNr_) + size_t(k)];
+            if (!(L > o + 0.25f)) continue;
+            float at = o;
+            const float r = float(k) * dr;
+            for (int j = nj - 1; j >= j0; --j)
+                if (cell[size_t(j) * size_t(nAz_) + size_t(i)] > r) { at = std::max(at, hBase_ + float(j + 1) * dh_); break; }
+            if (!(L > at)) continue;
+            L = at;
+            ++info.thinCols;
+        }
+    info.msThin = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
 void TorsoShell::bakePads(const TorsoShellInput& in, TorsoShellInfo& info) {
     const auto t0 = std::chrono::steady_clock::now();
     pad_[0].clear();
@@ -456,6 +581,7 @@ bool TorsoShell::build(const TorsoShellInput& in, const TorsoShellOptions& optIn
     opt.above = std::isfinite(opt.above) ? std::clamp(opt.above, 0.0f, 40.0f) : 0.0f;
     opt.lidBall = std::isfinite(opt.lidBall) ? std::clamp(opt.lidBall, 0.0f, 4.0f) : 0.0f;
     opt.lidDr = std::isfinite(opt.lidDr) ? std::clamp(opt.lidDr, 0.25f, 1.0f) : 0.5f;
+    opt.thin = std::isfinite(opt.thin) ? std::clamp(opt.thin, 0.0f, 4.0f) : 0.0f;
     opt.lidBelow = std::isfinite(opt.lidBelow) ? std::clamp(opt.lidBelow, 0.0f, 20.0f) : 2.0f;
     opt.padCell = std::isfinite(opt.padCell) && opt.padCell > 0.0f ? std::clamp(opt.padCell, 0.125f, 1.0f) : 0.0f;
     opt.padBand = std::isfinite(opt.padBand) ? std::clamp(opt.padBand, 2.0f * std::max(opt.padCell, 0.125f), 4.0f) : 1.25f;
@@ -628,6 +754,11 @@ bool TorsoShell::build(const TorsoShellInput& in, const TorsoShellOptions& optIn
                 int start = -1;
                 for (int i = 0; i < nAz_; ++i) if (row[i] > 0.0f) { start = i; break; }
                 if (start < 0) continue;
+                if (hBase_ + float(j) * dh_ > zb[4]) {
+                    int have = 0;
+                    for (int i = 0; i < nAz_; ++i) have += row[i] > 0.0f;
+                    if (2 * have < nAz_) continue;
+                }
                 for (int k = 1; k <= nAz_;) {
                     const int i = (start + k) % nAz_;
                     if (row[i] > 0.0f) { ++k; continue; }
@@ -644,6 +775,7 @@ bool TorsoShell::build(const TorsoShellInput& in, const TorsoShellOptions& optIn
                 }
             }
         }
+        dropThin(cell, zb[3] - opt.lidBelow, info);
         info.msBody = std::chrono::duration<float, std::milli>(clk::now() - tb).count();
     }
     for (size_t k = 0; k < nCells; ++k) info.covered += cell[k] > 0.0f ? 1u : 0u;

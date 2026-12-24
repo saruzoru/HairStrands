@@ -97,9 +97,16 @@ void PollKey() {
         wasDown = true;
     }
     if (!vk) return;
-    DWORD pid = 0;
-    if (HWND fg = ::GetForegroundWindow()) ::GetWindowThreadProcessId(fg, &pid);
-    const bool down = pid == ::GetCurrentProcessId() && (::GetAsyncKeyState(int(vk)) & 0x8000) != 0;
+    static ULONGLONG last = 0;
+    const ULONGLONG now = ::GetTickCount64();
+    if (now - last < 30) return;
+    last = now;
+    bool down = (::GetAsyncKeyState(int(vk)) & 0x8000) != 0;
+    if (down) {
+        DWORD pid = 0;
+        if (HWND fg = ::GetForegroundWindow()) ::GetWindowThreadProcessId(fg, &pid);
+        down = pid == ::GetCurrentProcessId();
+    }
     if (down && !wasDown) {
         g_pollSeen.fetch_add(1, std::memory_order_relaxed);
         Request("key");

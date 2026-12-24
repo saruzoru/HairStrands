@@ -324,378 +324,578 @@ bool LoadConfig(Config& cfg) {
     return true;
 }
 
-bool SaveConfig(const Config& c, std::string& pathOut) {
-    std::error_code ec;
-    pathOut = std::filesystem::absolute(kIniPath, ec).string();
-    std::ofstream f(kIniPath, std::ios::trunc);
-    if (!f) return false;
+Config DefaultConfig() {
+    Config c;
+    c.p = DefaultMotion();
+    c.rainSoakTime = 90.0f;
+    return c;
+}
+
+namespace {
+struct Entry {
+    std::string section, key, value;
+};
+
+struct Sheet {
+    std::string text, section;
+    std::vector<Entry> entries;
+
+    void Head(const char* name) {
+        section = name;
+        text += (text.empty() ? "" : "\n") + section + "\n";
+    }
+    void Gap() { text += "\n"; }
+    void Note(std::string_view lines) {
+        for (;;) {
+            const auto end = lines.find('\n');
+            text += "; ";
+            text += lines.substr(0, end);
+            text += "\n";
+            if (end == std::string_view::npos) return;
+            lines.remove_prefix(end + 1);
+        }
+    }
+    void Put(const char* key, const std::string& value) {
+        text += std::format("{}={}\n", key, value);
+        entries.push_back({section, key, value});
+    }
+    void Put(const char* key, float value) { Put(key, std::format("{:.4g}", value)); }
+    void Put(const char* key, int value) { Put(key, std::to_string(value)); }
+    void Put(const char* key, bool value) { Put(key, std::string(value ? "1" : "0")); }
+};
+
+Sheet Write(const Config& c) {
     const auto& p = c.p;
-    auto num = [](float v) { return std::format("{:.4g}", v); };
-    f << "; HairStrands - per-strand motion on top of FSMP for strand hair (Custom - Hair Strands).\n"
-         "; Each strand follows its card but may drift a limited distance from it: none at the root, up to fFreedomTip at the tip.\n"
-         "; Changes take effect at the next game start, or live from the in-game panel\n"
-         "; (SKSE Menu Framework, Mod Control Panel > Hair Strands), which can also save them here.\n\n"
-         "[General]\n"
-      << "bEnabled=" << (c.enabled ? 1 : 0) << "\n"
-      << "; 1 = the strand solver runs on its own thread while the game goes on (result shown one frame later)\n"
-      << "bAsync=" << (c.async ? 1 : 0) << "\n"
-      << "; 1 = verbose log, every line written at once (testing)\n"
-      << "bDebugLog=" << (c.debugLog ? 1 : 0) << "\n"
-      << "; 1 = the hair keeps moving while RaceMenu is open (the game itself is paused there)\n"
-      << "bRaceMenuHair=" << (c.raceMenuHair ? 1 : 0) << "\n"
-      << "; how often a performance/motion line is written to HairStrands.log (0 = never)\n"
-      << "iLogEverySeconds=" << c.logEverySeconds << "\n"
-      << "; hair report: this key saves what is drawn of your hair, your head and the camera to\n"
-      << "; My Games\\Skyrim Special Edition\\SKSE\\HairStrands_reports\\ (in game and in RaceMenu; also a button in the panel).\n"
-      << "; Press it, take your screenshot, circle the problem. DirectInput scan code: 199 = Home, 207 = End, 210 = Insert, 0 = off\n"
-      << "iHairReportKey=" << c.hairReportKey << "\n\n"
-      << "[Renderer]\n"
-      << "; test of the own hair renderer: 1 = HairStrands draws its strands as thin coloured lines over the hair\n"
-      << "; (cyan at the root, magenta at the tip). They should sit exactly on the hair, hidden behind anything in front.\n"
-      << "bTestLines=" << (c.testLines ? 1 : 0) << "\n"
-      << "; shadows of the strand ribbons: cast onto the face/body, and received from the hair itself\n"
-      << "bCastShadows=" << (c.castShadows ? 1 : 0) << "\n"
-      << "bReceiveShadows=" << (c.receiveShadows ? 1 : 0) << "\n"
-      << "; 1 = the strand motion goes into the motion vectors that DLSS / FSR / frame generation use (else they only\n"
-      << "; see the head move and the strands look laggy). Main scene, third person, player + up to 4 NPC hairs.\n"
-      << "bHairMotionVectors=" << (c.hairMotionVectors ? 1 : 0) << "\n"
-      << "; test only: 1 = a large constant vector instead of the real one, so the hair visibly smears with DLSS / frame\n"
-      << "; generation (proves the vectors arrive). Set back to 0.\n"
-      << "bHairMVDebug=" << (c.hairMVDebug ? 1 : 0) << "\n\n"
-      << "[Motion]\n"
-      << "; how far a strand tip may leave its card position (Skyrim units; the hair is ~25 units across)\n"
-      << "fFreedomTip=" << num(p.freedomTip) << "\n"
-      << "; how fast that allowed distance grows from root to tip (1 = linear, higher = only the ends move)\n"
-      << "fFreedomGamma=" << num(p.freedomGamma) << "\n"
-      << "; share of the freedom for the hidden under-layer strands\n"
-      << "fFillFreedomScale=" << num(p.fillFreedomScale) << "\n"
-      << "; spring pulling strands back to their card (higher = tighter, quicker)\n"
-      << "fStiffness=" << num(p.stiffness) << "\n"
-      << "; how fast the swinging dies down (higher = calmer)\n"
-      << "fDamping=" << num(p.damping) << "\n"
-      << "; how much strands lag behind the card when it speeds up, stops or turns (0 = glued to the card)\n"
-      << "fInertia=" << num(p.inertia) << "\n"
-      << "; strands ease into their limit instead of hitting it (0 = hard limit)\n"
-      << "fLimitSoftness=" << num(p.limitSoftness) << "\n"
-      << "; smoothing along each strand (0..1)\n"
-      << "fBend=" << num(p.bend) << "\n"
-      << "; how differently strands of one card behave (0 = all alike, 1 = very different)\n"
-      << "fVariation=" << num(p.variation) << "\n"
-      << "; how far a strand may move towards the head past its card position\n"
-      << "fHeadMargin=" << num(p.headMargin) << "\n"
-      << "; the head moving further than this in one frame (teleport, load) resets the strands\n"
-      << "fTeleportDistance=" << num(p.teleportDistance) << "\n\n"
-      << "[Freedom]\n"
-      << "; 1 = strands are sprung to their card; lower = the card is only a rest shape and strands hang and swing from their roots\n"
-      << "fCardFollow=" << num(p.cardFollow) << "\n"
-      << "; free strands keep their curls and bends relative to their own segments (0 = they straighten)\n"
-      << "fKeepWaves=" << num(p.keepWaves) << "\n"
-      << "; gravity on strands: they fall towards the ground when the head tilts and swing back like a pendulum (0 = off)\n"
-      << "fWeight=" << num(p.weight) << "\n\n"
-      << "[Wind]\n"
-      << "; how strongly the weather's wind pushes strands apart (0 = no wind on strands; FSMP still moves the cards)\n"
-      << "fWindResponse=" << num(p.windResponse) << "\n"
-      << "; per-strand gusts and sideways buffeting (0 = every strand pushed alike)\n"
-      << "fWindTurbulence=" << num(p.windTurbulence) << "\n"
-      << "; how quickly gusts come and go (Hz)\n"
-      << "fGustSpeed=" << num(p.gustSpeed) << "\n"
-      << "; strands rest at a random lean instead of exactly on their card, as a share of their freedom\n"
-      << "fMessiness=" << num(p.messiness) << "\n"
-      << "; how quickly that lean drifts (Hz); part of it is fixed per strand\n"
-      << "fMessSpeed=" << num(p.messSpeed) << "\n"
-      << "; share of that drift kept in still air (0 = the messy shape holds when no air moves; full drift from a walk or a breeze)\n"
-      << "fMessStillAir=" << num(p.messStillAir) << "\n"
-      << "; wind indoors, as a share of a strong outdoor wind (0 = still air indoors)\n"
-      << "fIndoorBreeze=" << num(c.indoorBreeze) << "\n"
-      << "; share of your own speed felt as oncoming air (running, riding, flying)\n"
-      << "fMoveWind=" << num(p.moveWind) << "\n"
-      << "; cap on the air speed reaching the strands (units/s), so dragon flight stays sane\n"
-      << "fMaxAirSpeed=" << num(p.maxAirSpeed) << "\n\n"
-      << "[Collisions]\n"
-      << "; strands are pushed out of the head, neck, shoulders, back, arms and hands\n"
-      << "bCollisions=" << (c.collisionsOn ? 1 : 0) << "\n"
-      << "; your hair's bones follow the head rigidly (FSMP does not move them; the strands still move)\n"
-      << "bPlayerRigidBones=" << (c.playerRigidBones ? 1 : 0) << "\n"
-      << "; the hair texture's alpha under this is not drawn on strands (0 = the mesh's own, 0.30 for VHR); lower = fewer gaps (grain)\n"
-      << "fStrandAlphaCutoff=" << num(c.strandAlphaCutoff) << "\n"
-      << "; body collider size\n"
-      << "fColliderScale=" << num(c.colliderScale) << "\n"
-      << "; units added around the torso in heavy armour (light armour 60%, clothing 25%)\n"
-      << "fArmourPadding=" << num(c.armourPadding) << "\n"
-      << "; extra clearance around every collider (units)\n"
-      << "fColliderMargin=" << num(p.colliderMargin) << "\n"
-      << "; equipped bow, quiver, shield, staff, two-hander and crossbow push the hair too\n"
-      << "bGearColliders=" << (c.gearColliders ? 1 : 0) << "\n"
-      << "; largest radius of a gear collider (units)\n"
-      << "fGearColliderSize=" << num(c.gearColliderSize) << "\n"
-      << "; the added hair of the hair length feature lies on what the character wears (armour, cloak: read from the worn\n"
-      << "; meshes in the background after every outfit change) and on sheathed weapons, the quiver and the shield.\n"
-      << "; 0 = body capsules and gear spheres only; nothing is read or kept then\n"
-      << "bBodyShell=" << (c.bodyShell ? 1 : 0) << "\n"
-      << "; distance the added hair keeps from that surface (units)\n"
-      << "fBodyShellMargin=" << num(c.bodyShellMargin) << "\n"
-      << "; the added hair also keeps off shoulder pads and pauldrons as they are shaped (spikes, raised rims). Costs a\n"
-      << "; little CPU time with long hair; 0 = the outfit's rounded outline only\n"
-      << "bShoulderPads=" << (c.shoulderPads ? 1 : 0) << "\n"
-      << "; with Dynamic Cloaks installed the added hair lies on the cape as it moves (needs bBodyShell=1)\n"
-      << "bCapeCollision=" << (c.capeCollision ? 1 : 0) << "\n"
-      << "; nearby world surfaces (beds, floors, walls, furniture) push the hair too\n"
-      << "; (off by default: it casts rays every frame and any prop it hits becomes a flat wall)\n"
-      << "bWorldColliders=" << (c.worldColliders ? 1 : 0) << "\n"
-      << "; the head collider is the shape of your own face mesh (ears, jaw, snout, RaceMenu sculpting; baked in the\n"
-      << "; background when the hair attaches or the head changes) instead of one sphere; resting hair is never pushed\n"
-      << "bHeadSDF=" << (p.headSDF ? 1 : 0) << "\n"
-      << "; hair the ears stick through (RaceMenu elf ears, sculpted ears) is not lifted over the ear: the parts inside\n"
-      << "; or on the ear are not drawn (needs bHeadSDF; vanilla head meshes only)\n"
-      << "bEarRule=" << (p.earRule ? 1 : 0) << "\n"
-      << "; hair lying over an elf ear up to this many units out is not drawn either, unless long hair covers that ear\n"
-      << "; (0 = only stray strands up to 1 unit, as in 0.12.10)\n"
-      << "fEarOverHide=" << num(p.earOverHide) << "\n\n"
-      << "[Water]\n"
-      << "; under water strands float (0 = they sink with the card)\n"
-      << "fBuoyancy=" << num(p.buoyancy) << "\n"
-      << "; under water the strands may float this many times further from their card than in air (1 = same)\n"
-      << "fWaterFreedom=" << num(p.waterFreedom) << "\n"
-      << "; how strongly still water holds the strands back (hair trails when you swim)\n"
-      << "fWaterDrag=" << num(p.waterDrag) << "\n\n"
-      << "[Wetness]\n"
-      << "; rain, snow and swimming make the hair heavier and calmer; it dries over time\n"
-      << "bWetness=" << (c.wetnessOn ? 1 : 0) << "\n"
-      << "; seconds to soak in steady rain. Snow takes longer.\n"
-      << "fRainSoakTime=" << num(c.rainSoakTime) << "\n"
-      << "; seconds to dry from soaked\n"
-      << "fDryTime=" << num(c.dryTime) << "\n"
-      << "; or game hours to dry from soaked, whichever is faster (1 = 180 s at timescale 20); waiting, sleeping and travel\n"
-      << "; dry the hair by the game hours that pass (in rain it stays at the rain's level). 0 = game time does not dry it\n"
-      << "fDryGameHours=" << num(c.dryGameHours) << "\n"
-      << "; rain soaks the hair progressively up to this (water soaks it fully)\n"
-      << "fRainMaxWet=" << num(c.rainMaxWet) << "\n"
-      << "; near a fire the hair dries this many times faster (right next to it; less further away), within this many units\n"
-      << "fFireDryBoost=" << num(c.fireDryBoost) << "\n"
-      << "fFireRadius=" << num(c.fireRadius) << "\n"
-      << "; how much heavier soaked hair is (weight x (1 + this))\n"
-      << "fWetHeavier=" << num(p.wetHeavier) << "\n"
-      << "; how much soaked hair calms down: mess, wind and strand variation x (1 - this)\n"
-      << "fWetCalmer=" << num(p.wetCalmer) << "\n"
-      << "; wet strands stick together (clumping moves this share of the way to full) and lose their fuzz\n"
-      << "fWetClump=" << num(p.wetClump) << "\n"
-      << "fWetTighten=" << num(p.wetTighten) << "\n"
-      << "; wet look: darker colour, glossier, stronger and whiter highlights. Darker with Community Shaders: power fWetDeepen,\n"
-      << "; then x (1 - fWetDarken); without them: x (1 - fWetDarkenVanilla), hue kept\n"
-      << "bWetLook=" << (c.wetLook ? 1 : 0) << "\n"
-      << "fWetDarken=" << num(c.wetDarken) << "\n"
-      << "fWetDeepen=" << num(c.wetDeepen) << "\n"
-      << "fWetDarkenVanilla=" << num(c.wetDarkenVanilla) << "\n"
-      << "fWetGloss=" << num(c.wetGloss) << "\n"
-      << "fWetShine=" << num(c.wetShine) << "\n"
-      << "; highlight colour moves this share of the way to white when soaked (an uncoloured water film)\n"
-      << "fWetCoat=" << num(c.wetCoat) << "\n"
-      << "; wet strands get thinner (ribbon width x (1 - this x wet))\n"
-      << "fWetThin=" << num(p.wetThin) << "\n"
-      << "; drips from the strand tips while wet: drips per second when soaked, size\n"
-      << "bDrips=" << (c.drips ? 1 : 0) << "\n"
-      << "fDripRate=" << num(c.dripRate) << "\n"
-      << "fDripScale=" << num(c.dripScale) << "\n"
-      << "; clearcoat: multiplies the soaked hair's own lit pixels: highlight band strength, sharpness, and darkening (fCoatSky)\n"
-      << "bCoat=" << (c.coatPass ? 1 : 0) << "\n"
-      << "fCoatIntensity=" << num(c.coatIntensity) << "\n"
-      << "fCoatGloss=" << num(c.coatGloss) << "\n"
-      << "fCoatSky=" << num(c.coatSky) << "\n"
-      << "; wet hair is heavy (downward pull, share of g) and collapses into its clumps (most at the tips)\n"
-      << "fWetSag=" << num(p.wetSag) << "\n"
-      << "fWetCollapse=" << num(p.wetCollapse) << "\n"
-      << "; wet strands stick to the skin, armour and other surfaces near them (strength), within this many units\n"
-      << "fWetStick=" << num(p.wetStick) << "\n"
-      << "fWetStickRange=" << num(p.wetStickRange) << "\n"
-      << "; wet clumps twist into loose curls (units) and lie messily (units)\n"
-      << "fWetCurl=" << num(p.wetCurl) << "\n"
-      << "fWetMess=" << num(p.wetMess) << "\n"
-      << "; soaked hair hangs straight down (share of the turn) and lies flat on the head (share of its height lost),\n"
-      << "; staying this many units above the scalp\n"
-      << "fWetHang=" << num(p.wetHang) << "\n"
-      << "fWetFlatten=" << num(p.wetFlatten) << "\n"
-      << "fWetScalpGap=" << num(p.wetScalpGap) << "\n"
-      << "; wet clumps twist as they taper to a point (turns at the tip) and join into bigger clumps (share)\n"
-      << "fWetTwist=" << num(p.wetTwist) << "\n"
-      << "fWetLockClump=" << num(p.wetLockClump) << "\n\n"
-      << "[Hits]\n"
-      << "; how hard hits, shouts and spells on you throw the hair (0 = off)\n"
-      << "fImpulseScale=" << num(p.impulseScale) << "\n\n"
-      << "[Look]\n"
-      << "; strands move in wisps of ~8 neighbours instead of one by one (less fuzzy, more like real hair locks)\n"
-      << "fClumping=" << num(p.clumping) << "\n"
-      << "; flyaways: share of strands at the outer edge of each clump that come loose when dry, and their extra freedom\n"
-      << "fFlyaway=" << num(p.flyaway) << "\n"
-      << "fFlyawayFreedom=" << num(p.flyawayFreedom) << "\n"
-      << "; big locks of ~100 strands swing as one piece (0 = off)\n"
-      << "fLockClumping=" << num(p.lockClumping) << "\n"
-      << "; how much a lock's hold drifts over time: 0 = always together, 1 = locks come fully apart now and then\n"
-      << "fLockVariation=" << num(p.lockVariation) << "\n"
-      << "; how fast that drift goes (Hz)\n"
-      << "fLockSpeed=" << num(p.lockSpeed) << "\n"
-      << "; beyond this camera distance (units) the strands' drift shrinks back towards the cards...\n"
-      << "fFadeStart=" << num(p.fadeStart) << "\n"
-      << "; ...until this distance\n"
-      << "fFadeEnd=" << num(p.fadeEnd) << "\n"
-      << "; share of the drift removed when far away (0 = no fade)\n"
-      << "fFadeAmount=" << num(p.fadeAmount) << "\n"
-      << "; highlights follow the strands: the hair direction and normal stored in the mesh move with the simulated strands\n"
-      << "; (Community Shaders' hair highlights use them; 0 = the mesh's own rest directions)\n"
-      << "bLiveTangents=" << (c.liveTangents ? 1 : 0) << "\n"
-      << "; strands face the camera: each flat strand ribbon turns about its own direction towards the camera, so no\n"
-      << "; strand is seen edge-on (0 = the ribbons as built, 1 = fully facing; less grain at a distance)\n"
-      << "fFaceCamera=" << num(c.faceCamera) << "\n"
-      << "; minimum strand width in pixels at the render resolution (before DLSS/FSR upscaling): strands that would draw\n"
-      << "; thinner are widened, so every strand still gets pixels at a distance (0 = off)\n"
-      << "fMinPixelWidth=" << num(c.minPixelWidth) << "\n"
-      << "; shading of the strands that face the camera: -1 = auto (lit like the cards and the hairline without Community\n"
-      << "; Shaders, as before with it), 0 = lit as if facing the camera, 1 = lit like the cards always\n"
-      << "iShadingNormals=" << c.shadingNormals << "\n"
-      << "; extra strand layers close up: hairs that ship <hair>.layers.nif + .layers.bin get about 3x as many strands when the\n"
-      << "; head is near the camera (they follow the simulated strands; none in first person or under headgear)\n"
-      << "bHairLayers=" << (c.hairLayers ? 1 : 0) << "\n"
-      << "; camera distance (units) within which the extra layers are drawn; they thin out from 0.75 x this distance\n"
-      << "fLayerDistance=" << num(c.layerDistance) << "\n"
-      << "; extra layers on NPC strand hair too (experimental: an NPC wearing your hair shares its buffers with yours)\n"
-      << "bHairLayersNPCs=" << (c.hairLayersNPCs ? 1 : 0) << "\n"
-      << "; width of the extra layer strands, x their built width (0.11 units at the root, half the main strands'). Wet\n"
-      << "; hair thins them further. fMinPixelWidth does not widen them\n"
-      << "fLayerWidth=" << num(c.layerWidth) << "\n"
-      << "; the extra layers are drawn only where their strands are at least this many pixels wide at the root (render\n"
-      << "; resolution, before DLSS/FSR); thinner ones show as grain. 0 = fLayerDistance alone. Player / NPCs\n"
-      << "fLayerMinPixelsPlayer=" << num(c.layerMinPixelsPlayer) << "\n"
-      << "fLayerMinPixels=" << num(c.layerMinPixels) << "\n\n"
-      << "[Length]\n"
-      << "; hair length: strands that fall can be made longer, down to above the buttocks. Set per character with the\n"
-      << "; \"Hair Length\" slider in RaceMenu's Hair tab or in the in-game panel (saved with the save game). Short hair,\n"
-      << "; updos, fringes and top pieces keep their length. 0 = this feature is off and nothing is loaded\n"
-      << "bHairLength=" << (c.hairLength ? 1 : 0) << "\n"
-      << "; length (0..1) of characters without a saved value (0 = the hair as made)\n"
-      << "fHairLength=" << num(c.hairLengthDefault) << "\n"
-      << "; the same for the length variation (0 = every strand as long as the others, 1 = some strands keep only 15 %\n"
-      << "; of the added length; locks and single strands differ) and the taper (0 = the added strands thin out over their\n"
-      << "; last 12 %, 1 = over most of the added length, with finer tips). RaceMenu rows \"Hair Length Variation\" and\n"
-      << "; \"Hair Length Taper\"\n"
-      << "fHairLengthVariation=" << num(c.hairLengthVariationDefault) << "\n"
-      << "fHairLengthTaper=" << num(c.hairLengthTaperDefault) << "\n"
-      << "; curl and grease (experimental; RaceMenu rows \"Hair Curl\" and \"Hair Grease\") of your character without a\n"
-      << "; saved value. Curl: dry hair curls (1 = 1.2 units at the tips), wetness adds its own curl. Grease: the wet look\n"
-      << "; without water (darker, glossier, clumped, flatter; 1 = 60 % of soaked), no drips, no extra weight\n"
-      << "fHairCurl=" << num(c.hairCurlDefault) << "\n"
-      << "fHairGrease=" << num(c.hairGreaseDefault) << "\n"
-      << "; height the hair reaches at length 1 (units below the head bone; -43 = above the buttocks, -29 = mid back)\n"
-      << "fHairLengthEnd=" << num(c.hang.endZ) << "\n"
-      << "; uneven tips (units) and the width of the added strands (units)\n"
-      << "fHairLengthRagged=" << num(c.hang.ragged) << "\n"
-      << "fHairLengthWidth=" << num(c.hang.width) << "\n"
-      << "; simulated chains that carry the added hair (more = finer motion, more solver time), points per chain, passes\n"
-      << "iHairLengthChains=" << c.hang.guides << "\n"
-      << "iHairLengthChainPoints=" << c.hang.points << "\n"
-      << "iHairLengthIterations=" << c.hang.iterations << "\n"
-      << "; written by the plugin: without this line (a file from before 0.13.7) fHairLengthDamping is not read and\n"
-      << "; starts from the current default\n"
-      << "iHairLengthTuning=2\n"
-      << "; weight (gravity share), lag behind the body's travel (0..1) and behind its turning (0..1), damping (1/s), wind response\n"
-      << "fHairLengthWeight=" << num(c.hang.weight) << "\n"
-      << "fHairLengthInertia=" << num(c.hang.inertia) << "\n"
-      << "fHairLengthTurnInertia=" << num(c.hang.turnInertia) << "\n"
-      << "fHairLengthDamping=" << num(c.hang.damping) << "\n"
-      << "fHairLengthWind=" << num(c.hang.wind) << "\n"
-      << "; bending resistance (0..1), largest bend between two segments (degrees)\n"
-      << "fHairLengthStiffness=" << num(c.hang.stiffness) << "\n"
-      << "fHairLengthMaxBend=" << num(c.hang.maxBend) << "\n"
-      << "; friction on the body (0..1), how much neighbouring chains hold together (0..1), gap between layers on the body\n"
-      << "fHairLengthFriction=" << num(c.hang.friction) << "\n"
-      << "fHairLengthCohesion=" << num(c.hang.cohesion) << "\n"
-      << "fHairLengthLayerGap=" << num(c.hang.layerGap) << "\n"
-      << "; camera distance (units) from which fewer added strands are drawn, and where the fewest are\n"
-      << "fHairLengthLodNear=" << num(c.hang.lodNear) << "\n"
-      << "fHairLengthLodFar=" << num(c.hang.lodFar) << "\n"
-      << "; 1 = chains at rest are not computed\n"
-      << "bHairLengthSleep=" << (c.hang.sleep ? 1 : 0) << "\n"
-      << "; hairstyles that never get added length (names as in the log, separated by commas; the panel's\n"
-      << "; \"Extend this style\" box edits this list)\n"
-      << "sHairLengthOff=" << c.hairLengthOff << "\n"
-      << "; strands of your character's hair that are made longer: 640 per slot, 1..4 slots (up to 2560). A hairstyle\n"
-      << "; uses only as many slots as it has falling strands. More slots cost more worker and upload time\n"
-      << "iHairLengthPlayerSlots=" << c.hairLengthSlots << "\n"
-      << "; debug: 1 = the added hair is drawn bright red, to see where it starts on the hair\n"
-      << "bHairLengthDebugTint=" << (c.hairLengthDebugTint ? 1 : 0) << "\n"
-      << "; the extra strand layers end where the added hair starts (nothing continues them): 0 = they are not drawn\n"
-      << "; while your hair is made longer, 1 = drawn anyway\n"
-      << "bHairLayersWithLength=" << (c.hairLayersWithLength ? 1 : 0) << "\n"
-      << "; the experimental rows (length, variation, taper, curl, grease) in RaceMenu's Hair tab: 1 = shown, 0 = not (from the next\n"
-      << "; time RaceMenu opens)\n"
-      << "bRaceMenuExperimental=" << (c.raceMenuRows ? 1 : 0) << "\n\n"
-      << "[Guides]\n"
-      << "; one guide per hair card bends the whole card along where FSMP's bones put it; the strands follow it\n"
-      << "bGuides=" << (p.guides ? 1 : 0) << "\n"
-      << "; largest turn of a guide segment away from the card's bone-driven direction (degrees, x the card's mobility)\n"
-      << "fGuideBend=" << num(p.guideBend) << "\n"
-      << "; spring back to the card's shape (1/s^2) and damping (1/s)\n"
-      << "fGuideStiffness=" << num(p.guideStiffness) << "\n"
-      << "fGuideDamping=" << num(p.guideDamping) << "\n"
-      << "; how much the card lags when the head starts, stops and turns (0..1)\n"
-      << "fGuideInertia=" << num(p.guideInertia) << "\n"
-      << "; every card swings as a stiffer piece (1 = rigid); per bone with [BoneBend]\n"
-      << "fGuideShape=" << num(p.guideShape) << "\n"
-      << "; gravity on the cards when the head tilts, and wind on the cards (share of the strands' wind)\n"
-      << "fGuideWeight=" << num(p.guideWeight) << "\n"
-      << "fGuideWind=" << num(p.guideWind) << "\n\n"
-      << "[NPCs]\n"
-      << "; NPC hair is baked into their FaceGen files as cards. The NPCs that matter most get the strand hair instead\n"
-      << "; (when their hair is converted); everyone else keeps the cards and costs nothing.\n"
-      << "bNPCs=" << (c.npcs ? 1 : 0) << "\n"
-      << "; most NPCs with strand hair at once (0 = only you)\n"
-      << "iMaxNPCs=" << int(std::lround(c.npcMax)) << "\n"
-      << "; camera distance (units, ~70 per metre) within which NPCs get strands; scene and dialogue partners up to twice that\n"
-      << "fNPCDistance=" << num(c.npcDistance) << "\n"
-      << "; this many of them (partners first, then the closest) solve every strand within 450 units of the camera; the rest solve one\n"
-      << "; strand in three and the others follow it. All move every frame; off screen they wait\n"
-      << "iNPCFullRate=" << int(std::lround(c.npcFullRate)) << "\n"
-      << "; OStim scene partners and the one you talk to get strands first\n"
-      << "bNPCScenesFirst=" << (c.npcScenes ? 1 : 0) << "\n"
-      << "; an NPC on screen within this camera distance (units) gets strands before you talk to it (0 = off)\n"
-      << "fNPCCloseFirst=" << num(c.npcCloseFirst) << "\n"
-      << "; seconds a swap between an NPC's hair cards and its strands takes: the strands grow in while the cards thin out (0 = at once)\n"
-      << "fNPCFadeSeconds=" << num(c.npcFade) << "\n"
-      << "; during your own scene, NPCs this close to you (units) count as partners\n"
-      << "fNPCSceneRange=" << num(c.npcSceneRange) << "\n"
-      << "; NPC hair darkens when wet; NPC hair collides with its body (and yours, for partners)\n"
-      << "bNPCWetLook=" << (c.npcWetLook ? 1 : 0) << "\n"
-      << "bNPCCollisions=" << (c.npcCollisions ? 1 : 0) << "\n"
-      << "; An NPC can wear a converted hair whatever its plugin record and FaceGen file say (a face replacer with its own\n"
-      << "; hair): one line per NPC in any .ini file in Data\\SKSE\\Plugins\\HairStrands\\NPC Hair\n"
-      << ";   <plugin that defines the NPC>|<form ID> = <plugin of the hair head part>|<form ID>  (or the hair's editor ID)\n"
-      << ";   Dawnguard.esm|002B6C = Dawnguard.esm|00D95D\n"
-      << "; Such an NPC has its strand hair whenever it is loaded (no distance limit, not counted in iMaxNPCs, also with\n"
-      << "; bNPCs=0); the replacer's own hair pieces are hidden meanwhile. Read when the game starts; see HairStrands.log.\n"
-      << "\n"
-      << "[Helmet]\n"
-      << "; keep hair visible and fitted inside open helmets and hoods (excluding full closed helmets)\n"
-      << "bHelmetHair=" << (c.helmetHair ? 1 : 0) << "\n"
-      << "bHelmetHairNPCs=" << (c.helmetHairNPCs ? 1 : 0) << "\n"
-      << "; 1 = while you wear a helmet your hair's bones follow the head (FSMP does not move them; the strands still move)\n"
-      << "bHelmetIgnoreFSMP=" << (c.helmetIgnoreFsmp ? 1 : 0) << "\n"
-      << "; 1 = the same while you are in a scene (OStim): FSMP pulls the hair apart there and it stops moving\n"
-      << "bSceneIgnoreFSMP=" << (c.sceneIgnoreFsmp ? 1 : 0) << "\n"
-      << "; 0 = hide hair under hoods, 1 = Hood Mode (keep bangs, trim back), 2 = fit hoods like open helmets\n"
-      << "iHelmetHoodMode=" << c.helmetHoodMode << "\n"
-      << "; clearance inside the helmet shell (units), rim feather distance, and feather height per unit of tuck\n"
-      << "fHelmetMargin=" << num(c.helmetMargin) << "\n"
-      << "fHelmetRimFeather=" << num(c.helmetRimFeather) << "\n"
-      << "fHelmetRimSlope=" << num(c.helmetRimSlope) << "\n"
-      << "; moving hair collides with the helmet's shell every step (0 = only the fit when the helmet goes on)\n"
-      << "bHelmetShell=" << (c.helmetShell ? 1 : 0) << "\n\n"
-      << "[BoneMobility]\n"
-      << "; per hair bone: how much the cards weighted to it may move (0 = pinned in place, 1 = full).\n"
-      << "; Cards weighted only to the head bone never move. Example: JG Hair18 F1 L=0.3\n";
-    for (const auto& [k, v] : c.boneMobility) f << k << "=" << num(v) << "\n";
-    f << "\n[BoneBend]\n"
-      << "; per hair bone: 0 = its cards swing as one stiff piece (dreads, braids), 1 = they bend freely\n";
-    for (const auto& [k, v] : c.boneBend) f << k << "=" << num(v) << "\n";
-    f.close();
-    return bool(f);
+    const auto& h = c.hang;
+    Sheet s;
+    s.Note("Hair Strands settings\n"
+           "Most of them are also in the game: SKSE Menu Framework (F1), Hair Strands. That menu saves its changes to this file.\n"
+           "After you edit this file, start the game again, or use \"Read the settings file again\" on the menu's Help page.\n"
+           "Switches: 1 is on, 0 is off. Distances are in game units: 70 units are about 1 metre, 1 unit is 1.4 cm.");
+
+    s.Head("[General]");
+    s.Note("the whole mod. 0: hair moves as it does without this mod, and added length is hidden");
+    s.Put("bEnabled", c.enabled);
+    s.Note("hair is calculated on other CPU cores while the game goes on. 0: the game waits for it in every frame");
+    s.Put("bAsync", c.async);
+    s.Note("hair keeps moving while RaceMenu is open");
+    s.Put("bRaceMenuHair", c.raceMenuHair);
+    s.Note("a key that saves a hair report for a bug report, in the game and in RaceMenu. The menu has a button for it (page Help).\n"
+           "The files are 3 to 6 MB and go to My Games\\Skyrim Special Edition\\SKSE\\HairStrands_reports.\n"
+           "0 = no key, or a DirectInput key number: 199 Home, 207 End, 210 Insert. ReShade opens its menu with Home");
+    s.Put("iHairReportKey", c.hairReportKey);
+    s.Note("HairStrands.log: seconds between two lines about movement and speed (0 = none)");
+    s.Put("iLogEverySeconds", c.logEverySeconds);
+    s.Note("HairStrands.log: write every detail, for finding a bug");
+    s.Put("bDebugLog", c.debugLog);
+
+    s.Head("[Length]");
+    s.Note("Length, uneven ends, thin ends, curl and grease belong to your character and are saved in your save game. Their\n"
+           "sliders are in the menu and in RaceMenu (Hair tab). Loose hair gets longer. Tied parts and stubble do not.");
+    s.Gap();
+    s.Note("added length. 0: switched off completely");
+    s.Put("bHairLength", c.hairLength);
+    s.Note("the five sliders of a character that has not set them yet (0 to 1)");
+    s.Put("fHairLength", c.hairLengthDefault);
+    s.Put("fHairLengthVariation", c.hairLengthVariationDefault);
+    s.Put("fHairLengthTaper", c.hairLengthTaperDefault);
+    s.Put("fHairCurl", c.hairCurlDefault);
+    s.Put("fHairGrease", c.hairGreaseDefault);
+    s.Note("show the five sliders in RaceMenu, from the next time you open it");
+    s.Put("bRaceMenuExperimental", c.raceMenuRows);
+    s.Note("hairstyles that do not get longer, separated by commas. Example: HairMaleNord01,HairFemaleNord05");
+    s.Put("sHairLengthOff", c.hairLengthOff);
+    s.Note("how far down hair reaches at full length, in units from the head (-29 middle of the back, -43 just above the buttocks)");
+    s.Put("fHairLengthEnd", h.endZ);
+    s.Note("how uneven the ends are with the Uneven ends slider at 0 (units)");
+    s.Put("fHairLengthRagged", h.ragged);
+    s.Note("width of an added strand (units)");
+    s.Put("fHairLengthWidth", h.width);
+    s.Note("how many strands can get longer: 1 = 640, 2 = 1280, 3 = 1920, 4 = 2560. More cost more CPU and GPU time.\n"
+           "Hairstyles with less loose hair use fewer");
+    s.Put("iHairLengthPlayerSlots", c.hairLengthSlots);
+    s.Note("the extra strands up close also cover added length, down to its end. 0: no extra strands while hair is longer");
+    s.Put("bHairLayersWithLength", c.hairLayersWithLength);
+    s.Note("how added length moves: weight, how far it trails behind when you move (0 to 1) and when you turn (0 to 1), how soon\n"
+           "it stops swinging, wind. Wind strength in the menu sets fHairLengthWind together with fWindResponse");
+    s.Put("fHairLengthWeight", h.weight);
+    s.Put("fHairLengthInertia", h.inertia);
+    s.Put("fHairLengthTurnInertia", h.turnInertia);
+    s.Put("fHairLengthDamping", h.damping);
+    s.Put("fHairLengthWind", h.wind);
+    s.Note("stiffness (0 to 1), and the largest bend from one piece of a strand to the next (degrees)");
+    s.Put("fHairLengthStiffness", h.stiffness);
+    s.Put("fHairLengthMaxBend", h.maxBend);
+    s.Note("grip on the body (0 to 1), how much it stays together (0 to 1), gap between the layers that lie on the body (units)");
+    s.Put("fHairLengthFriction", h.friction);
+    s.Put("fHairLengthCohesion", h.cohesion);
+    s.Put("fHairLengthLayerGap", h.layerGap);
+    s.Note("how it is calculated: chains that carry the strands, points in a chain, passes. More is finer and costs more CPU time");
+    s.Put("iHairLengthChains", h.guides);
+    s.Put("iHairLengthChainPoints", h.points);
+    s.Put("iHairLengthIterations", h.iterations);
+    s.Note("camera distance where added strands start to get fewer, and where the fewest are left (units)");
+    s.Put("fHairLengthLodNear", h.lodNear);
+    s.Put("fHairLengthLodFar", h.lodFar);
+    s.Note("added length that lies still is not calculated");
+    s.Put("bHairLengthSleep", h.sleep);
+    s.Note("test: added length is drawn bright red");
+    s.Put("bHairLengthDebugTint", c.hairLengthDebugTint);
+    s.Note("leave this at 2. Without it fHairLengthDamping is not read (files from before version 0.13.7)");
+    s.Put("iHairLengthTuning", 2);
+
+    s.Head("[Motion]");
+    s.Note("How hair moves. \"How much hair moves\" in the menu sets most of the values in this and the next section.");
+    s.Gap();
+    s.Note("how far the tip of a strand can move away from the hairstyle (units)");
+    s.Put("fFreedomTip", p.freedomTip);
+    s.Note("where a strand starts to move: 1 = evenly from the root, higher = more and more only the tip");
+    s.Put("fFreedomGamma", p.freedomGamma);
+    s.Note("how far the hidden strands underneath move, as a share of the outer ones (0 to 1)");
+    s.Put("fFillFreedomScale", p.fillFreedomScale);
+    s.Note("how firmly strands go back to the hairstyle");
+    s.Put("fStiffness", p.stiffness);
+    s.Note("how soon they stop swinging (higher = sooner)");
+    s.Put("fDamping", p.damping);
+    s.Note("how far they trail behind when you start, stop or turn (0 to 1)");
+    s.Put("fInertia", p.inertia);
+    s.Note("strands slow down before they reach their limit (0 = they stop dead)");
+    s.Put("fLimitSoftness", p.limitSoftness);
+    s.Note("smooths sharp bends in a strand (0 to 1)");
+    s.Put("fBend", p.bend);
+    s.Note("how differently strands move (0 = all alike, 1 = each its own way)");
+    s.Put("fVariation", p.variation);
+    s.Note("how far a strand can move towards the head from its place in the hairstyle (units)");
+    s.Put("fHeadMargin", p.headMargin);
+    s.Note("hair is put back in place when the head jumps further than this in one frame, as after a load screen (units)");
+    s.Put("fTeleportDistance", p.teleportDistance);
+    s.Note("SMP does not move the bones of your hair; only this mod moves it");
+    s.Put("bPlayerRigidBones", c.playerRigidBones);
+
+    s.Head("[Freedom]");
+    s.Note("0 = strands hang from their roots, 1 = they stay with the strips of the original hair");
+    s.Put("fCardFollow", p.cardFollow);
+    s.Note("how well waves and curls keep their shape while hair swings (0 to 1)");
+    s.Put("fKeepWaves", p.keepWaves);
+    s.Note("weight: how much hair hangs down when you bend over or lie down (0 = not at all)");
+    s.Put("fWeight", p.weight);
+
+    s.Head("[Hits]");
+    s.Note("how far hits, shouts and spells throw your hair (0 = not at all)");
+    s.Put("fImpulseScale", p.impulseScale);
+
+    s.Head("[Look]");
+    s.Note("small locks: about 8 strands move together (0 to 1)");
+    s.Put("fClumping", p.clumping);
+    s.Note("large locks: about 100 strands move together (0 to 1)");
+    s.Put("fLockClumping", p.lockClumping);
+    s.Note("how far large locks come apart now and then (0 to 1), and how fast that changes (times per second)");
+    s.Put("fLockVariation", p.lockVariation);
+    s.Put("fLockSpeed", p.lockSpeed);
+    s.Note("loose strands at the edge of a lock: how many (0 to 0.5), and how much further they can move");
+    s.Put("fFlyaway", p.flyaway);
+    s.Put("fFlyawayFreedom", p.flyawayFreedom);
+    s.Note("shine follows the strands as they move. 0: it stays where it is, which saves CPU time");
+    s.Put("bLiveTangents", c.liveTangents);
+    s.Note("light on strands that are turned to the camera: -1 = chosen by the mod, 0 = as if the hair faced the camera, 1 = as on\n"
+           "the original hair. The mod takes 1 without Community Shaders and 0 with it");
+    s.Put("iShadingNormals", c.shadingNormals);
+    s.Note("strands turn towards the camera, so that none is seen from its thin side (0 to 1)");
+    s.Put("fFaceCamera", c.faceCamera);
+    s.Note("a strand is drawn at least this many pixels wide, counted before DLSS or FSR (0 = off)");
+    s.Put("fMinPixelWidth", c.minPixelWidth);
+    s.Note("parts of the hair texture that are more transparent than this are not drawn. Lower fills gaps. 0 = as set in the mesh");
+    s.Put("fStrandAlphaCutoff", c.strandAlphaCutoff);
+    s.Note("extra strands while the camera is close, about three times as many. Not in first person or under headgear, and some\n"
+           "hairstyles have none");
+    s.Put("bHairLayers", c.hairLayers);
+    s.Note("camera distance up to which they are drawn (units)");
+    s.Put("fLayerDistance", c.layerDistance);
+    s.Note("fewer of them are drawn where they would be thinner than this many pixels: your hair, hair of NPCs (0 = draw all)");
+    s.Put("fLayerMinPixelsPlayer", c.layerMinPixelsPlayer);
+    s.Put("fLayerMinPixels", c.layerMinPixels);
+    s.Note("their width, as a share of the width they were made with");
+    s.Put("fLayerWidth", c.layerWidth);
+    s.Note("extra strands on NPCs too. Not finished: an NPC with your hairstyle can share the shine of your hair");
+    s.Put("bHairLayersNPCs", c.hairLayersNPCs);
+    s.Note("far from the camera hair moves less: distance where that starts and where it ends (units), and how much less (0 to 1)");
+    s.Put("fFadeStart", p.fadeStart);
+    s.Put("fFadeEnd", p.fadeEnd);
+    s.Put("fFadeAmount", p.fadeAmount);
+
+    s.Head("[Guides]");
+    s.Note("whole sections of hair bend too, each one along the strip of original hair it was made from");
+    s.Put("bGuides", p.guides);
+    s.Note("how far a section can turn (degrees)");
+    s.Put("fGuideBend", p.guideBend);
+    s.Note("how firmly a section goes back, and how soon it stops swinging");
+    s.Put("fGuideStiffness", p.guideStiffness);
+    s.Put("fGuideDamping", p.guideDamping);
+    s.Note("how far a section trails behind the head (0 to 1)");
+    s.Put("fGuideInertia", p.guideInertia);
+    s.Note("how stiff a section is (1 = it swings as one piece). [BoneBend] sets this for single bones");
+    s.Put("fGuideShape", p.guideShape);
+    s.Note("weight of a section when you tilt your head, and wind on it (1 = as much as on the strands)");
+    s.Put("fGuideWeight", p.guideWeight);
+    s.Put("fGuideWind", p.guideWind);
+
+    s.Head("[Wind]");
+    s.Note("how hard wind blows hair about (0 = not at all). The menu shows 4.05 as 100%");
+    s.Put("fWindResponse", p.windResponse);
+    s.Note("how much single strands flutter in gusts (0 to 1)");
+    s.Put("fWindTurbulence", p.windTurbulence);
+    s.Note("how fast gusts come and go (times per second)");
+    s.Put("fGustSpeed", p.gustSpeed);
+    s.Note("wind from running, riding and flying, as a share of your speed. The menu shows 0.7 as 100%");
+    s.Put("fMoveWind", p.moveWind);
+    s.Note("wind indoors, as a share of a strong wind outside (0 = none)");
+    s.Put("fIndoorBreeze", c.indoorBreeze);
+    s.Note("the strongest wind hair can feel, your own speed included (units per second)");
+    s.Put("fMaxAirSpeed", p.maxAirSpeed);
+    s.Note("messy hair: how far strands lean away from their place (0 to 1)");
+    s.Put("fMessiness", p.messiness);
+    s.Note("how fast the mess changes (times per second), and how much of that goes on in still air (0 to 1)");
+    s.Put("fMessSpeed", p.messSpeed);
+    s.Put("fMessStillAir", p.messStillAir);
+
+    s.Head("[Water]");
+    s.Note("under water: how strongly hair floats up (0 = not at all)");
+    s.Put("fBuoyancy", p.buoyancy);
+    s.Note("how much further strands can move under water than in air (1 = the same)");
+    s.Put("fWaterFreedom", p.waterFreedom);
+    s.Note("how strongly water holds hair back while you swim");
+    s.Put("fWaterDrag", p.waterDrag);
+
+    s.Head("[Wetness]");
+    s.Note("hair gets wet in rain, snow and water, and dries again. Wet hair is heavier and moves less");
+    s.Put("bWetness", c.wetnessOn);
+    s.Note("seconds until steady rain has soaked it. Snow takes longer, water about 2 seconds");
+    s.Put("fRainSoakTime", c.rainSoakTime);
+    s.Note("seconds until soaked hair is dry");
+    s.Put("fDryTime", c.dryTime);
+    s.Note("the same in game hours; the shorter time counts. Hair also dries by the hours you wait, sleep or travel.\n"
+           "0 = only by fDryTime. 1 hour takes 180 seconds at the normal timescale of 20");
+    s.Put("fDryGameHours", c.dryGameHours);
+    s.Note("how wet rain makes it at most (0 to 1). Water always soaks it");
+    s.Put("fRainMaxWet", c.rainMaxWet);
+    s.Note("a fire dries hair faster: how much (8 = up to 9 times as fast), and from how far away (units)");
+    s.Put("fFireDryBoost", c.fireDryBoost);
+    s.Put("fFireRadius", c.fireRadius);
+    s.Note("wet hair looks darker and shinier");
+    s.Put("bWetLook", c.wetLook);
+    s.Note("how much darker, with Community Shaders: fWetDeepen works most on dark hair, fWetDarken on all hair alike");
+    s.Put("fWetDeepen", c.wetDeepen);
+    s.Put("fWetDarken", c.wetDarken);
+    s.Note("how much darker, without Community Shaders");
+    s.Put("fWetDarkenVanilla", c.wetDarkenVanilla);
+    s.Note("how much more it shines, how much narrower the shine is, and how white it is (0 to 1)");
+    s.Put("fWetShine", c.wetShine);
+    s.Put("fWetGloss", c.wetGloss);
+    s.Put("fWetCoat", c.wetCoat);
+    s.Note("film of water on the hair: on or off, brightness, how narrow its shine is, how much it darkens the hair");
+    s.Put("bCoat", c.coatPass);
+    s.Put("fCoatIntensity", c.coatIntensity);
+    s.Put("fCoatGloss", c.coatGloss);
+    s.Put("fCoatSky", c.coatSky);
+    s.Note("water drips from the tips: on or off, drops per second from soaked hair, size of the drops");
+    s.Put("bDrips", c.drips);
+    s.Put("fDripRate", c.dripRate);
+    s.Put("fDripScale", c.dripScale);
+    s.Note("how much heavier wet hair is, and how hard it is pulled down while you stand upright");
+    s.Put("fWetHeavier", p.wetHeavier);
+    s.Put("fWetSag", p.wetSag);
+    s.Note("how much less wind and mess move wet hair (0 to 1)");
+    s.Put("fWetCalmer", p.wetCalmer);
+    s.Note("how straight wet hair hangs down (0 to 1), how flat it lies on the head (0 to 1), and how far above the scalp (units)");
+    s.Put("fWetHang", p.wetHang);
+    s.Put("fWetFlatten", p.wetFlatten);
+    s.Put("fWetScalpGap", p.wetScalpGap);
+    s.Note("wet hair sticks to skin and armour: how strongly (0 to 1), and from how close (units)");
+    s.Put("fWetStick", p.wetStick);
+    s.Put("fWetStickRange", p.wetStickRange);
+    s.Note("wet strands stick together in small locks (0 to 1), these in larger ones (0 to 1), with pointed tips (0 to 1)");
+    s.Put("fWetClump", p.wetClump);
+    s.Put("fWetLockClump", p.wetLockClump);
+    s.Put("fWetCollapse", p.wetCollapse);
+    s.Note("wet strands get thinner (0 to 0.8) and move less far (0 to 1)");
+    s.Put("fWetThin", p.wetThin);
+    s.Put("fWetTighten", p.wetTighten);
+    s.Note("shape of wet locks: turns at the tip, curl (units), how untidy they lie (units)");
+    s.Put("fWetTwist", p.wetTwist);
+    s.Put("fWetCurl", p.wetCurl);
+    s.Put("fWetMess", p.wetMess);
+
+    s.Head("[Helmet]");
+    s.Note("hair stays visible under open helmets and is fitted to them: yours, and that of NPCs. Closed helmets hide it");
+    s.Put("bHelmetHair", c.helmetHair);
+    s.Put("bHelmetHairNPCs", c.helmetHairNPCs);
+    s.Note("under hoods: 0 = hair is hidden, 1 = only the bangs show, 2 = all hair is fitted, as under an open helmet");
+    s.Put("iHelmetHoodMode", c.helmetHoodMode);
+    s.Note("gap between hair and the inside of the helmet (units)");
+    s.Put("fHelmetMargin", c.helmetMargin);
+    s.Note("below the rim hair goes back to its own shape over this distance (units), and over more of it where it was pushed in\n"
+           "further");
+    s.Put("fHelmetRimFeather", c.helmetRimFeather);
+    s.Put("fHelmetRimSlope", c.helmetRimSlope);
+    s.Note("moving hair stays inside the helmet. 0: hair is fitted once, when the helmet goes on");
+    s.Put("bHelmetShell", c.helmetShell);
+    s.Note("SMP does not move the bones of your hair under a helmet, or in an OStim scene, where it pulls hair apart");
+    s.Put("bHelmetIgnoreFSMP", c.helmetIgnoreFsmp);
+    s.Put("bSceneIgnoreFSMP", c.sceneIgnoreFsmp);
+
+    s.Head("[Collisions]");
+    s.Note("hair rests on the head, neck, shoulders, back, arms and hands. 0: it goes through them");
+    s.Put("bCollisions", c.collisionsOn);
+    s.Note("how big the body is for the hair (1 = as it is)");
+    s.Put("fColliderScale", c.colliderScale);
+    s.Note("room for heavy armour between body and hair (units). Light armour gets 60% of it, clothes 25%");
+    s.Put("fArmourPadding", c.armourPadding);
+    s.Note("extra gap around everything hair rests on (units)");
+    s.Put("fColliderMargin", p.colliderMargin);
+    s.Note("weapons and shields you carry push hair aside: bow, crossbow, quiver, shield, staff, two-handed weapon");
+    s.Put("bGearColliders", c.gearColliders);
+    s.Note("the most room one of them takes up (units)");
+    s.Put("fGearColliderSize", c.gearColliderSize);
+    s.Note("added length rests on the armour and clothes you wear, and on sheathed weapons, the quiver and the shield.\n"
+           "0: only on the body");
+    s.Put("bBodyShell", c.bodyShell);
+    s.Note("gap between added length and those (units)");
+    s.Put("fBodyShellMargin", c.bodyShellMargin);
+    s.Note("added length keeps out of shoulder pads with spikes or raised edges. Costs a little CPU time");
+    s.Put("bShoulderPads", c.shoulderPads);
+    s.Note("added length rests on the cape as it moves. Needs Dynamic Cloaks and bBodyShell=1");
+    s.Put("bCapeCollision", c.capeCollision);
+    s.Note("beds, floors, walls and furniture push hair too. Costs CPU time, and hair can bend around small things near the head");
+    s.Put("bWorldColliders", c.worldColliders);
+    s.Note("hair rests on the real shape of your head, ears and face. 0: on a ball");
+    s.Put("bHeadSDF", p.headSDF);
+    s.Note("hair that goes through long ears is hidden there (needs bHeadSDF=1 and a vanilla head)");
+    s.Put("bEarRule", p.earRule);
+    s.Note("hair that lies over such an ear is hidden too, up to this far out (units), unless long hair covers the ear.\n"
+           "0 = only single strands up to 1 unit out");
+    s.Put("fEarOverHide", p.earOverHide);
+
+    s.Head("[NPCs]");
+    s.Note("NPCs near the camera get strand hair if there is a strand version of their hairstyle. The others keep their normal hair");
+    s.Put("bNPCs", c.npcs);
+    s.Note("how many at once (0 = only you)");
+    s.Put("iMaxNPCs", int(std::lround(c.npcMax)));
+    s.Note("up to which distance from the camera (units). People you talk to and scene partners: up to twice as far");
+    s.Put("fNPCDistance", c.npcDistance);
+    s.Note("on how many of them every strand moves by itself, up to 450 units away. On the others one strand in three does, and its\n"
+           "neighbours follow it");
+    s.Put("iNPCFullRate", int(std::lround(c.npcFullRate)));
+    s.Note("people you talk to and OStim partners come first");
+    s.Put("bNPCScenesFirst", c.npcScenes);
+    s.Note("so do NPCs on screen within this distance (units, 0 = off)");
+    s.Put("fNPCCloseFirst", c.npcCloseFirst);
+    s.Note("in a scene of yours, NPCs within this distance count as partners (units)");
+    s.Put("fNPCSceneRange", c.npcSceneRange);
+    s.Note("seconds an NPC takes to change between normal hair and strands (0 = at once)");
+    s.Put("fNPCFadeSeconds", c.npcFade);
+    s.Note("their hair gets darker when it is wet");
+    s.Put("bNPCWetLook", c.npcWetLook);
+    s.Note("their hair rests on their body, and on yours in a scene");
+    s.Put("bNPCCollisions", c.npcCollisions);
+    s.Note("You can give an NPC any hairstyle that has strands, whatever mod changes their face. Write one line per NPC into an\n"
+           ".ini file in Data\\SKSE\\Plugins\\HairStrands\\NPC Hair:\n"
+           "  <plugin of the NPC>|<form ID> = <plugin of the hair>|<form ID>   (or the editor ID of the hair)\n"
+           "  Dawnguard.esm|002B6C = Dawnguard.esm|00D95D\n"
+           "Such an NPC always has strand hair, at any distance, on top of iMaxNPCs, and also with bNPCs=0. The files are read when\n"
+           "the game starts; HairStrands.log says what was found in them.");
+
+    s.Head("[Renderer]");
+    s.Note("hair casts shadows on the face and body, and shadows fall on the hair");
+    s.Put("bCastShadows", c.castShadows);
+    s.Put("bReceiveShadows", c.receiveShadows);
+    s.Note("tells DLSS, FSR and frame generation how the strands move, so that moving hair does not smear. In third person, for you\n"
+           "and up to 4 NPCs");
+    s.Put("bHairMotionVectors", c.hairMotionVectors);
+    s.Note("test: strands are drawn as thin coloured lines");
+    s.Put("bTestLines", c.testLines);
+    s.Note("test: a wrong movement on purpose, so that hair smears with DLSS or frame generation");
+    s.Put("bHairMVDebug", c.hairMVDebug);
+
+    s.Head("[BoneMobility]");
+    s.Note("How much the hair on single hair bones can move: <bone> = 0 (not at all) to 1 (fully). Example: JG Hair18 F1 L=0.3\n"
+           "Hair that is only on the head bone never moves.");
+    for (const auto& [bone, v] : c.boneMobility) s.text += std::format("{}={:.4g}\n", bone, v);
+    s.Head("[BoneBend]");
+    s.Note("How much the hair on single hair bones can bend: <bone> = 0 (one stiff piece, as dreadlocks and braids) to 1 (freely)");
+    for (const auto& [bone, v] : c.boneBend) s.text += std::format("{}={:.4g}\n", bone, v);
+    return s;
+}
+
+std::string WithCRLF(const std::string& text) {
+    std::string out;
+    out.reserve(text.size() + text.size() / 20);
+    for (const char ch : text) {
+        if (ch == '\n') out += '\r';
+        out += ch;
+    }
+    return out;
+}
+
+bool IsBoneList(const std::string& section) { return section == "[BoneMobility]" || section == "[BoneBend]"; }
+std::string KeyIn(const std::string& line) {
+    const std::string t = trim(line);
+    if (t.empty() || t[0] == ';' || t[0] == '#' || t[0] == '[') return {};
+    const auto eq = t.find('=');
+    return eq == std::string::npos ? std::string() : trim(t.substr(0, eq));
+}
+std::string ValueIn(const std::string& line) {
+    std::string v = line.substr(line.find('=') + 1);
+    return trim(v.substr(0, v.find(';')));
+}
+
+std::string Merge(const std::string& text, std::vector<Entry> changes) {
+    struct Row {
+        std::string body, end;
+    };
+    std::vector<Row> rows;
+    for (std::size_t at = 0; at < text.size();) {
+        const std::size_t nl = text.find('\n', at);
+        const std::size_t stop = nl == std::string::npos ? text.size() : nl;
+        const std::size_t cut = nl != std::string::npos && stop > at && text[stop - 1] == '\r' ? stop - 1 : stop;
+        rows.push_back({text.substr(at, cut - at), nl == std::string::npos ? "" : text.substr(cut, nl + 1 - cut)});
+        at = nl == std::string::npos ? text.size() : nl + 1;
+    }
+    std::string newLine = "\r\n";
+    for (const auto& r : rows)
+        if (!r.end.empty()) { newLine = r.end; break; }
+
+    std::unordered_map<std::string, std::size_t> keyRow, sectionRow;
+    std::string section;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const std::string t = trim(rows[i].body);
+        if (t.empty()) continue;
+        if (t[0] == '[') section = t;
+        if (!section.empty()) sectionRow[section] = i;
+        if (IsBoneList(section)) continue;
+        if (const std::string key = KeyIn(t); !key.empty()) keyRow[key] = i;
+    }
+
+    const auto changed = [&](const char* key) {
+        return std::any_of(changes.begin(), changes.end(), [&](const Entry& e) { return e.key == key; });
+    };
+    if (changed("fHairLengthDamping") && !changed("iHairLengthTuning")) {
+        const auto it = keyRow.find("iHairLengthTuning");
+        int tuning = 0;
+        if (it != keyRow.end()) {
+            try { tuning = std::stoi(ValueIn(rows[it->second].body)); } catch (...) {}
+        }
+        if (tuning < 2) changes.push_back({"[Length]", "iHairLengthTuning", "2"});
+    }
+
+    std::unordered_map<std::size_t, std::string> below;
+    std::vector<std::pair<std::string, std::string>> newSections;
+    for (const auto& e : changes) {
+        if (const auto it = keyRow.find(e.key); it != keyRow.end()) {
+            std::string& line = rows[it->second].body;
+            std::size_t from = line.find('=') + 1;
+            while (from < line.size() && (line[from] == ' ' || line[from] == '\t')) ++from;
+            std::string rest;
+            if (std::size_t c = line.find(';', from); c != std::string::npos) {
+                while (c > from && (line[c - 1] == ' ' || line[c - 1] == '\t')) --c;
+                rest = line.substr(c);
+            }
+            line = line.substr(0, from) + e.value + rest;
+            continue;
+        }
+        const std::string add = e.key + "=" + e.value + newLine;
+        if (const auto it = sectionRow.find(e.section); it != sectionRow.end()) {
+            below[it->second] += add;
+            continue;
+        }
+        auto it = std::find_if(newSections.begin(), newSections.end(), [&](const auto& n) { return n.first == e.section; });
+        if (it == newSections.end()) it = newSections.emplace(newSections.end(), e.section, std::string());
+        it->second += add;
+    }
+
+    std::string out;
+    out.reserve(text.size() + 256);
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto it = below.find(i);
+        out += rows[i].body;
+        out += rows[i].end.empty() && (it != below.end() || !newSections.empty()) ? newLine : rows[i].end;
+        if (it != below.end()) out += it->second;
+    }
+    for (const auto& [name, lines] : newSections) out += (out.empty() ? "" : newLine) + name + newLine + lines;
+    return out;
+}
+
+class File {
+public:
+    File(const std::filesystem::path& path, DWORD how) :
+        h_(::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, how, FILE_ATTRIBUTE_NORMAL, nullptr)) {}
+    ~File() {
+        if (Ok()) ::CloseHandle(h_);
+    }
+    File(const File&) = delete;
+    File& operator=(const File&) = delete;
+
+    [[nodiscard]] bool Ok() const { return h_ != INVALID_HANDLE_VALUE; }
+    [[nodiscard]] bool Read(std::string& out) const {
+        LARGE_INTEGER size{};
+        if (!::GetFileSizeEx(h_, &size) || size.QuadPart > (1 << 22)) return false;
+        out.resize(std::size_t(size.QuadPart));
+        DWORD got = 0;
+        return out.empty() || (::ReadFile(h_, out.data(), DWORD(out.size()), &got, nullptr) && got == out.size());
+    }
+    [[nodiscard]] bool Write(const std::string& text, std::size_t before) const {
+        if (text.size() > before && !(Seek(text.size()) && ::SetEndOfFile(h_))) {
+            if (Seek(before)) ::SetEndOfFile(h_);
+            return false;
+        }
+        DWORD put = 0;
+        return Seek(0) && ::WriteFile(h_, text.data(), DWORD(text.size()), &put, nullptr) && put == text.size() && ::SetEndOfFile(h_);
+    }
+
+private:
+    [[nodiscard]] bool Seek(std::size_t at) const {
+        LARGE_INTEGER to{};
+        to.QuadPart = LONGLONG(at);
+        return ::SetFilePointerEx(h_, to, nullptr, FILE_BEGIN) != 0;
+    }
+    HANDLE h_;
+};
+
+}
+
+bool SaveConfig(const Config& now, const Config& last) {
+    const Sheet sheet = Write(now), was = Write(last);
+    std::vector<Entry> changes;
+    std::string names;
+    for (std::size_t i = 0; i < sheet.entries.size(); ++i) {
+        const Entry& e = sheet.entries[i];
+        if (e.value == was.entries[i].value) continue;
+        changes.push_back(e);
+        if (changes.size() <= 12) names += std::format("{}{}={}", names.empty() ? "" : ", ", e.key, e.value);
+    }
+    if (changes.empty()) return true;
+    if (changes.size() > 12) names += std::format(" and {} more", changes.size() - 12);
+
+    const auto failed = [&](const char* what) {
+        spdlog::warn("settings: HairStrands.ini could not be {} (Windows error {}); not saved: {}", what, ::GetLastError(), names);
+        return false;
+    };
+    const std::filesystem::path path(kIniPath);
+    {
+        const File file(path, OPEN_EXISTING);
+        if (file.Ok()) {
+            std::string before;
+            if (!file.Read(before)) return failed("read");
+            const std::string after = before.empty() ? WithCRLF(sheet.text) : Merge(before, std::move(changes));
+            if (after != before && !file.Write(after, before.size())) return failed("written");
+            spdlog::info("settings: saved {}", names);
+            return true;
+        }
+        if (const DWORD err = ::GetLastError(); err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) return failed("opened");
+    }
+    const File file(path, CREATE_NEW);
+    if (!file.Ok() || !file.Write(WithCRLF(sheet.text), 0)) return failed("created");
+    spdlog::info("settings: HairStrands.ini was missing and is written again, with {}", names);
+    return true;
 }
 
 void ApplyPreset(Preset pr, hs::Params& p) {

@@ -1188,6 +1188,8 @@ void FinishJob(Actor& a) {
 
     spdlog::info("body shell: '{}' ({:08X}): bake {}: lid over {} columns ({} surface samples, ball {:.2f}) in {:.1f} ms", a.label, a.id, a.bakes,
                  in.lidCols, in.lidSamples, job->opt.lidBall, in.msLid);
+    spdlog::info("body shell: '{}' ({:08X}): bake {}: lowered {} thin cells and {} lid columns in {:.1f} ms",
+                 a.label, a.id, a.bakes, in.thinCells, in.thinCols, in.msThin);
 
     spdlog::info("body shell: '{}' ({:08X}): bake {}: pad field over the shoulders from {} triangles, {} blocks of cells {:.2f} ({:.0f} kB) in {:.1f} ms",
                  a.label, a.id, a.bakes, in.padTris, in.padBlocks, job->opt.padCell, double(in.padBytes) / 1024.0, in.msPad);

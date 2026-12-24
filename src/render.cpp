@@ -1118,6 +1118,10 @@ struct MVHair {
     bool built = false;
     std::vector<float> lastVerts;
     std::vector<float> pendVerts;
+
+    std::vector<float> probeCur, probePrev;
+    float at[4] = {0, 0, 0, 0}, atPrev[4] = {0, 0, 0, 0};
+    bool direct = false, pushed = false;
     std::vector<float> curBones, prevBones;
     std::vector<float> relCur, relPrev;
     bool submitted = false, changed = false;
@@ -1294,10 +1298,11 @@ void RowVec(const DirectX::SimpleMath::Matrix& M, int conv, float out[16]) {
         for (int k = 0; k < 4; ++k) out[r * 4 + k] = conv == 0 ? M.m[r][k] : M.m[k][r];
 }
 
-bool SkinProbe(const MVHair& h, const std::vector<float>& verts, const std::vector<float>& bones, RE::NiPoint3& out) {
+bool SkinProbe(const MVHair& h, const std::vector<float>& verts, const std::vector<float>& bones, RE::NiPoint3& out, bool prev = false) {
     const std::uint32_t pt = h.mesh.points / 2, v = pt * 2;
-    if (verts.size() < std::size_t(v + 1) * 4 || h.mesh.boneIdx.size() < std::size_t(pt + 1) * 4) return false;
-    const double px = verts[v * 4], py = verts[v * 4 + 1], pz = verts[v * 4 + 2];
+    if ((!h.direct && verts.size() < std::size_t(v + 1) * 4) || h.mesh.boneIdx.size() < std::size_t(pt + 1) * 4) return false;
+    const float* p = h.direct ? (prev ? h.atPrev : h.at) : &verts[v * 4];
+    const double px = p[0], py = p[1], pz = p[2];
     const std::size_t nb = bones.size() / 12;
     double w[3] = {0, 0, 0};
     for (int q = 0; q < 4; ++q) {
@@ -1416,7 +1421,9 @@ void RunMotionPass(MVState& s) {
         h.lastCounter = s.curCounter;
         bool ok = EnsureHairGpu(s, h, dev);
         if (!ok) ++s.skipOther;
-        if (ok && h.changed) {
+        if (ok && h.changed && h.direct) {
+            if (!h.pushed) { ++s.skipOther; h.lastPass = 0; h.probeCur.clear(); ok = false; }
+        } else if (ok && h.changed) {
             if (h.gpu.PushVerts(ctx, h.pendVerts.data(), h.pendVerts.size())) {
                 std::swap(h.pendVerts, h.lastVerts);
             } else {
@@ -1496,7 +1503,7 @@ void RunMotionPass(MVState& s) {
         }
 
         const auto& pv = ph->pendVerts.size() == ph->lastVerts.size() ? ph->pendVerts : ph->lastVerts;
-        if (SkinProbe(*ph, pv, ph->relPrev, probePrev)) {
+        if (SkinProbe(*ph, pv, ph->relPrev, probePrev, true)) {
             const ClipD p = ProjectD(view.previousViewProjMatrixUnjittered, conv, probePrev.x, probePrev.y, probePrev.z);
             if (!(p.w > 1e-3)) { ++s.skipOther; MVOff(s, "no previous-frame view-projection"); return; }
             if (std::fabs(p.x / p.w - u.x / u.w) > 1.0 || std::fabs(p.y / p.w - u.y / u.w) > 1.0) { ++s.skipJump; return; }
@@ -2083,6 +2090,32 @@ bool SubmitHairFrame(std::uintptr_t key, const float* drawnVerts, std::size_t ve
     const auto t0 = std::chrono::steady_clock::now();
     h->curBones.assign(bones, bones + boneCount * 12);
     const std::size_t n = vertexCount * 4;
+    if (h->coat.empty()) {
+        constexpr std::size_t kSamples = 512;
+        const std::size_t ns = std::min(kSamples, vertexCount), step = vertexCount / ns;
+        h->probePrev.swap(h->probeCur);
+        h->probeCur.resize(ns * 3);
+        for (std::size_t i = 0; i < ns; ++i) std::memcpy(&h->probeCur[i * 3], drawnVerts + i * step * 4, 12);
+        h->changed = !h->direct || h->probePrev != h->probeCur;
+        const std::size_t v = std::size_t(h->mesh.points / 2) * 2;
+        std::memcpy(h->atPrev, h->direct ? h->at : drawnVerts + v * 4, 16);
+        std::memcpy(h->at, drawnVerts + v * 4, 16);
+        h->direct = true;
+        h->pushed = false;
+        h->lastVerts.clear();
+        h->pendVerts.clear();
+        if (h->changed) {
+            auto* renderer = RE::BSGraphics::Renderer::GetSingleton();
+            auto* dev = renderer ? reinterpret_cast<ID3D11Device*>(renderer->GetRuntimeData().forwarder) : nullptr;
+            auto* ctx = renderer ? reinterpret_cast<ID3D11DeviceContext*>(renderer->GetRuntimeData().context) : nullptr;
+            h->pushed = dev && ctx && EnsureHairGpu(s, *h, dev) && h->gpu.PushVerts(ctx, drawnVerts, n);
+        }
+        h->submitted = true;
+        h->seenPass = s.passNo;
+        s.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return true;
+    }
+    h->direct = false;
 
     h->changed = h->lastVerts.size() != n || std::memcmp(h->lastVerts.data(), drawnVerts, n * sizeof(float)) != 0;
     if (h->changed) h->pendVerts.assign(drawnVerts, drawnVerts + n);

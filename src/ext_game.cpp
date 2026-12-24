@@ -276,8 +276,7 @@ struct Part {
     std::vector<float> out;
 
     std::shared_ptr<const hs::TorsoShell> shellUse, shellOld;
-    std::uint32_t shellOldRuns = 0;
-    std::uint32_t runsAll = 0;
+    bool ran = false;
     hs::GearBox jobGear[hs::kMaxGearBoxes];
 
     hs::Hang hang;
@@ -298,6 +297,7 @@ struct Part {
     std::shared_ptr<hs::tanq::Readback> rbReq;
     hs::TangentRest tanRest;
     std::vector<std::uint8_t> dirty;
+    std::uint32_t turn = 0;
     bool tanReady = false;
     bool tanOn = false;
     bool tanWriting = false;
@@ -436,7 +436,9 @@ void UploadDirty(Part& s) {
     auto& b = *s.buf;
     if (auto* q = b.qp.load(std::memory_order_acquire)) hsp::tangpu::Drain(*q);
     static std::vector<std::pair<std::uint32_t, std::uint32_t>> runs;
-    hs::dirtyRuns(s.dirty.data(), std::uint32_t(s.dirty.size()), 16, runs);
+    static std::vector<std::uint8_t> now;
+    hs::takeDirty(s.dirty, s.turn++, 3, now);
+    hs::dirtyRuns(now.data(), std::uint32_t(now.size()), 16, runs);
     const std::uint32_t per = s.points * 2;
     for (const auto& [a, e] : runs) {
         const std::uint32_t v0 = a * per, v1 = std::min(e * per, b.count);
@@ -445,7 +447,6 @@ void UploadDirty(Part& s) {
         ctx->UpdateSubresource(b.target, 0, &box, b.data.data() + std::size_t(v0) * b.stride, 0, 0);
         s.upKB += double(v1 - v0) * b.stride / 1024.0;
     }
-    std::fill(s.dirty.begin(), s.dirty.end(), std::uint8_t(0));
 }
 
 void QueueDirty(Part& s, std::uint8_t* dirty, std::uint32_t units, std::uint32_t per) {
@@ -838,6 +839,11 @@ static std::unique_ptr<Part> AttachPart(Set& grp, const AttachIn& in, std::uint3
                     }
                 }
             }
+
+            std::string meshKey = in.model;
+            for (char& c : meshKey) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (meshKey.ends_with("femaledarkelfhair03.nif"))
+                bestIdx = in.headIdx;
             grp.skinBoneIdx = bestIdx;
             grp.skinBoneChosen = true;
         }
@@ -1108,6 +1114,20 @@ void ReportParts(const Set& g, std::vector<hsp::report::Shape>& out) {
     }
 }
 
+void Tails(const Set& s, std::uint32_t strands, std::vector<hs::layers::Tail>& out) {
+    out.assign(strands, {});
+    for (const auto& pp : s.parts) {
+        if (!pp || !pp->jobWant || !pp->hangOk || !pp->anyShown) continue;
+        const std::uint32_t K = pp->hang.strands(), Q = pp->hang.points();
+        if (Q < 2 || std::size_t(K) * Q * 8 > pp->out.size()) continue;
+        for (std::uint32_t k = 0; k < K; ++k) {
+            const std::int32_t par = pp->hang.parentOf(k), at = pp->hang.startOf(k);
+            if (par < 0 || at < 0 || at > 126 || std::uint32_t(par) >= strands || !pp->hang.ribbonDrawn(k)) continue;
+            out[par] = {pp->out.data() + std::size_t(k) * Q * 8, Q, std::uint8_t(at)};
+        }
+    }
+}
+
 float LengthNow(const Set& g) {
     float l = 0.0f;
     for (const auto& pp : g.parts) l = std::max(l, PartLengthNow(*pp));
@@ -1163,16 +1183,16 @@ static bool PartMaintain(Part& s, RE::Actor* actor, const hs::StrandSim& sim, co
     ++s.frames;
     s.params = p;
     bool want = c.enabled && actor && s.hangOk && !s.dead && s.slot >= 0 && PartAlive(s);
-    if (want && s.player)
-        if (auto* pc = RE::PlayerCamera::GetSingleton(); pc && pc->IsInFirstPerson()) want = false;
-
-    (void)sim;
-    if (want && hsp::helmet::HairShapeHidden(s.layer0.get())) want = false;
     s.raceMenu = false;
     if (want && s.player) {
         auto* ui = RE::UI::GetSingleton();
         s.raceMenu = ui && ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME);
     }
+    if (want && s.player && !s.raceMenu)
+        if (auto* pc = RE::PlayerCamera::GetSingleton(); pc && pc->IsInFirstPerson()) want = false;
+
+    (void)sim;
+    if (want && hsp::helmet::HairShapeHidden(s.layer0.get())) want = false;
 
     if (want && !s.wantPrev) s.hang.reset();
     s.wantPrev = want;
@@ -1261,13 +1281,12 @@ bool MaintainShell(Set& g, RE::Actor* actor, bool safe) {
 
 static void PartPrepare(Part& s, D3D d3d) {
     {
-        if (s.shellOld && s.runsAll != s.shellOldRuns) s.shellOld.reset();
+        if (s.shellOld && s.hang.shellInUse() != s.shellOld.get()) s.shellOld.reset();
         std::shared_ptr<const hs::TorsoShell> cur;
         if (s.group->shellAct) cur = hsp::shell::Current(*s.group->shellAct);
         if (cur != s.shellUse) {
-            if (!s.shellOld) s.shellOld = std::move(s.shellUse);
+            if (s.shellUse && s.hang.shellInUse() == s.shellUse.get()) s.shellOld = std::move(s.shellUse);
             s.shellUse = std::move(cur);
-            s.shellOldRuns = s.runsAll;
         }
     }
     s.jobWant = s.wantNow && s.headBone && s.skinBone && s.hangOk && s.slot >= 0 && !s.dead;
@@ -1348,12 +1367,11 @@ void Prepare(Set& g, D3D d3d) {
 
 static void PartRun(Part& s, const hs::StrandSim& sim, const std::vector<hs::M34>& mats, float dt, const hs::Params& p, const hs::FrameInput& in) {
     if (!s.jobWant || !s.hangOk) return;
-    if (dt == 0.0f && !s.runsAll) return;
+    if (dt == 0.0f && !s.ran) return;
     const auto t0 = std::chrono::steady_clock::now();
     s.wetSeen = hs::wet::LookWet(in.wetness, in.grease);
     s.hang.step(sim, mats, dt, p, s.jobParams, in, s.jobPose);
-    if (dt > 0.0f) ++s.runsAll;
-
+    if (dt > 0.0f && sim.stepPlan().mode != hs::StepPlan::kNone) s.ran = true;
     const auto t1 = std::chrono::steady_clock::now();
     if (s.jobUv && s.buf) {
         const std::uint32_t ver = s.hang.uvVersion();
@@ -1459,7 +1477,11 @@ static void PartPresent(Part& s, D3D d3d) {
                 s.tanWriting = true;
                 if (!wentUp) {
                     if (d3d == D3D::kNow) UploadDirty(s);
-                    else if (d3d == D3D::kQueue) QueueDirty(s, s.dirty.data(), std::uint32_t(s.dirty.size()), s.points * 2);
+                    else if (d3d == D3D::kQueue) {
+                        static std::vector<std::uint8_t> now;
+                        hs::takeDirty(s.dirty, s.turn++, 3, now);
+                        QueueDirty(s, now.data(), std::uint32_t(now.size()), s.points * 2);
+                    }
                 }
             }
             show = s.uvUp && s.serial >= s.showAt && s.anyShown;

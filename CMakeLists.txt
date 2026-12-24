@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(HairStrands VERSION 0.13.41 LANGUAGES CXX)
+project(HairStrands VERSION 0.13.48 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

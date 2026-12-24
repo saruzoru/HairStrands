@@ -61,6 +61,7 @@ struct ShapeSlot {
     std::shared_ptr<hs::tanq::Readback> rbReq;
     hs::TangentRest tanRest;
     std::vector<std::uint8_t> dirty;
+    std::uint32_t turn = 0;
     bool tanReady = false;
     bool tanOn = false;
     bool tanWriting = false;
@@ -81,6 +82,12 @@ struct Set {
     RE::NiPointer<RE::BSDynamicTriShape> layer0;
     RE::NiTransform skinToBone{};
     std::uint32_t headIdx = 0;
+
+    std::vector<RE::NiPointer<RE::NiAVObject>> bones;
+    std::vector<RE::NiTransform> s2b;
+    std::vector<hs::PointSkin> skin;
+    bool synced = false;
+    std::vector<hs::layers::Tail> tails;
     const void* matSeen = nullptr;
     std::shared_ptr<const hs::layers::Binding> binding;
     hs::layers::Evaluator ev;
@@ -89,10 +96,11 @@ struct Set {
     bool wantNow = false;
     bool lengthOn = false;
     float fadeNow = 0.0f;
+    float widen = 1.0f, jobWiden = 1.0f;
     float showRamp = 0.0f;
     std::chrono::steady_clock::time_point showLast{};
     float distNow = 0.0f;
-    float rootWidth = 0.0f;
+    float peakWidth = 0.0f;
     float distLimit = 0.0f, distLimitMin = 1e9f;
     std::uint32_t headgearFrame = 0;
     bool headgear = false;
@@ -130,6 +138,7 @@ struct AttachIn {
     hs::Layout layout;
     RE::NiAVObject* headNode = nullptr;
     std::uint32_t headIdx = 0;
+    const std::vector<hs::PointSkin>* pointSkin = nullptr;
     bool player = false;
 };
 enum class AttachResult { kAttached, kNoFiles, kRefused, kFailed };

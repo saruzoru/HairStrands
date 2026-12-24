@@ -1,42 +1,57 @@
-# HairStrands
+# Saru Hair Strands
 
-SKSE plugin for Vanilla Hair Remake Strands. The plugin simulates individual hair strands, adjusts hair length and checks for contact with the head, helmets, armor and capes.
+SKSE plugin for Skyrim SE/AE (Skyrim VR built in, never run). Moves hair made of single strands: wind, running, hits,
+contact with the head, body, headgear, armour and capes, rain and water. Close to the camera it draws two more
+layers of strands. Loose hair of the player can grow longer. Settings in `SKSE/Plugins/HairStrands.ini` or, with SKSE
+Menu Framework, in game (F1).
 
-## Build the DLL
+The plugin moves hair whose mesh carries its strand tag. Those meshes are part of the mod's download and are not in
+this repository.
 
-Use Windows x64, MSVC with C++23 support, CMake 3.25 or later, Ninja and vcpkg. Set `VCPKG_ROOT` to your vcpkg checkout. From an x64 Visual Studio developer prompt in the repository root, run
+Skyrim VR: the build includes it (`ENABLE_SKYRIM_VR=ON`) but it has never been run. It needs VR Address Library for
+SKSEVR. The render hook (motion vectors and the water film on wet hair) is off in VR.
 
-```bat
-git clone --recurse-submodules https://github.com/alandtse/CommonLibSSE-NG.git extern/CommonLibSSE-NG
+## Build
+
+Requirements: Windows x64, Visual Studio with the C++ desktop workload (C++23), CMake 3.25+, Ninja and vcpkg.
+
+1. Clone [CommonLibSSE-NG](https://github.com/alandtse/CommonLibSSE-NG) v16.7.0 with its submodules (OpenVR, for Skyrim VR)
+   into `extern/CommonLibSSE-NG`, or set `HS_COMMONLIB_DIR` to an existing checkout.
+2. Set `VCPKG_ROOT` and install the packages:
+
+```
 "%VCPKG_ROOT%\vcpkg.exe" install spdlog fmt directxtk directxmath rapidcsv --triplet x64-windows-static-md
+```
+
+3. From a VS x64 developer prompt:
+
+```
 build.cmd
 ```
 
-The reference build uses CommonLibSSE-NG 16.7.0 with OpenVR. To use an existing checkout, set `HS_COMMONLIB_DIR` to its root and skip the clone.
+Output: `build/HairStrands.dll`. Install layout:
 
-The output is `build\HairStrands.dll`. Install the DLL and settings in `SKSE\Plugins` alongside the matching converted hair, length marks, extension mesh and drip mesh. Hair assets are distributed separately.
+```
+SKSE/Plugins/HairStrands.dll
+SKSE/Plugins/HairStrands.ini        (from HairStrands.ini)
+```
 
-Settings are in seven tabs in Mod Control Panel > Hair Strands > Settings. The five character sliders stay in the game save. Save settings writes the other controls to HairStrands.ini. Reload discards unsaved changes to those controls.
+## Source layout
 
-| Detail preset | Long strand limit | NPC limit | Full detail | NPC distance |
-| --- | ---: | ---: | ---: | ---: |
-| Performance | 1,280 | 3 | 1 | 600 |
-| Default | 2,560 | 6 | 3 | 1,000 |
-| Quality | 2,560 | 8 | 4 | 1,400 |
-
-Performance turns off moving highlights and extra layers. Quality keeps extra layers visible farther away. The presets leave motion, collisions and character sliders alone. Changing a preset value shows Custom.
-
-## Older scalp meshes
-
-The `tools/bind_scalp.py` converter is for the original 0.13.23 meshes. Current converted meshes already have the scalp weights. The tool checks each input against `tools/bindings.sha256` and writes overrides to a new directory.
-
-## Runtime
-
-Skyrim SE and AE require the matching SKSE and Address Library. Skyrim VR: built in, never run. VR requires SKSEVR and VR Address Library for SKSEVR. The custom renderer hook stays off on VR. Please report VR issues. The renderer hook at SE 99938 / AE 106583 checks its call site at installation and still needs an SE test.
+- `src/strand_sim.*`, `src/solver_pool.h`: strand solver, on worker threads.
+- `src/strand_hang.*`, `src/ext_game.*`: added hair length.
+- `src/layers.*`, `src/layers_game.*`: the close-up strands.
+- `src/head_sdf.*`, `src/helmet.*`, `src/helmet_shell.*`, `src/torso_shell.*`, `src/shell_game.*`, `src/pad_field.h`: head, headgear and armour contact.
+- `src/cape_link.*`: contact with capes moved by Dynamic Cloaks.
+- `src/world.*`, `src/wet_rules.h`: wind, rain, water, wetness.
+- `src/render.*`, `src/hair_mv.*`, `src/tan_gpu.*`: motion vectors, wet film, highlights.
+- `src/npc_hair_override.*`: hair lists for single NPCs.
+- `src/menu.*`, `src/length_ui.*`, `src/config.*`: settings, RaceMenu sliders.
+- `src/hair_report.*`: the hair report for bug reports.
 
 ## License
 
 Copyright (C) 2026 Saruzoru
 
-The plugin source is licensed under [GPL-3.0-or-later](LICENSE). It links CommonLibSSE-NG under the same license. Hair assets have separate permissions.
-
+GPL-3.0-or-later. See [LICENSE](LICENSE). This program is distributed without any warranty.
+Statically links CommonLibSSE-NG (GPL-3.0-or-later). The hair meshes have their own permissions.

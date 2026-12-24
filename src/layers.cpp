@@ -271,6 +271,50 @@ void guidesForStrands(const std::vector<V3>& centres, const std::vector<PointSki
         }
 }
 
+void childSkin(const Binding& b, const std::vector<PointSkin>& ps, std::vector<PointSkin>& out) {
+    out.assign(size_t(b.N) * b.P, PointSkin{});
+    if (ps.size() < size_t(b.G) * b.P0 || b.P0 < 2) return;
+    const float fMax = float(b.P0 - 1);
+    for (size_t c = 0; c < b.N; ++c)
+        for (size_t j = 0; j < b.P; ++j) {
+            uint16_t id[24];
+            float w[24];
+            int n = 0;
+            auto add = [&](const PointSkin& s, float f) {
+                for (int q = 0; q < 4; ++q) {
+                    if (!(s.w[q] * f > 0.0f)) continue;
+                    int k = 0;
+                    while (k < n && id[k] != s.bone[q]) ++k;
+                    if (k == n) { id[n] = s.bone[q]; w[n++] = 0.0f; }
+                    w[k] += s.w[q] * f;
+                }
+            };
+            const ChildRec& ch = b.children[c];
+            for (int i = 0; i < 3; ++i) {
+                if (!(ch.weight[i] > 0.0f)) continue;
+                const float f = std::min(float(j) * ch.sigma[i], fMax);
+                const size_t k = std::min(size_t(f), size_t(b.P0 - 2));
+                const float t = std::clamp(f - float(k), 0.0f, 1.0f);
+                const size_t g = size_t(ch.guide[i]) * b.P0 + k;
+                add(ps[g], ch.weight[i] * (1.0f - t));
+                add(ps[g + 1], ch.weight[i] * t);
+            }
+            PointSkin& o = out[c * b.P + j];
+            float sum = 0.0f;
+            for (int q = 0; q < 4 && q < n; ++q) {
+                int m = q;
+                for (int k = q + 1; k < n; ++k) if (w[k] > w[m]) m = k;
+                std::swap(w[q], w[m]);
+                std::swap(id[q], id[m]);
+                o.bone[q] = id[q];
+                o.w[q] = w[q];
+                sum += w[q];
+            }
+            if (sum > 1e-6f) for (float& x : o.w) x /= sum;
+            else o.w[0] = 1.0f;
+        }
+}
+
 float rankThreshold(float rank0, float fade) {
     const float f = std::clamp(fade, 0.0f, 1.0f);
     return rank0 + f * (1.0f - rank0 + kRankBand);
@@ -286,6 +330,7 @@ bool Evaluator::init(const Binding& b, const std::vector<V3>& restGuides, std::s
     restTn_.resize(b.points.size());
     for (size_t q = 0; q < b.points.size(); ++q) restTn_[q] = unitOr0(b.points[q].restT);
     tau_.assign(size_t(b.G) * b.P0, V3{});
+    gone_.assign(b.N, 0);
     order_.resize(b.N);
     std::iota(order_.begin(), order_.end(), 0u);
     restG_ = restGuides;
@@ -519,6 +564,67 @@ bool Evaluator::shapeVisible(uint32_t k, float fade) const {
     return rankThreshold(b_->rank0, fade) > b_->shapes[k].rankMin;
 }
 
+static bool growChild(size_t P, size_t P0, const V3* G, float sigma, const Tail& tl, V3* C, V3* H) {
+    const bool rev = (tl.code & 0x80) != 0;
+    const float c0 = float(tl.code & 0x7F), last = float(P - 1);
+    if (!(sigma > 1e-4f) || c0 > float(P0 - 1)) return false;
+    const float x0 = c0 / sigma;
+    if (rev ? !(x0 > 0.0f && x0 < last) : !(x0 > 0.0f && x0 <= last)) return false;
+    auto lerpAt = [](const V3* a, size_t n, float f) {
+        const size_t k = std::min(size_t(std::max(f, 0.0f)), n - 2);
+        return a[k] + (a[k + 1] - a[k]) * std::clamp(f - float(k), 0.0f, 1.0f);
+    };
+    auto ribbon = [&](float f, V3& centre, V3& side) {
+        const size_t k = std::min(size_t(f), size_t(tl.points - 2));
+        const float t = std::clamp(f - float(k), 0.0f, 1.0f);
+        const float* a = tl.v + k * 8;
+        auto at = [&](size_t o) {
+            return V3{a[o] + (a[o + 8] - a[o]) * t, a[o + 1] + (a[o + 9] - a[o + 1]) * t, a[o + 2] + (a[o + 10] - a[o + 2]) * t};
+        };
+        const V3 l = at(0), r = at(4);
+        centre = (l + r) * 0.5f;
+        side = r - l;
+    };
+    V3 r0, s0;
+    ribbon(0.0f, r0, s0);
+    V3 off = lerpAt(C, P, x0) - lerpAt(G, P0, c0);
+    const float ol = len(off);
+    if (!(ol < 1e4f)) return false;
+    if (ol > 1.0f) off = off * (1.0f / ol);
+    constexpr size_t kRoot = 4;
+    V3 Cn[64], Hn[64];
+    const float from = rev ? last : 0.0f;
+    float w = 0.0f;
+    for (size_t j = 0; j < P; ++j) w = std::max(w, len(H[j]));
+    V3 dir{};
+    for (size_t q = 0; q < P; ++q) {
+        const size_t o = rev ? P - 1 - q : q;
+        if (q < kRoot) {
+            const float x = from + (x0 - from) * float(q) / float(kRoot - 1);
+            Cn[o] = lerpAt(C, P, x);
+            const V3 h = H[size_t(std::clamp(x + 0.5f, 0.0f, last))];
+            Hn[o] = h;
+            const float hl = len(h);
+            if (hl > 1e-9f) dir = h * (1.0f / hl);
+            continue;
+        }
+        const float s = float(q - kRoot + 1) / float(P - kRoot);
+        V3 c, side;
+        ribbon(s * float(tl.points - 1), c, side);
+        Cn[o] = c + off * (1.0f - 0.35f * s);
+        const float sl = len(side);
+        if (!(sl > 1e-6f) && s < 0.999f) { Hn[o] = V3{}; continue; }
+        if (sl > 1e-6f) {
+            const V3 d = side * (1.0f / sl);
+            dir = dot(d, dir) < 0.0f ? d * -1.0f : d;
+        }
+        Hn[o] = dir * (w * (q + 1 == P ? 0.0f : (q + 2 == P ? 0.6f : 1.0f)));
+    }
+    std::copy(Cn, Cn + P, C);
+    std::copy(Hn, Hn + P, H);
+    return true;
+}
+
 EvalStats Evaluator::run(const V3* Gd, const EvalParams& p, const ShapeOut* out, V3* centresOut, const std::vector<uint32_t>* only) {
     EvalStats st;
     if (!b_ || !Gd || !out) return st;
@@ -554,6 +660,14 @@ EvalStats Evaluator::run(const V3* Gd, const EvalParams& p, const ShapeOut* out,
         boneRel.m[0][3] = boneRel.m[1][3] = boneRel.m[2][3] = 0.0f;
         okBone = invertLinear(boneRel, boneInv);
     }
+
+    std::vector<M34> relM;
+    const bool ownSkin = p.skin && p.mats && !p.mats->empty() && p.skin->size() == size_t(b.N) * P;
+    if (ownSkin && okBone) {
+        relM = *p.mats;
+        for (M34& m : relM)
+            for (int r = 0; r < 3; ++r) m.m[r][3] -= p.bone.m[r][3];
+    }
     const bool viewOn = okBone && (faceK > 0.0f || minHalfK > 0.0f);
     std::atomic<uint32_t> nEval{0}, nVis{0}, nClamp{0}, nBad{0}, nCut{0};
 
@@ -562,6 +676,16 @@ EvalStats Evaluator::run(const V3* Gd, const EvalParams& p, const ShapeOut* out,
         const ChildRec& ch = b.children[c];
         const ShapeOut& so = out[ch.shape];
         if (!so.dyn4 && !centresOut) return;
+
+        if (!centresOut && ch.rank >= thr) {
+            if (gone_[c]) return;
+            gone_[c] = 1;
+            float* q = so.dyn4 + size_t(ch.firstVertex) * 4;
+            for (size_t j = 0; j < P; ++j, q += 8)
+                for (int k = 0; k < 3; ++k) q[k] = q[k + 4] = (q[k] + q[k + 4]) * 0.5f;
+            return;
+        }
+        if (so.dyn4) gone_[c] = 0;
         constexpr size_t kMaxP = 64;
         V3 C[kMaxP], H[kMaxP], A[kMaxP];
         const PointRec* pr = &b.points[size_t(c) * P];
@@ -705,7 +829,14 @@ EvalStats Evaluator::run(const V3* Gd, const EvalParams& p, const ShapeOut* out,
         if (earHide_.size() == size_t(b.N) * P)
             for (size_t j = 0; j < P; ++j)
                 if (earHide_[size_t(c) * P + j]) H[j] = {};
-        if (tailTrim) {
+        bool grown = false;
+        if (p.tails && P >= 8 && P <= kMaxP) {
+            int g = 0;
+            for (int i = 1; i < 3; ++i) if (ch.weight[i] > ch.weight[g]) g = i;
+            const Tail* tl = ch.guide[g] < p.tails->size() ? &(*p.tails)[ch.guide[g]] : nullptr;
+            if (tl && tl->v && tl->points >= 2) grown = growChild(P, P0, Gd + size_t(ch.guide[g]) * P0, ch.sigma[g], *tl, C, H);
+        }
+        if (tailTrim && !grown) {
             const ChildRec& cr = b.children[c];
             int g = 0;
             for (int i = 1; i < 3; ++i) if (cr.weight[i] > cr.weight[g]) g = i;
@@ -743,7 +874,23 @@ EvalStats Evaluator::run(const V3* Gd, const EvalParams& p, const ShapeOut* out,
                 haveOwn = true;
             }
             haveEye = viewOn && so.tan.ownSide && so.tanRest && so.tan.bytes;
-            if (viewOn) viewRibbon(P, C, H, &boneRel, &boneInv, &okBone, 0, camRel, faceK, minHalfK, haveEye ? eyeDir : nullptr);
+            if (viewOn && ownSkin) {
+                M34 Mp[kMaxP];
+                M3 Ip[kMaxP];
+                bool okp[kMaxP];
+                const PointSkin* sk = p.skin->data() + size_t(c) * P;
+                for (size_t j = 0; j < P; ++j) {
+                    const PointSkin& s = sk[j];
+                    if (j && std::memcmp(&s, &sk[j - 1], sizeof(s)) == 0) { Mp[j] = Mp[j - 1]; Ip[j] = Ip[j - 1]; okp[j] = okp[j - 1]; continue; }
+                    Mp[j] = M34::zero();
+                    for (int q = 0; q < 4; ++q)
+                        if (s.w[q] > 0.0f && s.bone[q] < relM.size()) Mp[j].addScaled(relM[s.bone[q]], s.w[q]);
+                    okp[j] = invertLinear(Mp[j], Ip[j]);
+                }
+                viewRibbon(P, C, H, Mp, Ip, okp, 1, camRel, faceK, minHalfK, haveEye ? eyeDir : nullptr);
+            } else if (viewOn) {
+                viewRibbon(P, C, H, &boneRel, &boneInv, &okBone, 0, camRel, faceK, minHalfK, haveEye ? eyeDir : nullptr);
+            }
             if (wf < 1.0f) for (size_t j = 0; j < P; ++j) H[j] *= wf;
         } else {
             for (size_t j = 0; j < P; ++j) H[j] = {};
@@ -796,7 +943,9 @@ FollowStats follow(Evaluator& ev, const std::vector<V3>& runCentres, const std::
     st.ran = true;
     if (!bonesMoved) {
         s.guidesNow = runGuides;
-        guidesForStrands(drawn, skin, runMats, headBone, runBone, s.strands, P0, s.guidesNow);
+        if (p.skin)
+            for (uint32_t g : s.strands) std::copy_n(drawn.begin() + size_t(g) * P0, P0, s.guidesNow.begin() + size_t(g) * P0);
+        else guidesForStrands(drawn, skin, runMats, headBone, runBone, s.strands, P0, s.guidesNow);
         for (uint32_t g : s.strands)
             for (size_t i = size_t(g) * P0; i < size_t(g + 1) * P0; ++i) st.maxMove = std::max(st.maxMove, len(s.guidesNow[i] - runGuides[i]));
         ev.childrenUsing(s.changed, s.redo);

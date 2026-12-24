@@ -141,7 +141,7 @@ std::shared_ptr<Readback> RequestReadback(void* src, ReleaseFn release) {
 FlushStats Flush(const UploadFn& upload, const ReadFn& read) {
     FlushStats st;
     std::lock_guard cl(ConsumerMx());
-    static std::vector<std::shared_ptr<Queue>> work;
+    static auto& work = *new std::vector<std::shared_ptr<Queue>>();
     std::vector<std::shared_ptr<Readback>> reads;
     {
         std::lock_guard lk(Mx());

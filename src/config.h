@@ -15,7 +15,7 @@ struct Config {
     bool debugLog = false;
     int logEverySeconds = 10;
 
-    int hairReportKey = 0xC7;
+    int hairReportKey = 0;
     float indoorBreeze = 0.0f;
 
     bool collisionsOn = true;
@@ -87,7 +87,7 @@ struct Config {
     float strandAlphaCutoff = 0.15f;
 
     bool hairLayers = true;
-    float layerDistance = 160.0f;
+    float layerDistance = 260.0f;
     bool hairLayersNPCs = false;
 
     float layerWidth = 0.4f;
@@ -109,7 +109,7 @@ struct Config {
     int hairLengthSlots = 4;
 
     bool hairLengthDebugTint = false;
-    bool hairLayersWithLength = false;
+    bool hairLayersWithLength = true;
     bool raceMenuRows = true;
     hs::HangParams hang;
 
@@ -144,8 +144,10 @@ struct Config {
 
 Config& Cfg();
 hs::Params DefaultMotion();
+Config DefaultConfig();
 bool LoadConfig(Config& out);
-bool SaveConfig(const Config& c, std::string& pathOut);
+
+bool SaveConfig(const Config& now, const Config& last);
 
 enum class Preset { Subtle, Natural, Lively, Free };
 void ApplyPreset(Preset p, hs::Params& out);

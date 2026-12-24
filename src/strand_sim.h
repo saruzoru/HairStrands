@@ -196,6 +196,9 @@ struct Layout {
     int32_t headMob = -1;
 
     uint32_t cap = 0;
+    uint32_t tie = 0;
+    uint32_t tip = 0;
+    uint32_t fringe = 0;
 };
 bool parseLayout(const std::string& s, Layout& out, std::string& err);
 
@@ -280,6 +283,8 @@ bool buildTangentRest(const std::vector<V3>& restVerts, uint32_t strands, uint32
 
 void packStrandTangents(const TangentRest& tr, size_t s, const V3* cen, const V3* half, bool snap, const TangentOut& tan,
                         float* dyn4, const V3* sideHalf = nullptr, const V3* eyeDir = nullptr);
+
+void takeDirty(std::vector<uint8_t>& dirty, uint32_t phase, uint32_t of, std::vector<uint8_t>& now);
 
 void dirtyRuns(const uint8_t* dirty, uint32_t n, uint32_t maxRuns, std::vector<std::pair<uint32_t, uint32_t>>& out);
 
@@ -370,7 +375,7 @@ public:
     void addImpulse(const V3& velocity) { pendingKick_ += velocity; }
 
     void write(float* dyn4, const WriteGuard* guard = nullptr, const TangentOut* tan = nullptr,
-               const ViewInput* view = nullptr, V3* centresOut = nullptr) const;
+               const ViewInput* view = nullptr, V3* centresOut = nullptr, float* copyOut = nullptr) const;
 
     bool setTangentRest(const uint8_t* rest8, const float* restW, size_t verts, std::string& err);
     void clearTangentRest();
@@ -394,7 +399,8 @@ public:
     void setBoneMobility(const std::vector<float>& mobility, const std::vector<float>& bend);
 
     void setHelmetFit(const std::vector<V3>& deltaSkin, const std::vector<float>& tuck,
-                      const std::vector<uint8_t>& hide, const V3& originSkin);
+                      const std::vector<uint8_t>& hide, const V3& originSkin,
+                      const std::vector<uint32_t>& braidTufts = {});
 
     void setKeptHelmetFit(const std::vector<V3>& deltaSkin, const std::vector<float>& tuck,
                           const std::vector<uint8_t>& hide);
@@ -582,6 +588,7 @@ private:
     uint32_t headBone_ = 0;
     std::vector<V3> rest_;
     std::vector<V3> restC_;
+    std::vector<float> bendCos_;
     std::vector<float> rootDist_;
     std::vector<PointSkin> skin_;
     V3 headCentreSkin_{};
@@ -795,6 +802,10 @@ private:
     std::vector<FillSupport> fillSupport_;
     std::vector<int32_t> fillAnchor_;
     V3 fillShift(size_t strand) const;
+    bool roundDrawn(size_t strand, V3* world, V3* move) const;
+    void roundStep(bool parallel);
+    std::vector<V3> bendW_;
+    std::vector<uint8_t> bendOn_;
     std::shared_ptr<const std::vector<uint8_t>> tailTrim_;
     float reveal_ = 1.0f;
     bool earRuleFor_ = true;
@@ -855,6 +866,9 @@ private:
     ShellFrame shellSub_[8];
     std::vector<uint8_t> shellTgt_;
     std::vector<uint8_t> shellSide_;
+
+    std::vector<V3> shakeAt_, shakeBy_;
+    std::vector<uint8_t> shakeN_;
     std::vector<float> shellPushMax_;
     std::vector<uint32_t> shellMovedN_;
     std::vector<float> shellUs_;
@@ -867,8 +881,9 @@ private:
 
     struct TieArc {
         V3 root, axis, end, side, angle, rate, lift;
+        size_t wovenVerts = 0;
         float span = 0, length = 0, theta = 0, sn = 0, cs = 1, support = 0;
-        bool woven = false, active = false, shortBraid = false, highBand = false;
+        bool woven = false, active = false, shortBraid = false, highBand = false, afterHelmet = false;
         std::vector<uint8_t> members;
         V3 offset(V3 p) const;
     } arc_;
