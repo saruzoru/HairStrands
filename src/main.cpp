@@ -29,7 +29,7 @@
 #include <thread>
 
 namespace {
-constexpr const char* kVersion = "0.13.56";
+constexpr const char* kVersion = "0.13.57";
 
 using hsp::Cfg;
 
@@ -474,6 +474,7 @@ void CollectShapes(RE::NiAVObject* obj, int depth, std::unordered_set<RE::NiAVOb
 std::unique_ptr<Instance> TryAttachWisp(RE::Actor* actor, RE::BSDynamicTriShape* shape, const hs::Layout& layout,
                                         const std::string& model, std::string& why);
 void EnsurePartitionSetup(Instance& in);
+bool InTree(RE::NiAVObject* o, const void* root);
 
 std::unique_ptr<Instance> TryAttach(RE::Actor* actor, RE::BSDynamicTriShape* shape, const std::string& layoutTag,
                                     const std::string& model, bool cacheRest, std::string& why) {
@@ -487,6 +488,7 @@ std::unique_ptr<Instance> TryAttach(RE::Actor* actor, RE::BSDynamicTriShape* sha
     auto* skinData = skinInst->skinData.get();
     const std::uint32_t nb = skinData->GetBoneCount();
     if (nb == 0 || nb > 512) { why = "bad bone count"; return nullptr; }
+    if (!skinData->GetBoneDataAddress(0)) { why = "missing bone transforms"; return nullptr; }
 
     auto inst = std::make_unique<Instance>();
     inst->shape = RE::NiPointer<RE::BSDynamicTriShape>(shape);
@@ -507,6 +509,12 @@ std::unique_ptr<Instance> TryAttach(RE::Actor* actor, RE::BSDynamicTriShape* sha
         if (node->name == "NPC Head [Head]") head = std::int32_t(b);
     }
     if (head < 0) { why = "no NPC Head [Head] bone"; return nullptr; }
+
+    if (inst->actorID == 0x14 && (!inst->root3d || !InTree(shape, inst->root3d) ||
+        !InTree(inst->bones[std::size_t(head)].get(), inst->root3d))) {
+        why = "waiting for the hair and head bone on the current skeleton";
+        return nullptr;
+    }
 
     const std::uint32_t nv = layout.strands * layout.points * 2;
     const std::uint32_t shapeVerts = shape->GetTrishapeRuntimeData().vertexCount;
@@ -766,7 +774,7 @@ void CaptureExtraLooks(Instance& in, RE::Actor* actor) {
     if (!npc) return;
     auto* hp = npc->GetCurrentHeadPartByType(RE::BGSHeadPart::HeadPartType::kHair);
     if (actor->GetFormID() != 0x14) {
-        if (auto* ovr = hsp::npchair::For(npc)) hp = ovr;
+        if (auto* ovr = hsp::npchair::For(npc, Cfg().seranaHair).part) hp = ovr;
     }
     if (!hp) return;
     auto* face = actor->GetFaceNodeSkinned();
@@ -2126,13 +2134,9 @@ void ExtMaintainBody(Instance& in, RE::Actor* actor, bool player, bool inTask) {
     }
     hsp::ext::AttachIn ai = ExtAttachInFor(in, actor, player, headNode, head, len);
 
-    if (inTask || in.warmSeed) {
-        ai.attachAll = true;
-    } else if (auto dit = g_lastDetach.find(in.actorID);
-               dit != g_lastDetach.end() && dit->second.model == in.model &&
-               std::chrono::steady_clock::now() - dit->second.at < std::chrono::seconds(5)) {
-        ai.attachAll = true;
-    }
+    auto* root = actor->Get3D(false);
+    if (!root || root != in.root3d || !InTree(in.shape.get(), root) || !InTree(headNode, root)) return;
+    ai.attachAll = player;
     std::string why;
     bool final = false;
     in.ext = hsp::ext::TryAttach(ai, why, &final);
@@ -2420,7 +2424,25 @@ void StartReattachPoll(const std::string& why) {
     spdlog::info("re-attach: looking for the hair every 200 ms for 10 s ({})", why);
 }
 
+enum class PlayerHairStart { pending, loading, normal };
+std::atomic<PlayerHairStart> g_playerHairStart{PlayerHairStart::pending};
+
 void PollDiscover(RE::PlayerCharacter* player) {
+    auto phase = g_playerHairStart.load();
+    if (phase == PlayerHairStart::loading) return;
+    if (phase == PlayerHairStart::pending) {
+        auto* root = player ? player->Get3D(false) : nullptr;
+        if (!root) return;
+        auto* face = player->GetFaceNodeSkinned();
+        if (!g_instances.empty() || (face && InTree(face, root))) {
+            if (!g_playerHairStart.compare_exchange_strong(phase, PlayerHairStart::normal)) return;
+            if (g_instances.empty()) {
+                if (std::chrono::steady_clock::now() >= g_pollUntil)
+                    StartReattachPoll("initial player face");
+                g_lastPoll = {};
+            }
+        }
+    }
     const auto now = std::chrono::steady_clock::now();
     const bool window = now < g_pollUntil;
     if (window && g_instances.empty()) g_pollSawNone = true;
@@ -2449,6 +2471,8 @@ void ApplyPanelChanges() {
     auto& cfg = Cfg();
     const bool prevHelmetHair = cfg.helmetHair;
     const bool prevHelmetNPCs = cfg.helmetHairNPCs;
+    if (cfg.seranaHair != pend.cfg.seranaHair)
+        spdlog::info("Serana hair: braids {}", pend.cfg.seranaHair ? "on" : "off");
     const int prevHoodMode = cfg.helmetHoodMode;
     const float prevMargin = cfg.helmetMargin;
     const float prevFeather = cfg.helmetRimFeather;
@@ -2501,6 +2525,7 @@ std::unique_ptr<Instance> TryAttachWisp(RE::Actor* actor, RE::BSDynamicTriShape*
     auto* skinData = skinInst->skinData.get();
     const std::uint32_t nb = skinData->GetBoneCount();
     if (nb == 0 || nb > 512) { why = "bad bone count"; return nullptr; }
+    if (!skinData->GetBoneDataAddress(0)) { why = "missing bone transforms"; return nullptr; }
     const std::uint32_t nv = layout.strands * layout.points * 2;
     if (shape->GetTrishapeRuntimeData().vertexCount != nv) { why = "vertex count does not match the tag"; return nullptr; }
 
@@ -2656,6 +2681,7 @@ struct NpcSlot {
 
     bool pinned = false;
     bool gameHides = true;
+    bool seranaBraids = false;
     bool selfHidden = false;
 
     struct Piece { RE::NiPointer<RE::NiAVObject> obj; std::string name; bool culled0 = false; bool known = false; };
@@ -2935,11 +2961,12 @@ struct ReplacedHair {
 };
 
 void FindReplacedHair(RE::Actor* a, RE::NiAVObject* face, RE::TESNPC* npc, RE::BGSHeadPart* hpRec, RE::BGSHeadPart* hpOvr,
-                      ReplacedHair& out) {
+                      ReplacedHair& out, bool braids) {
     out = ReplacedHair{};
     std::unordered_set<std::string> recParts, keep, claimed;
     AddPartNames(hpRec, recParts);
-    for (auto* x : hpOvr->extraParts) AddPartNames(x, keep);
+    if (braids) AddPartNames(hsp::npchair::SeranaLine(), keep);
+    else for (auto* x : hpOvr->extraParts) AddPartNames(x, keep);
     const std::string recName = hpRec ? LowerName(hpRec->formEditorID.c_str()) : std::string();
     const std::string ovrName = LowerName(hpOvr->formEditorID.c_str());
     if (npc && npc->headParts)
@@ -2964,7 +2991,8 @@ void FindReplacedHair(RE::Actor* a, RE::NiAVObject* face, RE::TESNPC* npc, RE::B
             nm.erase(0, kHidden.size());
         }
         int cls = -1;
-        if (nm == ovrName) cls = 2;
+        if (braids && !recName.empty() && nm == recName) cls = 0;
+        else if (nm == ovrName) cls = 2;
         else if (keep.contains(nm)) cls = -1;
         else if (!recName.empty() && nm == recName) cls = 0;
         else if (recParts.contains(nm)) cls = 1;
@@ -2994,7 +3022,7 @@ void FindReplacedHair(RE::Actor* a, RE::NiAVObject* face, RE::TESNPC* npc, RE::B
     else if (auto* c3 = biggest(3)) { out.card = c3; out.how = "the largest hair shape on the head (the record's hair is not there)"; }
     for (auto& f : found) {
         if (f.g == out.card) continue;
-        if (f.cls == 3 && (recOnHead || ovrOnHead)) continue;
+        if (!braids && f.cls == 3 && (recOnHead || ovrOnHead)) continue;
         out.others.push_back({f.g, f.cls == 0 || f.cls == 1});
     }
 }
@@ -3013,7 +3041,8 @@ std::string TintFromNpc(RE::BSGeometry* shape, RE::TESNPC* npc) {
 bool AttachOverridePart(NpcSlot& slot, RE::Actor* a, RE::NiAVObject* root, RE::NiNode* parent, RE::NiNode* headNode,
                         RE::BGSHeadPart* part, RE::BSGeometry* tintFrom, RE::NiAVObject* skinRoot, RE::TESNPC* npc,
                         std::string& note) {
-    const char* model = part->GetModel();
+    const char* model = slot.seranaBraids && part == hsp::npchair::SeranaLine() ?
+        "Actors\\DLC01\\Character\\Hair\\DLC1FemaleSeranaHair_hairline.nif" : part->GetModel();
     const char* edid = part->formEditorID.c_str();
     if (!model || !*model || !edid || !*edid) { note = "no model"; return false; }
     std::string why;
@@ -3128,10 +3157,15 @@ void AddOverrideParts(NpcSlot& slot, RE::Actor* a, RE::NiAVObject* root, RE::NiN
                       RE::BGSHeadPart* hp, RE::BSGeometry* tintFrom, RE::NiAVObject* skinRoot, RE::TESNPC* npc,
                       std::vector<RE::BSDynamicTriShape*>& shown, std::string& log, int depth = 0) {
     if (!hp || depth > 2) return;
-    for (auto* x : hp->extraParts) {
-        if (!x) continue;
+    const auto parts = [&](auto&& one) {
+        if (slot.seranaBraids) {
+            if (!depth) one(hsp::npchair::SeranaLine());
+        } else for (auto* x : hp->extraParts) one(x);
+    };
+    parts([&](RE::BGSHeadPart* x) {
+        if (!x) return;
         const char* edid = x->formEditorID.c_str();
-        if (!edid || !*edid) continue;
+        if (!edid || !*edid) return;
         if (auto* have = faceNode->GetObjectByName(x->formEditorID)) {
             log += std::format("; '{}' is already on the head", edid);
             if (auto* d = have->AsDynamicTriShape()) shown.push_back(d);
@@ -3149,8 +3183,8 @@ void AddOverrideParts(NpcSlot& slot, RE::Actor* a, RE::NiAVObject* root, RE::NiN
                 log += std::format("; '{}' NOT added: {}", edid, note);
             }
         }
-        AddOverrideParts(slot, a, root, faceNode, headNode, x, tintFrom, skinRoot, npc, shown, log, depth + 1);
-    }
+        if (!slot.seranaBraids) AddOverrideParts(slot, a, root, faceNode, headNode, x, tintFrom, skinRoot, npc, shown, log, depth + 1);
+    });
 }
 
 void SyncSelfHidden(NpcSlot& s, RE::Actor* a, bool keepHelmet) {
@@ -3212,14 +3246,18 @@ std::unique_ptr<NpcSlot> AttachNpc(RE::Actor* a, std::string& why) {
     auto* npc = a->GetActorBase();
     auto* hpRec = npc ? npc->GetCurrentHeadPartByType(RE::BGSHeadPart::HeadPartType::kHair) : nullptr;
 
-    auto* hpOvr = hsp::npchair::For(npc);
-    const bool ovr = hpOvr && hpOvr != hpRec;
+    const auto choice = hsp::npchair::For(npc, Cfg().seranaHair);
+    if (choice.untouched) { why = "keeping her current hair"; return nullptr; }
+    auto* hpOvr = choice.part;
+    const bool braids = choice.model != nullptr;
+    const bool ovr = hpOvr && (braids || hpOvr != hpRec);
     auto* hp = ovr ? hpOvr : hpRec;
 
     WigInfo wig;
     const bool useWig = FindWig(a, wig);
-    if (!useWig && (!hp || !hp->GetModel() || !*hp->GetModel())) { why = "no hair head part"; return nullptr; }
-    const std::string model = useWig ? wig.model : std::string(hp->GetModel());
+    const char* requested = braids ? choice.model : (hp ? hp->GetModel() : nullptr);
+    if (!useWig && (!requested || !*requested)) { why = "no hair head part"; return nullptr; }
+    const std::string model = useWig ? wig.model : std::string(requested);
     const std::string tag = LayoutFromNif(model);
     if (tag.empty()) { why = "its hair '" + model + "' is not converted"; return nullptr; }
     if (tag.find(";bones=") != std::string::npos) { why = "wisp-bone hair (player only)"; return nullptr; }
@@ -3231,6 +3269,7 @@ std::unique_ptr<NpcSlot> AttachNpc(RE::Actor* a, std::string& why) {
     if (!root || !face) { why = "no 3D / face node yet"; return nullptr; }
 
     auto slot = std::make_unique<NpcSlot>();
+    slot->seranaBraids = braids && !useWig;
     slot->handle = a->GetHandle();
     slot->formID = a->GetFormID();
     slot->wet = Cfg().wetnessOn ? RestoreNpcWet(a->GetFormID()) : 0.0f;
@@ -3248,6 +3287,7 @@ std::unique_ptr<NpcSlot> AttachNpc(RE::Actor* a, std::string& why) {
         CollectShapes(face, 0, seen, shapes);
         for (auto* s : shapes) {
             if (s->GetTrishapeRuntimeData().vertexCount != want) continue;
+            if (braids && s->name != hp->formEditorID) continue;
             const std::string mat = OwnMaterial(s, nullptr);
             slot->inst = TryAttach(a, s, tag, model, true, why);
             if (!slot->inst) return nullptr;
@@ -3271,7 +3311,11 @@ std::unique_ptr<NpcSlot> AttachNpc(RE::Actor* a, std::string& why) {
         if (!swapObj->parent) { why = "its wig is not in the actor's 3D"; return nullptr; }
         if (swapObj->GetAppCulled()) { why = "its wig is hidden"; return nullptr; }
     } else if (ovr) {
-        FindReplacedHair(a, face, npc, hpRec, hpOvr, replaced);
+        if (braids && hsp::helmet::HoodHidesHair(a, Cfg())) {
+            why = "its hair is hidden (hood)";
+            return nullptr;
+        }
+        FindReplacedHair(a, face, npc, hpRec, hpOvr, replaced, braids);
         card = replaced.card;
 
         if (card && card->GetAppCulled() && !(Cfg().helmetHair && Cfg().helmetHairNPCs && hsp::helmet::HasOpenHeadgear(a, Cfg()))) {
@@ -3617,6 +3661,7 @@ void NpcFadeSetCard(NpcSlot& s, float shown) {
 }
 
 bool NpcCanFade(const NpcSlot& s, RE::Actor* a) {
+    if (s.seranaBraids) return false;
     if (NpcFadeSeconds() < 0.02f || !a) return false;
     if (!s.swapped || s.wig || !s.card || !s.inst || !s.inst->shape || s.inst->wispMode) return false;
     if (s.cardCulled0 || !s.gameHides || !s.hiddenPieces.empty() || !s.addedPieces.empty() || !s.keptPieces.empty()) return false;
@@ -3769,16 +3814,19 @@ void ScheduleNpcs(RE::PlayerCharacter* player) {
     struct Cand { RE::Actor* a; float d, key; bool prio, on, member, pinned, ovr; const char* why; };
     std::vector<Cand> cands;
     auto* pl = RE::ProcessLists::GetSingleton();
-    const bool anyOverride = c.enabled && hsp::npchair::Count() > 0;
+    const bool anyOverride = c.enabled && hsp::npchair::Active(c.seranaHair);
     if ((maxN > 0 || anyOverride) && pl) {
         for (auto& h : pl->highActorHandles) {
             auto ap = h.get();
             auto* a = ap.get();
             if (!a || a == player || !a->Get3D(false)) continue;
             auto* npc = a->GetActorBase();
-            auto* hpOvr = anyOverride ? hsp::npchair::For(npc) : nullptr;
+            const auto choice = hsp::npchair::For(npc, c.seranaHair);
+            if (choice.untouched) continue;
+            auto* hpOvr = choice.part;
             auto* hp = hpOvr ? hpOvr : (npc ? npc->GetCurrentHeadPartByType(RE::BGSHeadPart::HeadPartType::kHair) : nullptr);
-            const bool hairOk = hp && hp->GetModel() && *hp->GetModel() && !LayoutFromNif(hp->GetModel()).empty();
+            const auto* model = choice.model ? choice.model : (hp ? hp->GetModel() : nullptr);
+            const bool hairOk = model && *model && !LayoutFromNif(model).empty();
             const bool pinned = hpOvr && hairOk;
             if (!pinned && maxN <= 0) continue;
             if (!hairOk && !HasConvertedWig(a)) continue;
@@ -5392,6 +5440,7 @@ void OnMessage(SKSE::MessagingInterface::Message* m) {
         }
         break;
     case SKSE::MessagingInterface::kPreLoadGame:
+        g_playerHairStart = PlayerHairStart::loading;
         SyncNativeLocks(nullptr);
         DetachAll(false);
         DropNpcs(false);
@@ -5413,6 +5462,7 @@ void OnMessage(SKSE::MessagingInterface::Message* m) {
         g_headSerialSeen = hsp::helmet::PlayerHeadEquipSerial();
         g_restCache.clear();
         hsp::world::ForgetGameClock();
+        g_playerHairStart = PlayerHairStart::pending;
         break;
     case SKSE::MessagingInterface::kNewGame:
         g_loggedNone = false;
@@ -5422,6 +5472,7 @@ void OnMessage(SKSE::MessagingInterface::Message* m) {
         g_npcWetMem.clear();
         g_layersLastShown.clear();
         hsp::world::ForgetGameClock();
+        g_playerHairStart = PlayerHairStart::pending;
         break;
     default:
         break;
@@ -5767,7 +5818,7 @@ void hsp::report::SaveNow(const char* source) {
 }
 
 SKSEPluginInfo(
-    .Version = { 0, 13, 56, 0 },
+    .Version = { 0, 13, 57, 0 },
     .Name = "HairStrands",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,

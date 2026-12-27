@@ -4,6 +4,7 @@
 #include "pch.h"
 #include "npc_hair_override.h"
 #include "npc_hair_lines.h"
+#include "config.h"
 
 #include <algorithm>
 #include <cctype>
@@ -18,6 +19,12 @@
 namespace hsp::npchair {
 namespace {
 constexpr const char* kDir = "Data/SKSE/Plugins/HairStrands/NPC Hair";
+constexpr const char* kBraids = "HairStrands\\Serana\\DLC1FemaleSeranaHair.nif";
+constexpr const char* kOriginal = "Actors\\DLC01\\Character\\Hair\\DLC1FemaleSeranaHair.nif";
+RE::FormID g_serana = 0;
+RE::BGSHeadPart* g_braids = nullptr;
+RE::BGSHeadPart* g_line = nullptr;
+const char* g_model = nullptr;
 
 std::unordered_map<RE::FormID, RE::BGSHeadPart*> g_table;
 
@@ -59,6 +66,18 @@ namespace {
 void LoadFiles(const std::function<bool(const char* model)>& converted) {
     auto* dh = RE::TESDataHandler::GetSingleton();
     if (!dh) return;
+    auto* serana = dh->LookupForm<RE::TESNPC>(0x2B6C, "Dawnguard.esm");
+    if (serana) {
+        g_serana = serana->GetFormID();
+        g_braids = dh->LookupForm<RE::BGSHeadPart>(0xD95D, "Dawnguard.esm");
+        g_line = dh->LookupForm<RE::BGSHeadPart>(0xD95C, "Dawnguard.esm");
+        if (g_braids && g_line && converted) {
+            if (converted(kBraids)) g_model = kBraids;
+            else if (converted(kOriginal)) g_model = kOriginal;
+        }
+        spdlog::info("Serana hair: {:08X}, braids {}, model '{}'", g_serana, Cfg().seranaHair ? "on" : "off",
+                     g_model ? g_model : "unavailable, keeping her current hair");
+    }
     std::error_code ec;
     std::vector<std::filesystem::path> files;
     if (std::filesystem::is_directory(kDir, ec)) {
@@ -132,6 +151,9 @@ void LoadFiles(const std::function<bool(const char* model)>& converted) {
 
 void Load(const std::function<bool(const char* model)>& converted) {
     g_table.clear();
+    g_serana = 0;
+    g_braids = g_line = nullptr;
+    g_model = nullptr;
     try {
         LoadFiles(converted);
     } catch (const std::exception& e) {
@@ -141,12 +163,24 @@ void Load(const std::function<bool(const char* model)>& converted) {
     }
 }
 
-RE::BGSHeadPart* For(const RE::TESNPC* npc) {
-    if (!npc || g_table.empty()) return nullptr;
-    const auto it = g_table.find(npc->GetFormID());
-    return it != g_table.end() ? it->second : nullptr;
+Choice For(const RE::TESNPC* npc, bool enabled) {
+    if (!npc) return {};
+    const auto id = npc->GetFormID();
+    auto* explicitPart = [&]() -> RE::BGSHeadPart* {
+        if (g_table.empty()) return nullptr;
+        const auto it = g_table.find(id);
+        return it != g_table.end() ? it->second : nullptr;
+    }();
+
+    switch (Choose(g_serana && id == g_serana, enabled, g_model != nullptr, explicitPart != nullptr, explicitPart == g_braids)) {
+    case Selection::custom: return {explicitPart};
+    case Selection::braids: return {g_braids, g_model};
+    case Selection::untouched: return {nullptr, nullptr, true};
+    default: return {};
+    }
 }
 
-std::size_t Count() { return g_table.size(); }
+RE::BGSHeadPart* SeranaLine() { return g_line; }
+bool Active(bool enabled) { return !g_table.empty() || (enabled && g_model); }
 
 }

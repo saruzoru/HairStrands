@@ -34,6 +34,9 @@ public:
 private:
     struct Node { V3 lo, hi; uint32_t left = 0, right = 0, first = 0, count = 0; };
     uint32_t buildNode(std::vector<V3>& cent, uint32_t first, uint32_t count, int depth);
+    friend class TorsoShell;
+    void farthestRow(const V3& o, const float* cs, const float* sn, int rays, int sub,
+                     float tMin, float tMax, float* row) const;
     bool cast(const V3& o, const V3& d, float tMin, float tMax, bool wantFar, float& t) const;
     std::vector<TorsoTri> tris_;
     std::vector<Node> nodes_;

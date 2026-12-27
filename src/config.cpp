@@ -303,6 +303,7 @@ bool LoadConfig(Config& cfg) {
     F("fGuideWeight", p.guideWeight, 0.0f, 2.0f);
     F("fGuideWind", p.guideWind, 0.0f, 3.0f);
     B("bNPCs", cfg.npcs);
+    B("bSeranaHair", cfg.seranaHair);
     F("iMaxNPCs", cfg.npcMax, 0.0f, 16.0f);
     F("fNPCDistance", cfg.npcDistance, 100.0f, 8000.0f);
     F("iNPCFullRate", cfg.npcFullRate, 0.0f, 16.0f);
@@ -678,6 +679,8 @@ Sheet Write(const Config& c) {
     s.Head("[NPCs]");
     s.Note("NPCs near the camera get strand hair if there is a strand version of their hairstyle. The others keep their normal hair");
     s.Put("bNPCs", c.npcs);
+    s.Note("Serana wears her Dawnguard braids with her current face, even with NPC strands off. Set to 0 to keep her usual hair.");
+    s.Put("bSeranaHair", c.seranaHair);
     s.Note("how many at once (0 = only you)");
     s.Put("iMaxNPCs", int(std::lround(c.npcMax)));
     s.Note("up to which distance from the camera (units). People you talk to and scene partners: up to twice as far");

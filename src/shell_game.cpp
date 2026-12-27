@@ -30,6 +30,11 @@ constexpr int kSpine2 = 3;
 constexpr int kNeck = 4, kHead = 5;
 
 constexpr std::size_t kFrameBudget = 256 * 1024;
+constexpr std::size_t kPlayerBudget = 6 * kFrameBudget;
+constexpr auto kPlayerSlice = std::chrono::microseconds(850);
+constexpr auto kPlayerWatch = std::chrono::milliseconds(100);
+constexpr auto kPlayerDebounce = std::chrono::milliseconds(65);
+constexpr auto kHiddenDebounce = std::chrono::milliseconds(180);
 constexpr std::size_t kMaxGatherBytes = 64u << 20;
 constexpr std::size_t kMaxShapes = 96;
 
@@ -896,6 +901,7 @@ struct Actor {
     std::uint32_t salt = 0;
     Clock::time_point fpAt{}, nextWatch{};
     bool menuOpen = false;
+    bool shownChecked = false, fromHook = false;
     std::unique_ptr<Gather> gather;
     std::shared_ptr<Job> job;
     std::uint64_t jobFp = 0;
@@ -1008,6 +1014,11 @@ void BeginGather(Actor& a, RE::Actor* actor) {
         }
     }
     if (g->shapes.empty()) {
+        if (a.id == 0x14 && !a.retries) {
+            ++a.retries;
+            a.fpAt = Clock::now();
+            return;
+        }
         Fail(a, g->fp, std::format("none of the {} worn shapes can be used", g->listed));
         return;
     }
@@ -1022,10 +1033,14 @@ void BeginGather(Actor& a, RE::Actor* actor) {
 }
 
 enum class Slice { More, Done, Restart };
-Slice GatherSlice(Actor& a) {
+Slice GatherSlice(Actor& a, bool first) {
     Gather& g = *a.gather;
     const auto t0 = Clock::now();
-    std::size_t budget = kFrameBudget;
+    const auto frameStart = first ? g.started : t0;
+    const bool player = a.id == 0x14;
+    const std::size_t cap = player ? kPlayerBudget : kFrameBudget;
+    std::size_t budget = cap;
+    bool stepped = first;
     auto spend = [&](std::size_t n, bool copied = true) {
         if (copied) g.bytes += n;
         budget = budget > n ? budget - n : 0;
@@ -1046,6 +1061,8 @@ Slice GatherSlice(Actor& a) {
         return false;
     };
     while (budget > 0 && g.at < g.job->shapes.size() && g.at < g.shapes.size()) {
+        if (player && stepped && (g.bytes > kMaxGatherBytes || Clock::now() - frameStart >= kPlayerSlice)) break;
+        stepped = true;
         RE::BSGeometry* geo = g.shapes[g.at].get();
         ShapeCopy& sc = g.job->shapes[g.at];
         Live l;
@@ -1063,7 +1080,9 @@ Slice GatherSlice(Actor& a) {
                 continue;
             }
             if (g.vAt == 0) bl.bytes.reserve(std::size_t(bl.lay.count) * bl.lay.stride);
-            const std::uint32_t n = std::min<std::uint32_t>(bl.lay.count - g.vAt, std::uint32_t(std::max<std::size_t>(1, budget / bl.lay.stride)));
+            if (player && budget < bl.lay.stride) break;
+            const auto chunk = std::min(budget, kFrameBudget);
+            const std::uint32_t n = std::min<std::uint32_t>(bl.lay.count - g.vAt, std::uint32_t(std::max<std::size_t>(1, chunk / bl.lay.stride)));
             const std::size_t had = bl.bytes.size(), more = std::size_t(n) * bl.lay.stride;
             bl.bytes.resize(had + more);
             if (!SafeCopy(bl.bytes.data() + had, raw + std::size_t(g.vAt) * bl.lay.stride, more)) { drop("its vertex data ends before its last vertex"); continue; }
@@ -1076,7 +1095,7 @@ Slice GatherSlice(Actor& a) {
             if (g.pAt >= sc.parts.size()) { g.stage = sc.useLists ? 3 : 4; continue; }
             auto& part = sc.parts[g.pAt];
             const std::size_t need = std::size_t(part.indices) * 2;
-            if (need > budget && budget < kFrameBudget) break;
+            if (need > budget && budget < cap) break;
             const auto& pt = l.sp->partitions[part.index];
             const std::uint16_t* idx = pt.triList ? pt.triList : (pt.buffData ? pt.buffData->rawIndexData : nullptr);
             const bool same = idx && reinterpret_cast<std::uintptr_t>(idx) == part.idxSeen &&
@@ -1085,6 +1104,9 @@ Slice GatherSlice(Actor& a) {
                 if (changed()) return Slice::Restart;
                 continue;
             }
+
+            const std::size_t charge = need + std::size_t(pt.numBones) * 2 + (player ? std::size_t(part.strips) * 2 : 0);
+            if (player && charge > budget && budget < cap) break;
             bool read = true;
             if (part.strips) {
                 part.stripLen.resize(part.strips);
@@ -1103,7 +1125,7 @@ Slice GatherSlice(Actor& a) {
                 read = SafeCopy(part.palette.data(), pt.bones, std::size_t(pt.numBones) * 2);
             }
             if (!read) { drop("its triangle or bone list ends early"); continue; }
-            spend(need + std::size_t(pt.numBones) * 2);
+            spend(charge);
             ++g.pAt;
             continue;
         }
@@ -1112,6 +1134,7 @@ Slice GatherSlice(Actor& a) {
             const auto* bvd = l.sd->GetBoneDataBoneVertData(g.lAt);
             const std::uint16_t cnt = l.sd->GetBoneDataVerts(g.lAt);
             if (bvd && cnt) {
+                if (player && std::size_t(cnt) * sizeof(RE::NiSkinData::BoneVertData) > budget && budget < cap) break;
                 ShapeCopy::BoneList bl;
                 bl.bone = std::uint16_t(g.lAt);
                 bl.v.resize(cnt);
@@ -1128,10 +1151,10 @@ Slice GatherSlice(Actor& a) {
         g.bAt = g.vAt = g.pAt = g.lAt = 0;
         ++g.at;
     }
-    ++g.frames;
+    if (!first) ++g.frames;
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     g.ms += ms;
-    g.maxMs = std::max(g.maxMs, ms);
+    g.maxMs = std::max(g.maxMs, first ? g.ms : ms);
     return g.at >= g.job->shapes.size() ? Slice::Done : Slice::More;
 }
 
@@ -1214,7 +1237,41 @@ void FinishJob(Actor& a) {
     a.failFp = 0;
 }
 
+void CancelPending(Actor& a) {
+    if (!a.job) return;
+    auto obsolete = std::move(a.job);
+    a.jobFp = 0;
+    obsolete->abandoned.store(true, std::memory_order_release);
+    auto& q = Queue();
+    std::lock_guard lk(q.m);
+    auto it = std::find(q.q.begin(), q.q.end(), obsolete);
+    if (it != q.q.end()) q.q.erase(it);
+}
+
+void Observe(Actor& a, std::uint64_t fp, Clock::time_point now) {
+    if (fp == a.fpWant) return;
+    if (a.id == 0x14) {
+        CancelPending(a);
+        a.failFp = 0;
+    }
+    a.fpWant = fp;
+    a.fpAt = now;
+    a.retries = 0;
+    a.gather.reset();
+}
+
+bool HasCurrent(const Actor& a) {
+    return a.shell && (a.id != 0x14 || (!a.stale && a.shownChecked && a.shellFp == a.fpWant));
+}
+
 void NewRoot(Actor& a, RE::NiAVObject* root) {
+    if (a.id == 0x14) {
+        CancelPending(a);
+        a.shell.reset();
+        a.shellFp = a.failFp = a.fpWant = 0;
+        a.wornRim = false;
+        a.shownChecked = false;
+    }
     a.root.reset(root);
     for (int i = 0; i < 2; ++i) {
         const char* name = i ? "NPC L UpperArm [LUar]" : "NPC R UpperArm [RUar]";
@@ -1333,12 +1390,20 @@ bool Maintain(ActorPtr& ap, RE::Actor* actor, bool on, bool safe, bool shown, co
         ap->fpAt = now;
     }
     Actor& a = *ap;
-    if (a.job && a.job->done.load(std::memory_order_acquire)) FinishJob(a);
+    const bool player = a.id == 0x14;
+    const bool ready = a.job && a.job->done.load(std::memory_order_acquire);
+    if (!player && ready) FinishJob(a);
+    const auto debounce = !player || a.retries ? kDebounce : (shown ? kPlayerDebounce : kHiddenDebounce);
+    if (player) {
+        if (!shown) a.shownChecked = false;
+        else if (!a.shownChecked && a.bonesFound) a.nextWatch = {};
+        if (!safe) a.fromHook = true;
+    }
 
     auto* root = actor->Get3D(false);
     if (root != a.root.get()) a.stale = true;
 
-    if (!shown) {
+    if (!shown && !player) {
         if (!a.gather) return false;
         if (!safe) return true;
         a.gather.reset();
@@ -1347,11 +1412,15 @@ bool Maintain(ActorPtr& ap, RE::Actor* actor, bool on, bool safe, bool shown, co
 
     if (!safe) {
         const bool changed = a.fpWant != a.shellFp && a.fpWant != a.failFp;
-        return a.stale || a.gather || now >= a.nextWatch || now >= a.nextScan || (changed && !a.job && now - a.fpAt >= kDebounce);
+        if (!shown && !a.gather && !a.job) return false;
+        return (player && ready) || a.stale || a.gather || now >= a.nextWatch || (shown && now >= a.nextScan) ||
+               (changed && !a.job && now - a.fpAt >= debounce);
     }
 
+    const bool fromHook = a.fromHook;
+    a.fromHook = false;
     if (a.stale) {
-        if (root != a.root.get()) NewRoot(a, root);
+        if (player || root != a.root.get()) NewRoot(a, root);
         a.stale = false;
     }
     if (!root || !a.bonesFound) {
@@ -1359,7 +1428,8 @@ bool Maintain(ActorPtr& ap, RE::Actor* actor, bool on, bool safe, bool shown, co
         return false;
     }
 
-    const bool watch = now >= a.nextWatch;
+    const bool due = !a.job && !a.gather && a.fpWant != a.shellFp && a.fpWant != a.failFp && now - a.fpAt >= debounce;
+    const bool watch = now >= a.nextWatch || (player && (ready || due));
     if (watch || a.gather) {
         if (watch) {
             auto* ui = RE::UI::GetSingleton();
@@ -1367,37 +1437,38 @@ bool Maintain(ActorPtr& ap, RE::Actor* actor, bool on, bool safe, bool shown, co
             if (a.menuOpen && !menu) ++a.salt;
             a.menuOpen = menu;
         }
-        const std::uint64_t fp = Fingerprint(actor, a);
-        if (fp != a.fpWant) {
-            a.fpWant = fp;
-            a.fpAt = now;
-            a.retries = 0;
-            a.gather.reset();
-        }
+        Observe(a, Fingerprint(actor, a), now);
+        if (player) a.shownChecked = shown;
         if (watch) {
             const bool changed = a.fpWant != a.shellFp && a.fpWant != a.failFp;
-            a.nextWatch = now + (changed && !a.job ? kWatchSoon : kWatchEvery);
+            const auto interval = player ? (shown && !fromHook ? kPlayerWatch : kWatchEvery)
+                                         : (changed && !a.job ? kWatchSoon : kWatchEvery);
+            a.nextWatch = now + interval;
         }
     }
+    if (player && ready && a.job) FinishJob(a);
 
     const bool changed = a.fpWant != a.shellFp && a.fpWant != a.failFp;
     try {
+        const bool first = player && !a.gather && changed && !a.job && now - a.fpAt >= debounce;
+        if (first) BeginGather(a, actor);
         if (a.gather) {
-            const Slice r = GatherSlice(a);
-            if (r == Slice::Done) {
-                SubmitGather(a);
+            const Slice r = GatherSlice(a, first);
+            if (a.gather->bytes > kMaxGatherBytes && (player || r == Slice::More)) {
+                const auto fp = a.gather->fp;
+                a.gather.reset();
+                Fail(a, fp, "what is worn is too large to copy");
+            } else if (r == Slice::Done) {
+                if (player) Observe(a, Fingerprint(actor, a), now);
+                if (a.gather) SubmitGather(a);
             } else if (r == Slice::Restart) {
                 ++a.retries;
                 a.gather.reset();
                 a.fpAt = now;
                 spdlog::info("body shell: '{}' ({:08X}): a worn shape changed while it was read: read again (retry {} of {})", a.label, a.id,
                              a.retries, kMaxRetries);
-            } else if (a.gather->bytes > kMaxGatherBytes) {
-                const std::uint64_t fp = a.gather->fp;
-                a.gather.reset();
-                Fail(a, fp, "what is worn is too large to copy");
             }
-        } else if (changed && !a.job && now - a.fpAt >= kDebounce) {
+        } else if (!player && changed && !a.job && now - a.fpAt >= kDebounce) {
             BeginGather(a, actor);
         }
     } catch (...) {
@@ -1405,16 +1476,17 @@ bool Maintain(ActorPtr& ap, RE::Actor* actor, bool on, bool safe, bool shown, co
         a.gather.reset();
         Fail(a, fp, "reading what is worn threw an exception");
     }
-    MaintainGear(a, actor, true, now);
+    if (shown) MaintainGear(a, actor, true, now);
     return false;
 }
 
-std::shared_ptr<const hs::TorsoShell> Current(const Actor& a) { return a.shell; }
+std::shared_ptr<const hs::TorsoShell> Current(const Actor& a) { return HasCurrent(a) ? a.shell : nullptr; }
 
 const char* StateName(const Actor& a) {
-    if (a.gather) return a.shell ? "baked, gathering again" : "gathering";
-    if (a.job) return a.shell ? "baked, baking again" : "baking";
-    return a.shell ? "baked" : (a.failFp ? "none (unreadable)" : "none yet");
+    const bool current = HasCurrent(a);
+    if (a.gather) return current ? "baked, gathering again" : "gathering";
+    if (a.job) return current ? "baked, baking again" : "baking";
+    return current ? "baked" : (a.failFp ? "none (unreadable)" : "none yet");
 }
 
 bool FillPose(Actor& a, hs::M34* bones, hs::GearBox* gear, std::uint32_t& gearCount, hs::Capsule (&sleeves)[4], hs::shoulder::Follow& shoulders) {
@@ -1429,7 +1501,7 @@ bool FillPose(Actor& a, hs::M34* bones, hs::GearBox* gear, std::uint32_t& gearCo
     }
     if (!ok) return false;
 
-    if (a.shell) {
+    if (HasCurrent(a)) {
         unsigned n = 0;
         shoulders.wornRim = a.wornRim;
         hs::V3 live[2]{}, idle[2]{};

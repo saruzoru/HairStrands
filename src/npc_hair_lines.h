@@ -19,6 +19,14 @@ struct Line {
 };
 enum class Parse { Entry, Blank, Bad };
 
+enum class Selection { normal, custom, braids, untouched };
+
+constexpr Selection Choose(bool serana, bool enabled, bool available, bool custom, bool same) {
+    if (custom && (!serana || !same)) return Selection::custom;
+    if (!serana) return Selection::normal;
+    return enabled && available ? Selection::braids : Selection::untouched;
+}
+
 inline std::string_view Trim(std::string_view s) {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) s.remove_prefix(1);
     while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.remove_suffix(1);

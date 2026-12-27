@@ -806,6 +806,8 @@ struct Page {
         Quiet("Low, Normal and High on the page Hair set these together. If the game runs slowly, lower the number of NPCs first.");
 
         Heading("NPCs");
+        Check("Serana's Dawnguard braids", c.seranaHair, d.seranaHair,
+              "Keep her current face and give her the original braids. Works with NPC strands off. Turn off to keep her usual hair.");
         constexpr const char* kNpcs = "Strand hair on NPCs";
         Check(kNpcs, c.npcs, true, "If there is a strand version of their hairstyle.");
         {

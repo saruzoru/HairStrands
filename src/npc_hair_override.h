@@ -11,8 +11,14 @@
 namespace hsp::npchair {
 void Load(const std::function<bool(const char* model)>& converted);
 
-RE::BGSHeadPart* For(const RE::TESNPC* npc);
+struct Choice {
+    RE::BGSHeadPart* part = nullptr;
+    const char* model = nullptr;
+    bool untouched = false;
+};
 
-std::size_t Count();
+Choice For(const RE::TESNPC* npc, bool enabled);
+RE::BGSHeadPart* SeranaLine();
+bool Active(bool enabled);
 
 }

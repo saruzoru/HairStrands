@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <emmintrin.h>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -97,6 +99,62 @@ uint32_t TorsoBvh::buildNode(std::vector<V3>& cent, uint32_t first, uint32_t cou
     n.right = r;
     nodes_[idx] = n;
     return idx;
+}
+
+void TorsoBvh::farthestRow(const V3& o, const float* cs, const float* sn, int rays, int sub,
+                           float tMin, float tMax, float* row) const {
+    if (nodes_.empty()) return;
+    struct Entry { uint32_t node, mask; };
+    Entry stack[128];
+    const __m128 one = _mm_set1_ps(1.0f), limit = _mm_set1_ps(tMax);
+    for (int r = 0; r < rays;) {
+        bool packet = r + 4 <= rays;
+        for (int i = r; packet && i < r + 4; ++i)
+            packet = std::fabs(cs[i]) >= 1e-9f && std::fabs(sn[i]) >= 1e-9f;
+        if (!packet) {
+            float t;
+            if (farthest(o, {cs[r], sn[r], 0.0f}, tMin, tMax, t)) row[r / sub] = std::max(row[r / sub], t);
+            ++r;
+            continue;
+        }
+        const __m128 ix = _mm_div_ps(one, _mm_loadu_ps(cs + r));
+        const __m128 iy = _mm_div_ps(one, _mm_loadu_ps(sn + r));
+        alignas(16) float best[4] = {tMin, tMin, tMin, tMin};
+        int sp = 0;
+        stack[sp++] = {0, 15};
+        while (sp > 0) {
+            const Entry entry = stack[--sp];
+            const Node& n = nodes_[entry.node];
+            if (o.z < n.lo.z || o.z > n.hi.z) continue;
+            const __m128 ax = _mm_mul_ps(_mm_set1_ps(n.lo.x - o.x), ix);
+            const __m128 bx = _mm_mul_ps(_mm_set1_ps(n.hi.x - o.x), ix);
+            const __m128 ay = _mm_mul_ps(_mm_set1_ps(n.lo.y - o.y), iy);
+            const __m128 by = _mm_mul_ps(_mm_set1_ps(n.hi.y - o.y), iy);
+            const __m128 lo = _mm_max_ps(_mm_load_ps(best), _mm_max_ps(_mm_min_ps(ax, bx), _mm_min_ps(ay, by)));
+            const __m128 hi = _mm_min_ps(limit, _mm_min_ps(_mm_max_ps(ax, bx), _mm_max_ps(ay, by)));
+            const uint32_t mask = entry.mask & uint32_t(_mm_movemask_ps(_mm_cmple_ps(lo, hi)));
+            if (!mask) continue;
+            if (n.count) {
+                for (uint32_t bits = mask; bits; bits &= bits - 1) {
+                    const int lane = std::countr_zero(bits);
+                    const V3 dir{cs[r + lane], sn[r + lane], 0.0f};
+                    float b = best[lane];
+                    for (uint32_t i = n.first; i < n.first + n.count; ++i) {
+                        float t;
+                        if (hitTri(o, dir, tris_[i], t) && t > b && t <= tMax) b = t;
+                    }
+                    best[lane] = b;
+                }
+            } else if (sp + 2 <= 128) {
+                stack[sp++] = {n.left, mask};
+                stack[sp++] = {n.right, mask};
+            }
+        }
+        for (int k = 0; k < 4; ++k) {
+            if (best[k] > tMin) row[(r + k) / sub] = std::max(row[(r + k) / sub], best[k]);
+        }
+        r += 4;
+    }
 }
 
 bool TorsoBvh::cast(const V3& o, const V3& d, float tMin, float tMax, bool wantFar, float& t) const {
@@ -224,9 +282,12 @@ void TorsoShell::bakeLid(const std::vector<TorsoTri>& tris, float hLo, TorsoShel
         const float dx = p.x - o.x, dy = p.y - o.y;
         const float kr = std::sqrt(dx * dx + dy * dy) * lidInvDr_ + 0.5f;
         if (!(kr >= 1.0f) || kr >= float(lidNr_)) return;
-        int i = int((std::atan2(dy, dx) + kPi) * azScale_ + 0.5f);
-        i %= nAz_;
-        if (i < 0) i += nAz_;
+
+        const float u = (torso_detail::fastAtan2(dy, dx) + kPi) * azScale_;
+        int i = int(u + 0.5f);
+        if (std::fabs(u - float(i)) >= 0.5f - 0.0005f * azScale_)
+            i = int((std::atan2(dy, dx) + kPi) * azScale_ + 0.5f);
+        if (i == nAz_) i = 0;
         float& c = top[size_t(i) * size_t(lidNr_) + size_t(int(kr))];
         if (p.z > c) c = p.z;
         ++samples;
@@ -736,13 +797,8 @@ bool TorsoShell::build(const TorsoShellInput& in, const TorsoShellOptions& optIn
                     const float h = hBase_ + (float(j) + (float(a) + 0.5f) / float(sub)) * dh_;
                     const V3 o = axisAt(h);
                     float* row = &cell[size_t(j) * size_t(nAz_)];
-                    for (int i = 0; i < nAz_; ++i)
-                        for (int b = 0; b < sub; ++b) {
-                            float t;
-                            const V3 d{cs[size_t(i) * sub + b], sn[size_t(i) * sub + b], 0.0f};
-                            if (bvh.farthest(o, d, opt.minRadius, opt.maxRadius, t)) row[i] = std::max(row[i], t);
-                            ++info.rays;
-                        }
+                    bvh.farthestRow(o, cs.data(), sn.data(), int(cs.size()), sub, opt.minRadius, opt.maxRadius, row);
+                    info.rays += uint32_t(cs.size());
                 }
             bakeLid(bvh.tris(), zb[3] - opt.lidBelow, info);
         }

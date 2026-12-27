@@ -114,6 +114,7 @@ struct Config {
     hs::HangParams hang;
 
     bool npcs = true;
+    bool seranaHair = true;
     float npcMax = 6.0f;
     float npcDistance = 1000.0f;
     float npcFullRate = 3.0f;
