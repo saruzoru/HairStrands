@@ -217,6 +217,8 @@ struct Capsule {
     V3 a, b;
     float r = 0;
     uint8_t flags = 0;
+    uint8_t part = 0;
+    uint32_t owner = 0;
 };
 
 struct Plane {
@@ -234,6 +236,7 @@ struct WriteGuard {
 };
 
 struct HangPose;
+struct PartnerHair;
 struct FrameInput {
     V3 wind{};
     const std::vector<Capsule>* colliders = nullptr;
@@ -246,6 +249,7 @@ struct FrameInput {
     float cameraDist = 0.0f;
     bool tailBundle = false;
     const HangPose* tiePose = nullptr;
+    std::shared_ptr<const PartnerHair> partnerHair;
 };
 
 struct TangentOut {
@@ -533,6 +537,14 @@ public:
     void writeRestRevealed(float* dyn) const;
 
     size_t shortFillRows(uint32_t strand, size_t rows) const;
+    float crownWeight(size_t strand, size_t row) const {
+        if (strand >= crownFade_.size() || crownFade_[strand] <= 0.0f || row >= layout_.points) return 0.0f;
+        const size_t i = strand * layout_.points + row;
+        return i < crownMask_.size() ? float(crownMask_[i]) * (headFixK_ / 255.0f) * crownFade_[strand] : 0.0f;
+    }
+    float crownWidth(size_t strand, size_t row) const {
+        return 0.30f * crownWeight(strand, row);
+    }
 
     bool pointDrawn(uint32_t strand, uint32_t point, bool earRule = true) const;
 
@@ -793,6 +805,8 @@ private:
     float lastSdfMargin_ = 0.3f;
 
     std::vector<V3> headFix_;
+    std::vector<uint8_t> crownMask_;
+    std::vector<float> crownFade_;
     const HeadSDF* headFixFor_ = nullptr;
     float headFixK_ = 1.0f;
     uint32_t headFixStrands_ = 0, headFixPoints_ = 0;

@@ -93,6 +93,37 @@ inline M34 lerpPose(const M34& a, const M34& b, float f) {
 
 inline V3 lerpV(const V3& a, const V3& b, float f) { return !(f < 1.0f) ? b : a + (b - a) * f; }
 
+inline const Capsule* priorCapsule(const Capsule& now, const Capsule* from, size_t count, size_t hint) {
+    auto matches = [&](const Capsule& old) {
+        if (old.owner != now.owner || old.part != now.part || old.flags != now.flags) return false;
+        const V3 a = old.a - now.a, b = old.b - now.b;
+        return dot(a, a) < 900.0f && dot(b, b) < 900.0f && old.r > 0.0f && std::isfinite(old.r);
+    };
+    if (hint < count && matches(from[hint])) return from + hint;
+    if (now.part)
+        for (size_t i = 0; i < count; ++i)
+            if (matches(from[i])) return from + i;
+    return nullptr;
+}
+
+inline bool contactPoseMoved(const std::vector<Capsule>& from, const std::vector<Capsule>* now) {
+    auto tracked = [](const Capsule& cap) { return cap.part && (cap.flags & (kColHand | kColExternal)); };
+    size_t oldCount = 0, newCount = 0;
+    for (const auto& cap : from) oldCount += tracked(cap);
+    if (now) {
+        for (size_t i = 0; i < now->size(); ++i) {
+            const Capsule& cap = (*now)[i];
+            if (!tracked(cap)) continue;
+            ++newCount;
+            const Capsule* old = priorCapsule(cap, from.data(), from.size(), i);
+            if (!old || std::fabs(old->r - cap.r) > 0.01f) return true;
+            const V3 a = old->a - cap.a, b = old->b - cap.b;
+            if (dot(a, a) > 0.0004f || dot(b, b) > 0.0004f) return true;
+        }
+    }
+    return oldCount != newCount;
+}
+
 inline Capsule lerpCapsule(const Capsule& a, const Capsule& b, float f) {
     if (!(f < 1.0f)) return b;
     Capsule c = b;

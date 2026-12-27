@@ -14,6 +14,9 @@
 #include <vector>
 
 namespace hs {
+std::shared_ptr<const PartnerHair> CapturePartnerHair(const StrandSim& sim, const M34& solvedHead,
+    const M34& head, std::shared_ptr<const PartnerHair> next = {});
+
 struct HangParams {
     float length = 0.0f;
     float lengthEase = 1.5f;
@@ -114,6 +117,7 @@ struct HangInit {
 };
 
 struct HangStats {
+    float partnerPush = 0.0f;
     bool highTie = false;
     bool rigidTie = false;
     bool tailBundle = false;

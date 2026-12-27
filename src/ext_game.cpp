@@ -340,6 +340,7 @@ struct Part {
     double msStep = 0, msUv = 0, msWrite = 0, msMain = 0, upKB = 0;
     std::uint32_t runs = 0, presents = 0, frames = 0, shownFrames = 0, fullUploads = 0, uvBuilds = 0;
     float maxPush = 0.0f;
+    float partnerPush = 0.0f;
     std::uint32_t helmThroughMax = 0;
 
     float segMax = 0.0f, segLong = 0.0f, chainSegMax = 0.0f;
@@ -1355,6 +1356,8 @@ static bool PartMaintain(Part& s, RE::Actor* actor, const hs::StrandSim& sim, co
                          hp.x, hp.y, hp.z, s.group->shellAct ? hsp::shell::StateName(*s.group->shellAct) : "off", s.st.shellId, s.st.shellLookups, s.st.shellNs,
                          s.st.shellDeep, s.st.shellEase * 100.0f, s.jobPose.gearCount, s.segMax, s.segLong, s.chainSegMax, s.segCut,
                          s.chainCut, s.st.easeStarts >= s.easeSeen ? s.st.easeStarts - s.easeSeen : s.st.easeStarts);
+            if (s.partnerPush > 0.0f)
+                spdlog::info("'{}': hair length: peak push from nearby hair {:.3f} units", s.name, s.partnerPush);
 
             if (sim.hasHelmetShell())
                 spdlog::info("'{}': hair length under headgear: {} of {} drawn ribbons start under the helmet shell, the shell holds {} drawn "
@@ -1370,6 +1373,7 @@ static bool PartMaintain(Part& s, RE::Actor* actor, const hs::StrandSim& sim, co
         s.msStep = s.msUv = s.msWrite = s.msMain = s.upKB = 0;
         s.runs = s.presents = s.frames = s.shownFrames = s.fullUploads = s.uvBuilds = 0;
         s.maxPush = 0.0f;
+        s.partnerPush = 0.0f;
         s.helmThroughMax = 0;
         s.segMax = s.segLong = s.chainSegMax = 0.0f;
         s.segCut = s.chainCut = 0;
@@ -1532,6 +1536,7 @@ static void PartRun(Part& s, const hs::StrandSim& sim, const std::vector<hs::M34
     s.anyShown = s.hang.anythingShown();
     s.st = s.hang.stats();
     s.maxPush = std::max(s.maxPush, s.st.maxPush);
+    s.partnerPush = std::max(s.partnerPush, s.st.partnerPush);
     s.helmThroughMax = std::max(s.helmThroughMax, s.st.helmThrough);
     s.segMax = std::max(s.segMax, s.st.segMax);
     s.segLong = std::max(s.segLong, s.st.segLong);

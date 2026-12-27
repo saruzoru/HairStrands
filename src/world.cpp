@@ -283,8 +283,8 @@ void AppendExternalFace(RE::Actor* actor, BodyCache& cache, const Config& cfg, s
     const float sc = cfg.colliderScale * SafeBoneScale(h);
     const float rFace = (female ? 4.7f : 5.0f) * sc;
     const float rFront = (female ? 2.8f : 3.1f) * sc;
-    if (rFace > 0.0f) out.push_back({WorldPoint(h, {0.0f, 4.4f, 4.6f}), WorldPoint(h, {0.0f, 5.2f, -0.5f}), rFace, hs::kColExternal});
-    if (rFront > 0.0f) out.push_back({WorldPoint(h, {0.0f, 7.6f, 1.4f}), WorldPoint(h, {0.0f, 6.8f, -2.2f}), rFront, hs::kColExternal});
+    if (rFace > 0.0f) out.push_back({WorldPoint(h, {0.0f, 4.4f, 4.6f}), WorldPoint(h, {0.0f, 5.2f, -0.5f}), rFace, hs::kColExternal, 96, actor->GetFormID()});
+    if (rFront > 0.0f) out.push_back({WorldPoint(h, {0.0f, 7.6f, 1.4f}), WorldPoint(h, {0.0f, 6.8f, -2.2f}), rFront, hs::kColExternal, 97, actor->GetFormID()});
 }
 
 void AppendPlayerExternalFace(RE::Actor* player, const Config& cfg, std::vector<hs::Capsule>& out) {
@@ -307,6 +307,9 @@ void GatherBody(RE::Actor* actor, BodyCache& cache, float pad, const Config& cfg
     const float scale = cfg.colliderScale;
     const std::uint8_t baseFlag = external ? hs::kColExternal : 0;
 
+    static_assert(std::size(kSpheres) < 32 && std::size(kCapsules) <= 32);
+    const std::uint32_t owner = actor->GetFormID();
+
     for (const auto& d : kSpheres) {
         if (d.femaleOnly && !female) continue;
         auto* b = bone(d.bone);
@@ -315,7 +318,7 @@ void GatherBody(RE::Actor* actor, BodyCache& cache, float pad, const Config& cfg
         if (r <= 0.0f) continue;
         const hs::V3 c = WorldPoint(b, d.local);
         const std::uint8_t fl = baseFlag | ((!external && d.ownHead) ? hs::kColOwnHead : 0);
-        out.push_back({c, c, r, fl});
+        out.push_back({c, c, r, fl, std::uint8_t(1 + (&d - kSpheres)), owner});
     }
     if (external) AppendExternalFace(actor, cache, cfg, out);
     for (const auto& d : kCapsules) {
@@ -326,7 +329,7 @@ void GatherBody(RE::Actor* actor, BodyCache& cache, float pad, const Config& cfg
         const float r = (female ? d.rFemale : d.rMale) * scale * bScale + (d.torso ? pad : 0.0f);
         if (r <= 0.0f) continue;
         const std::uint8_t fl = baseFlag | (d.hand ? hs::kColHand : 0);
-        out.push_back({WorldPoint(a, d.localA), WorldPoint(b, d.localB), r, fl});
+        out.push_back({WorldPoint(a, d.localA), WorldPoint(b, d.localB), r, fl, std::uint8_t(32 + (&d - kCapsules)), owner});
     }
 
     struct HandNames {
@@ -373,6 +376,7 @@ void GatherBody(RE::Actor* actor, BodyCache& cache, float pad, const Config& cfg
     };
     const std::uint8_t handFlag = baseFlag | hs::kColHand;
     for (const auto& hd : kHands) {
+        const auto palm = std::uint8_t(&hd == kHands ? 64 : 80);
         auto* bH = bone(hd.hand);
         if (!bH) continue;
         if (!handNearHair(WorldPoint(bH, {}))) continue;
@@ -382,10 +386,10 @@ void GatherBody(RE::Actor* actor, BodyCache& cache, float pad, const Config& cfg
         auto* f01 = bone(hd.f0[1]);
         if (!f10 || !f40 || !f01) {
             if (auto* f21 = bone(hd.f2[1])) {
-                out.push_back({WorldPoint(bH, {}), WorldPoint(f21, {}), (female ? 1.85f : 2.15f) * hsScale, handFlag});
+                out.push_back({WorldPoint(bH, {}), WorldPoint(f21, {}), (female ? 1.85f : 2.15f) * hsScale, handFlag, std::uint8_t(palm + 9), owner});
             } else {
                 const hs::V3 c = WorldPoint(bH, {});
-                out.push_back({c, c, (female ? 2.0f : 2.3f) * hsScale, handFlag});
+                out.push_back({c, c, (female ? 2.0f : 2.3f) * hsScale, handFlag, std::uint8_t(palm + 10), owner});
             }
             continue;
         }
@@ -393,10 +397,10 @@ void GatherBody(RE::Actor* actor, BodyCache& cache, float pad, const Config& cfg
         const hs::V3 p10 = WorldPoint(f10, {});
         const hs::V3 p40 = WorldPoint(f40, {});
         const hs::V3 p01 = WorldPoint(f01, {});
-        out.push_back({pH, p10, (female ? 1.65f : 1.95f) * hsScale, handFlag});
-        out.push_back({pH, p40, (female ? 1.60f : 1.90f) * hsScale, handFlag});
-        out.push_back({pH, p01, (female ? 1.55f : 1.85f) * hsScale, handFlag});
-        out.push_back({p10, p40, (female ? 1.50f : 1.80f) * hsScale, handFlag});
+        out.push_back({pH, p10, (female ? 1.65f : 1.95f) * hsScale, handFlag, std::uint8_t(palm + 0), owner});
+        out.push_back({pH, p40, (female ? 1.60f : 1.90f) * hsScale, handFlag, std::uint8_t(palm + 1), owner});
+        out.push_back({pH, p01, (female ? 1.55f : 1.85f) * hsScale, handFlag, std::uint8_t(palm + 2), owner});
+        out.push_back({p10, p40, (female ? 1.50f : 1.80f) * hsScale, handFlag, std::uint8_t(palm + 3), owner});
 
         const char* const* fPtrs[5] = {hd.f0, hd.f1, hd.f2, hd.f3, hd.f4};
         static constexpr float kExt[5] = {1.4f, 1.4f, 1.4f, 1.2f, 1.1f};
@@ -412,7 +416,7 @@ void GatherBody(RE::Actor* actor, BodyCache& cache, float pad, const Config& cfg
             const float dl = hs::len(d);
             const hs::V3 tip = dl > 1e-4f ? p2 + d * (kExt[fi] * SafeBoneScale(b2) / dl) : p2;
             const float r = (female ? kRF[fi] : kRM[fi]) * scale * SafeBoneScale(b2);
-            out.push_back({p1, tip, r, handFlag});
+            out.push_back({p1, tip, r, handFlag, std::uint8_t(palm + 4 + fi), owner});
         }
     }
 }

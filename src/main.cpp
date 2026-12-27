@@ -29,7 +29,7 @@
 #include <thread>
 
 namespace {
-constexpr const char* kVersion = "0.13.54";
+constexpr const char* kVersion = "0.13.55";
 
 using hsp::Cfg;
 
@@ -2615,6 +2615,8 @@ hs::V3 ReadWind(RE::PlayerCharacter* player) {
 }
 
 struct NpcSlot {
+    hs::M34 solvedHead;
+    std::uint32_t solvedHeadFrame = 0;
     RE::ObjectRefHandle handle;
     RE::FormID formID = 0;
     std::string label;
@@ -4123,6 +4125,34 @@ void GatherNearbyBodies(RE::PlayerCharacter* player) {
     }
 }
 
+std::shared_ptr<const hs::PartnerHair> PartnerHairFor(const Instance& in) {
+    hs::V3 lo, hi;
+    if (!in.ext || g_npcs.empty() || !Cfg().collisionsOn || !Cfg().npcCollisions || g_fallbackRaceMenu ||
+        !hsp::ext::Bounds(*in.ext, lo, hi)) return {};
+    const hs::V3 centre = (lo + hi) * 0.5f;
+    const NpcSlot* nearHair[2]{};
+    float rank[2] = {1e25f, 1e25f};
+    for (const auto& sp : g_npcs) {
+        const auto& s = *sp;
+        if (!s.solvedHeadFrame || g_frame - s.solvedHeadFrame > 8 || s.selfHidden || !s.headNode ||
+            !s.inst || s.inst->wispMode || (!s.onScreen && !s.priority)) continue;
+        hs::V3 a, b;
+        if (!s.inst->sim.bounds(a, b) || a.x > hi.x + 4 || b.x < lo.x - 4 ||
+            a.y > hi.y + 4 || b.y < lo.y - 4 || a.z > hi.z + 4 || b.z < lo.z - 4) continue;
+        const hs::V3 delta = (a + b) * 0.5f - centre;
+        const float score = hs::dot(delta, delta);
+        if (!(score < rank[1]) || !NpcAlive(s) || s.inst->shape->GetAppCulled()) continue;
+        const int k = score < rank[0] ? 0 : 1;
+        if (!k) { nearHair[1] = nearHair[0]; rank[1] = rank[0]; }
+        nearHair[k] = &s;
+        rank[k] = score;
+    }
+    std::shared_ptr<const hs::PartnerHair> result;
+    for (const auto* s : nearHair)
+        if (s) result = hs::CapturePartnerHair(s->inst->sim, s->solvedHead, ToM34(s->headNode->world), result);
+    return result;
+}
+
 void NoteDrawnStats(Instance& in, const float* dyn) {
     if ((g_frame & 15u) == 0) {
         const hs::StretchStats ss = in.sim.drawnStretch(dyn, in.mats, (g_frame >> 4) & 7u, 8);
@@ -4358,6 +4388,10 @@ void StepNpcs(float dt, const hs::V3& wind, RE::PlayerCharacter* player) {
         fi.cameraDist = cam.GetDistance(HeadPoint(a, s.headNode.get()));
         s.stride = NpcStride(s, fullRate, fi.cameraDist);
         const float stepDt = g_frozen ? FrozenDt(in.sim) : s.accDt;
+        if (s.headNode) {
+            s.solvedHead = ToM34(s.headNode->world);
+            s.solvedHeadFrame = g_frame;
+        }
         if (!g_frozen) s.accDt = 0;
         if (c.async) {
             in.jobMats = in.mats;
@@ -4763,6 +4797,7 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
             }
         }
         fin.tailBundle = in.rigid && in.ext && hsp::ext::RigidTie(*in.ext);
+        if (in.ext) fin.partnerHair = PartnerHairFor(in);
         if (in.actorID == 0x14) CheckSkinBones(in);
         ApplyAlphaCutoff(in);
         ReleaseRigidGrave();
@@ -5732,7 +5767,7 @@ void hsp::report::SaveNow(const char* source) {
 }
 
 SKSEPluginInfo(
-    .Version = { 0, 13, 54, 0 },
+    .Version = { 0, 13, 55, 0 },
     .Name = "HairStrands",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,

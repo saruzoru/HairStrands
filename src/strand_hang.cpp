@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstring>
 #include <execution>
+#include <limits>
 #include <numeric>
 #include <emmintrin.h>
 #include <unordered_map>
@@ -27,7 +28,9 @@ constexpr uint32_t kMaxNodes = 16;
 constexpr uint32_t kMaxQ = 64;
 constexpr uint32_t kMaxOver = 4;
 constexpr uint32_t kMaxCtl = kMaxOver + kMaxNodes;
-constexpr size_t kMaxCols = 64;
+constexpr size_t kMaxCols = 128;
+constexpr size_t kChainCols = 64;
+static_assert(kChainCols <= std::numeric_limits<uint64_t>::digits && kChainCols <= kMaxCols);
 constexpr float kChainRatio = 1.12f;
 constexpr float kDrawRatio = 1.04f;
 
@@ -786,6 +789,112 @@ inline V3 stillMove(const V3& by, V3& was, uint8_t& n, bool jumps, float most) {
     return by * a;
 }
 
+struct PartnerHair {
+    static constexpr int W = 16, H = 30;
+    struct Cell { float mass = 0.0f, radius = 0.0f; };
+    Cell vox[W * W * H];
+    M34 from, to;
+    std::shared_ptr<const PartnerHair> next;
+
+    static V3 radial(const V3& p) {
+        return {p.x, p.y - 1.84f, std::max(p.z - 4.96f, 0.0f)};
+    }
+    template<class F> static void visit(const V3& p, F f) {
+        const V3 u = p * 0.5f + V3{7.5f, 6.58f, 21.0f};
+        if (!(u.x >= 0 && u.x < W - 1 && u.y >= 0 && u.y < W - 1 && u.z >= 0 && u.z < H - 1)) return;
+        const int x = int(u.x), y = int(u.y), z = int(u.z);
+        const float a = u.x - float(x), b = u.y - float(y), c = u.z - float(z);
+        for (int k = 0; k < 2; ++k) {
+            const float wz = k ? c : 1.0f - c;
+            for (int j = 0; j < 2; ++j) {
+                const float wyz = wz * (j ? b : 1.0f - b);
+                const int i = ((z + k) * W + y + j) * W + x;
+                f(i, wyz * (1.0f - a));
+                f(i + 1, wyz * a);
+            }
+        }
+    }
+    V3 push(const V3& p) const {
+        float w = 0.0f, r = 0.0f;
+        visit(p, [&](int i, float a) {
+            w += vox[i].mass * a;
+            r += vox[i].radius * a;
+        });
+        if (!(w > 0.12f)) return {};
+        const V3 n = radial(p);
+        const float d = len(n);
+        if (!(d > 1.0f)) return {};
+        const float gap = r / w + 1.04f - d;
+        if (!(gap > 0.0f)) return {};
+        const float strength = smooth01((w - 0.12f) * 0.72f);
+        return n * (std::min(gap, 1.65f) * strength / d);
+    }
+};
+
+std::shared_ptr<const PartnerHair> CapturePartnerHair(const StrandSim& sim, const M34& solvedHead, const M34& head,
+                                                      std::shared_ptr<const PartnerHair> next) {
+    V3 lo, hi;
+    M34 inverse;
+    const Layout& L = sim.layout();
+    const uint32_t S = L.strands, P = L.points;
+    if (!S || P < 2 || P > 64 || !sim.bounds(lo, hi) || !finiteM(solvedHead) || !finiteM(head) ||
+        !invertAffine(solvedHead, inverse) || len(trans(solvedHead) - trans(head)) > 24.0f ||
+        !(linScale(head) > 0.05f && linScale(head) < 5.0f)) return next;
+    auto field = std::make_shared<PartnerHair>();
+    field->from = solvedHead;
+    field->to = head;
+    const uint32_t count = std::min(S, 384u);
+    uint32_t added = 0;
+    for (uint32_t k = 0; k < count; ++k) {
+        const uint32_t s = uint32_t((uint64_t(k) * S + S / 2) / count);
+        V3 row[64];
+        sim.drawnCentresWorld(s, 0, P - 1, row);
+        for (uint32_t j = 0; j < P; ++j) {
+            if (!sim.pointDrawn(s, j) || !finite(row[j])) continue;
+            const V3 p = inverse.point(row[j]);
+            const float radius = len(PartnerHair::radial(p));
+            if (!(radius > 1.0f && radius < 22.0f)) continue;
+            PartnerHair::visit(p, [&](int i, float a) {
+                field->vox[i].mass += a;
+                field->vox[i].radius += a * radius;
+            });
+            ++added;
+        }
+    }
+    if (!added) return next;
+    field->next = std::move(next);
+    return field;
+}
+
+struct PartnerFrame {
+    std::shared_ptr<const PartnerHair> first;
+    M34 toHead[2], toWorld[2];
+    int count = 0;
+    void at(const std::shared_ptr<const PartnerHair>& fields, float t) {
+        first = fields;
+        count = 0;
+        for (auto* f = first.get(); f && count < 2; f = f->next.get()) {
+            toWorld[count] = lerpPose(f->from, f->to, t);
+            if (!invertAffine(toWorld[count], toHead[count])) break;
+            ++count;
+        }
+    }
+    V3 push(const V3& p) const {
+        const auto* f = first.get();
+        V3 d;
+        int hits = 0;
+        for (int i = 0; i < count; ++i, f = f->next.get()) {
+            const V3 v = f->push(toHead[i].point(p));
+            if (!(dot(v, v) > 0.0f)) continue;
+            d += lin(toWorld[i], v);
+            ++hits;
+        }
+        const float l2 = dot(d, d);
+        if (!(l2 > 0.0f)) return {};
+        return d * std::min(hits > 1 ? 0.5f : 1.0f, 1.65f / std::sqrt(l2));
+    }
+};
+
 struct Hang::Impl {
     struct Rib {
         int32_t parent = -1;
@@ -820,6 +929,7 @@ struct Hang::Impl {
         float ww1 = 0.0f, wPart0 = 1e30f, wPartK = 0.0f;
         float lay = 0.0f;
         float wPh = 0.0f, wF = 1.0f;
+        float crown[kMaxOver]{};
         float over[kMaxOver] = {0, 0, 0, 0};
         V3 side0{}, own{};
         float L = 0.0f, Ltot = 0.0f;
@@ -843,9 +953,12 @@ struct Hang::Impl {
         bool asleep = false;
         V3 sleepRoot{};
         uint32_t m0 = 0, m1 = 0;
+        uint32_t bodyMask = 0;
         uint8_t sleeveMask = 0;
         bool shClose = false;
         float maxPush = 0.0f;
+        float handTime = 0.0f;
+        float partnerPush = 0.0f;
         bool capped = false;
         bool touched = false;
         bool ease = false;
@@ -878,6 +991,7 @@ struct Hang::Impl {
         float cosMax = -1.0f, sinMax = 0.0f;
         float fric = 0.0f, wetStick = 0.0f, cohK = 0.0f, stretch = 0.03f, maxStep = 15.0f;
         const Col* cols = nullptr;
+        PartnerFrame partner;
         size_t nCols = 0, nSleeves = 0;
         const std::vector<Plane>* planes = nullptr;
         float margin = 0.3f;
@@ -995,7 +1109,7 @@ struct Hang::Impl {
     std::vector<V3> xq;
     std::vector<V3> stAt, stBy;
     std::vector<uint8_t> stN;
-    enum : uint8_t { hitWorn = 1, hitMoving = 2 };
+    enum : uint8_t { hitWorn = 1, hitMoving = 2, hitHand = 4 };
     std::vector<uint8_t> stHit;
     float stillT = 0.0f;
     std::vector<uint32_t> chainOrder;
@@ -1027,6 +1141,7 @@ struct Hang::Impl {
     size_t nSleeves = 0;
     Col colsNow[kMaxCols];
     Col cols[kMaxCols];
+    PartnerFrame evPartner;
     M34 evHead{};
     M34 evHeadIn{};
     bool evGuard = false;
@@ -1067,12 +1182,13 @@ struct Hang::Impl {
     bool evEasing = false;
     M34 evCarry{};
     bool evReplay = false;
+    float evHandDt = 0.0f;
     mutable std::vector<V3> rLast;
     mutable std::vector<uint8_t> rHasLast;
     M34 evBody{};
     float evHold = 0.0f;
     float evArm = 0.0f;
-    V3 colAt[2 * kMaxCols]{};
+    Capsule colAt[kMaxCols]{};
     size_t armN = 0, colN = 0;
     mutable std::vector<V3> rPush;
     mutable std::vector<uint8_t> rPushed;
@@ -2397,7 +2513,7 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
     }
 
     const float pad = 1.5f + len(C.root - C.rootPrev) * q.invN;
-    const Col* near[kMaxCols];
+    const Col* near[kChainCols];
     size_t nn = 0;
     const Box* nearB[kMaxGearBoxes];
     uint8_t nearBi[kMaxGearBoxes];
@@ -2413,12 +2529,32 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
             const V3 e = vmax(vmax(lo - q.helm->c, q.helm->c - hi), V3{});
             helmOn = dot(e, e) <= q.helm->r2;
         }
+        C.bodyMask = 0;
         C.sleeveMask = 0;
+        bool crowded = false;
+        auto reachesNode = [&](const Col& col) {
+            const float radius = col.reach + pad;
+            for (uint32_t k = 0; k < N; ++k) {
+                const V3 d = X[k] - col.mid;
+                if (dot(d, d) <= radius * radius) return true;
+            }
+            return false;
+        };
         for (size_t i = 0; i < q.nCols; ++i) {
             const Col& col = q.cols[i];
             if (col.lo.x > hi.x || col.hi.x < lo.x || col.lo.y > hi.y || col.hi.y < lo.y || col.lo.z > hi.z || col.hi.z < lo.z) continue;
             if (i < q.nSleeves) C.sleeveMask |= uint8_t(1u << i);
-            near[nn++] = &col;
+            else if (i < 32 && ownBody(col)) C.bodyMask |= 1u << i;
+
+            if (nn == kChainCols && !crowded) {
+                crowded = true;
+                size_t kept = 0;
+                for (size_t j = 0; j < nn; ++j)
+                    if (reachesNode(*near[j])) near[kept++] = near[j];
+                nn = kept;
+            }
+            if (nn >= kChainCols) break;
+            if (!crowded || reachesNode(col)) near[nn++] = &col;
         }
         for (uint32_t i = 0; i < q.nGear; ++i) {
             const Box& bx = q.gear[i];
@@ -2674,6 +2810,16 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
     V3 hitN[kMaxNodes];
     bool chainHandHit = false;
     uint8_t handMask[kMaxNodes]{};
+    constexpr float handRelease = 0.16f;
+    C.handTime = q.carry ? std::max(0.0f, C.handTime - q.h) : 0.0f;
+    auto markContact = [&](uint32_t k, uint8_t flags) {
+        chainHandHit = true;
+        handMask[k] = 1;
+        if (flags & kColHand) {
+            sHit[k] |= hitHand;
+            if (q.carry) C.handTime = handRelease;
+        }
+    };
     float pushMax = 0.0f;
     auto collide = [&](bool mids) {
         for (uint32_t k = 1; k < N; ++k) {
@@ -2687,7 +2833,7 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
                 const bool hit = isHand ? pushOutSide(X[k], col, col.R + C.clear, Xp[k], dep, nv)
                                         : pushOut(X[k], col, col.R + C.clear, dep, nv);
                 if (!hit) continue;
-                if (isHand) { chainHandHit = true; handMask[k] = 1; }
+                if (isHand) markContact(k, col.cap.flags);
                 if (col.moving) sHit[k] |= hitMoving;
                 if (ownBody(col)) q.offSlope(was, X[k], nv, dep);
                 if (dep > pen[k]) { pen[k] = dep; hitN[k] = nv; }
@@ -2727,9 +2873,8 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
                                         : pushOut(mp, col, col.R + C.clear, dep, nv);
                 if (!hit) continue;
                 if (isHand) {
-                    chainHandHit = true;
-                    handMask[k] = 1;
-                    if (k > 1) handMask[k - 1] = 1;
+                    markContact(k, col.cap.flags);
+                    if (k > 1) markContact(k - 1, col.cap.flags);
                 }
                 if (col.moving) {
                     sHit[k] |= hitMoving;
@@ -2750,6 +2895,7 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
         }
     };
     for (uint32_t k = 0; k < N; ++k) { pen[k] = 0.0f; hitN[k] = V3{}; }
+    V3 hairMove[kMaxNodes];
     for (int it = 0; it < q.iters; ++it) {
         for (uint32_t k = 1; k < N; ++k) {
             const V3 dv = X[k] - X[k - 1];
@@ -2800,6 +2946,21 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
                     }
                 }
             }
+
+        if (q.partner.count) {
+            const float gain = std::min(0.75f, 90.0f * q.h / float(q.iters));
+            V3 prevMid;
+            for (uint32_t k = 1; k < N; ++k) {
+                const V3 mid = k + 1 < N ? q.partner.push((X[k] + X[k + 1]) * 0.5f) : V3{};
+                const V3 point = q.partner.push(X[k]);
+                const V3 by = (point * 0.70f + (mid + prevMid) * 0.25f) * (gain * smooth01(C.L * gK[k] / 4.0f));
+                prevMid = mid;
+                if (HS[k] == 1 || !(dot(by, by) > 1e-10f)) continue;
+                X[k] += by;
+                hairMove[k] += by;
+                C.partnerPush = std::max(C.partnerPush, len(by));
+            }
+        }
         if (any || q.planes || q.headSdf || shell || nb || helmOn || q.guard) {
             collide(it + 1 == q.iters);
 
@@ -2856,7 +3017,7 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
                 const bool hitCol = isHand ? pushOutSide(X[k], col, col.R + C.clear, Xp[k], dep, nv)
                                            : pushOut(X[k], col, col.R + C.clear, dep, nv);
                 if (hitCol) {
-                    if (isHand) { chainHandHit = true; handMask[k] = 1; }
+                    if (isHand) markContact(k, col.cap.flags);
                     if (col.moving) sHit[k] |= hitMoving;
                     if (ownBody(col)) q.offSlope(was, X[k], nv, dep);
                     hit = true;
@@ -2889,7 +3050,7 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
                     const bool hitCol = isHand ? pushOutSide(X[k], col, col.R + C.clear, Xp[k], dep, nv)
                                                : pushOut(X[k], col, col.R + C.clear, dep, nv);
                     if (hitCol) {
-                        if (isHand) { chainHandHit = true; handMask[k] = 1; }
+                        if (isHand) markContact(k, col.cap.flags);
                         if (col.moving) sHit[k] |= hitMoving;
                         if (ownBody(col)) q.offSlope(was, X[k], nv, dep);
                         if (dep > pen[k]) { pen[k] = dep; hitN[k] = nv; }
@@ -2929,6 +3090,32 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
                 const float rl = len(rel);
                 if (rl > cap && rl > 1e-6f) Xp[k] = X[k] - Cd[k] - rel * (cap / rl);
             }
+        }
+    }
+
+    if (q.partner.count && C.partnerPush > 0.0f) {
+        for (uint32_t k = 1; k < N; ++k) {
+            const float amount = len(hairMove[k]);
+            if (!(amount > 1e-5f)) continue;
+            const V3 normal = hairMove[k] * (1.0f / amount);
+            const float dv = dot(X[k] - Xp[k] - Cd[k] - vPre[k], normal);
+            if (dv > 0.0f) Xp[k] += normal * std::min(dv, amount);
+        }
+    }
+
+    if (C.handTime > 0.0f && dot(q.kick, q.kick) == 0.0f && q.flow < 0.05f) {
+        const float strength = smooth01(C.handTime / handRelease);
+        const float quiet = 30.0f * q.h;
+        const float retain = std::exp(-10.0f * q.h);
+        for (uint32_t k = 1; k < N; ++k) {
+            if (handMask[k]) continue;
+            const V3 rel = X[k] - Xp[k] - Cd[k];
+            const float speed2 = dot(rel, rel);
+            if (!(speed2 > quiet * quiet)) continue;
+            const float speed = std::sqrt(speed2);
+            const float limit = std::max(55.0f * q.h, len(vPre[k]));
+            const float reduced = quiet + (std::min(speed, limit) - quiet) * retain;
+            Xp[k] += rel * (strength * (speed - reduced) / speed);
         }
     }
     C.shClose = shClose;
@@ -3270,6 +3457,54 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store) const {
         }
     }
 
+    const float recent = std::max(ch[R.c0].handTime, ch[R.c1].handTime);
+    const bool followHand = fin && evHandDt > 0.0f && rHasLast[r];
+    if (followHand && store) {
+        const float* arc = &arcQ[size_t(r) * Q];
+        const V3* was = &rLast[size_t(r) * Q];
+        const float fade = smooth01(recent / 0.1f);
+        const float retain = 0.027f / (0.027f + evHandDt);
+        const float limit = 0.4f + evHandDt * 114.0f;
+        for (uint32_t i = nO; i < Q; ++i) {
+            const float along = arc[i] - arc[nO - 1];
+            if (!(along > 3.0f)) continue;
+            const V3 from = evCarry.point(was[i]);
+            const V3 prev = from + (evBody.point(was[i]) - from) * smooth01(along / 14.0f);
+            const V3 by = prev - out[i];
+            const float speed = len(by);
+            if (!(speed > 0.003f) || !finite(by)) continue;
+            const uint8_t* controls = &tabC[(size_t(r) * Q + i) * 4];
+            const auto held = [&](uint32_t idx) {
+                const uint32_t m = std::min(idx > nO - 1 ? idx - nO + 1 : 0u, N - 1);
+                return (stHit[size_t(R.c0) * N + m] | stHit[size_t(R.c1) * N + m]) & hitHand;
+            };
+            if (held(controls[1]) || held(controls[2])) continue;
+            const float damp = std::max(retain * fade, 1.0f - limit / speed);
+            out[i] += by * (damp * smooth01((along - 3.0f) / 10.0f));
+        }
+    }
+
+    if (evPartner.count && fin) {
+        const float* arc = &arcQ[size_t(r) * Q];
+        const V3 skull = evHead.point({0.0f, 1.84f, 4.96f});
+        const float scale = std::max(0.01f, linScale(evHead));
+        V3 prev;
+        V3 here = nO < Q ? evPartner.push(out[nO]) : V3{};
+        for (uint32_t i = nO; i < Q; ++i) {
+            const V3 next = i + 1 < Q ? evPartner.push(out[i + 1]) : V3{};
+            V3 by = here * 0.48f + (prev + next) * 0.10f;
+            prev = here;
+            here = next;
+            if (!(dot(by, by) > 1e-10f)) continue;
+
+            const V3 n = out[i] - skull;
+            const float d2 = dot(n, n), inward = dot(n, by);
+            if (inward < 0.0f && d2 > 1e-6f)
+                by -= n * ((inward / d2) * (1.0f - smooth01((std::sqrt(d2) / scale - 7.4f) * 0.65f)));
+            out[i] += by * smooth01((arc[i] - arc[nO - 1]) * 0.25f);
+        }
+    }
+
     if (evGuard && fin) {
         const float gSide = ch[R.c0].gSide;
         const float gWeight = guardWindWeight(evGuardAirX, gSide);
@@ -3287,6 +3522,30 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store) const {
         }
     }
     if (fin && !helm) roundCorners(out, Q, rOK[r] & 8 ? &ancPrev[r] : nullptr);
+
+    if (fin && !helm && !evShRib && colN) {
+        uint32_t mask = ch[R.c0].bodyMask | ch[R.c1].bodyMask;
+        for (; mask; mask &= mask - 1) {
+            const uint32_t j = std::countr_zero(mask);
+            if (j >= colN) break;
+            const Col& col = colsNow[j];
+            if (!ownBody(col)) continue;
+            const float radius = col.cap.r - 0.22f;
+            if (!(radius > 0.0f)) continue;
+            const float bound2 = col.reach * col.reach;
+            for (uint32_t i = nO + 1; i < Q; ++i) {
+                const V3 off = out[i] - col.mid;
+                if (dot(off, off) >= bound2) continue;
+                const float t = clamp01(dot(out[i] - col.cap.a, col.ab) * col.invL2);
+                const V3 v = out[i] - (col.cap.a + col.ab * t);
+                const float d2 = dot(v, v);
+                if (d2 >= radius * radius) continue;
+                const float d = std::sqrt(d2);
+                const float over = radius - d;
+                out[i] += v * (over * smooth01(over * 2.0f) / std::max(d, 0.35f * radius));
+            }
+        }
+    }
 
     V3* last = &rLast[size_t(r) * Q];
     const bool limit = evEase > 0.0f && rHasLast[r] && ((evEasing && (ch[R.c0].ease || ch[R.c1].ease)) || rHasLast[r] == 3);
@@ -3348,7 +3607,7 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store) const {
             rCut[r] = uint8_t(std::min<uint32_t>(cut, 255u));
         }
     };
-    if (!store && (limit || (evHold > 0.0f && rPushed[r] && rHasLast[r]))) {
+    if (!store && (followHand || limit || (evHold > 0.0f && rPushed[r] && rHasLast[r]))) {
         if (fin) {
             for (uint32_t i = nO; i < Q; ++i) out[i] = last[i];
             hard(false);
@@ -4011,7 +4270,7 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
         const uint8_t* mainSides = (p.helmet && sim.hasHelmetShell() && ms.size() == size_t(sim.layout().strands) * mainP) ? ms.data() : nullptr;
 
         auto one = [&](uint32_t r) {
-            const Impl::Rib& R = d.rib[r];
+            Impl::Rib& R = d.rib[r];
             if (R.parent < 0) return;
             V3* A = &d.anc[size_t(r) * kMaxOver];
 
@@ -4019,7 +4278,10 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
             const bool before = jp >= 0 && jp < int(sim.layout().points);
             V3 pts[kMaxOver + 1];
             sim.drawnCentresWorld(uint32_t(R.parent), before ? uint32_t(jp) : uint32_t(R.ja), R.jb, pts);
-            for (uint32_t i = 0; i < R.nO; ++i) A[i] = pts[i + (before ? 1 : 0)];
+            for (uint32_t i = 0; i < R.nO; ++i) {
+                A[i] = pts[i + (before ? 1 : 0)];
+                R.crown[i] = sim.crownWidth(size_t(R.parent), R.rev ? R.ja - i : R.ja + i);
+            }
             bool fin = true;
             for (uint32_t i = 0; i < R.nO; ++i) fin = fin && finite(A[i]);
             uint8_t f = fin ? 1 : 0;
@@ -4198,6 +4460,8 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
                 C.dir = unitOr(was + (nd - was) * aDir, nd);
             }
             C.maxPush = 0.0f;
+            if (fresh || teleport || C.asleep) C.handTime = 0.0f;
+            C.partnerPush = 0.0f;
         }
     }
 
@@ -4277,19 +4541,18 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
     }
 
     d.evArm = d.nSleeves == d.armN ? 0.0f : 1e9f;
+    const Capsule* earlier[kMaxCols]{};
     for (size_t i = 0; i < nCols; ++i) {
         Col& col = d.colsNow[i];
+        const Capsule* old = carryOk && !fresh && !teleport ? priorCapsule(col.cap, d.colAt, d.colN, i) : nullptr;
         float travel = 0.0f;
-        for (int e = 0; e < 2; ++e) {
-            const V3 at = e ? col.cap.b : col.cap.a;
-            V3& prior = d.colAt[2 * i + e];
-            if (carryOk && i < d.colN) travel = std::max(travel, len(at - dTorso.point(prior)));
-            prior = at;
+        if (old) {
+            travel = std::max(len(col.cap.a - dTorso.point(old->a)), len(col.cap.b - dTorso.point(old->b)));
+            if (col.cap.part && (col.cap.flags & (kColHand | kColExternal))) earlier[i] = old;
         }
-        col.moving = i >= d.colN || travel > kStillMove * dtAll;
+        col.moving = !old || travel > kStillMove * dtAll;
         if (i < d.nSleeves) d.evArm = std::max(d.evArm, travel);
     }
-    d.colN = nCols;
     d.armN = d.nSleeves;
 
     uint32_t ng = 0;
@@ -4607,11 +4870,15 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
         q.maxStep = std::max(p.maxSpeed, 1.0f) * hh;
     };
 
+    const float hairTime = d.fixedNow ? sim.stepPlan().f : 1.0f;
+    const bool partnerChanged = bool(in.partnerHair) || d.evPartner.count;
+    d.evPartner.at(in.partnerHair, hairTime);
+
     const bool paramsMoved = !d.pPrevSet || p.weight != d.pPrev.weight || p.damping != d.pPrev.damping || p.stiffness != d.pPrev.stiffness ||
                              p.maxBend != d.pPrev.maxBend || p.friction != d.pPrev.friction || p.cohesion != d.pPrev.cohesion ||
                              p.iterations != d.pPrev.iterations || p.colliderMargin != d.pPrev.colliderMargin || p.stretch != d.pPrev.stretch ||
                              p.layerGap != d.pPrev.layerGap || p.shellMargin != d.pPrev.shellMargin;
-    const bool wakeAll = !p.sleep || fresh || teleport || tablesMoved || paramsMoved || wl > 0.5f || dot(kick, kick) > 0.0f ||
+    const bool wakeAll = partnerChanged || !p.sleep || fresh || teleport || tablesMoved || paramsMoved || wl > 0.5f || dot(kick, kick) > 0.0f ||
                          sig != d.colSig || waterZ != d.waterPrev || std::fabs(wetGlobal - d.wetPrev) > 0.02f || d.shEase < 1.0f;
     uint32_t nAsleep = 0;
     for (Impl::Chain& C : d.ch) {
@@ -4707,6 +4974,7 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
         const bool gBlend = ng && n > 1 && gearSame;
         for (int sub = 0; sub < n; ++sub) {
             q.rootA = float(sub + 1) / float(n);
+            if (in.partnerHair) q.partner.at(in.partnerHair, q.rootA * hairTime);
             q.helmBack = carryOk ? 1.0f - q.rootA : 0.0f;
             const float back = backOk ? 1.0f - q.rootA : 0.0f;
             if (shBlend) {
@@ -4735,7 +5003,12 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
             }
             for (size_t i = 0; i < nCols; ++i) {
                 Col col = d.colsNow[i];
-                if (back > 0.0f && !(col.cap.flags & kColExternal)) {
+                if (back > 0.0f && earlier[i]) {
+                    col.cap = lerpCapsule(*earlier[i], col.cap, q.rootA);
+                    col.R = col.cap.r + margin;
+                    col.grow = col.R + maxClear;
+                    col.finish();
+                } else if (back > 0.0f && !(col.cap.flags & kColExternal)) {
                     const M34& B = (col.cap.flags & kColOwnHead) ? backHead : backTorso;
                     col.cap.a += (B.point(col.cap.a) - col.cap.a) * back;
                     col.cap.b += (B.point(col.cap.b) - col.cap.b) * back;
@@ -4795,6 +5068,8 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
         d.time += double(dtc);
     }
 
+    for (size_t i = 0; i < nCols; ++i) d.colAt[i] = d.colsNow[i].cap;
+    d.colN = nCols;
     float stir = 0.0f;
     for (int e = 0; e < 3; ++e) {
         const V3 q = trans(d.headPrev) + unitOr(V3{d.headPrev.m[0][e], d.headPrev.m[1][e], d.headPrev.m[2][e]}, V3{}) * 8.0f;
@@ -4867,6 +5142,47 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
         d.stats.chainCut = cut;
         d.stats.chainSegMax = worst;
     }
+
+    const bool handDraw = !capeNow && running && carryOk && !d.helm && !tablesMoved && !easing &&
+        dtAll > 0.0f && dtAll < 0.065f && q.flow < 0.05f && dot(q.kick, q.kick) == 0.0f &&
+        std::any_of(d.ch.begin(), d.ch.end(), [](const Impl::Chain& c) { return c.handTime > 0.0f; });
+    d.evHandDt = handDraw ? dtAll : 0.0f;
+    if (handDraw) {
+        const float mix = 0.042f / (0.042f + dtAll);
+        for (uint32_t c = 0; c < G; ++c) {
+            const Impl::Chain& chain = d.ch[c];
+            const size_t b = size_t(c) * N;
+            const float amount = mix * smooth01(chain.handTime / 0.12f);
+            d.drawnNodes[b] = d.x[b];
+            for (uint32_t k = 1; k < N; ++k) {
+                const size_t i = b + k;
+                const V3 here = d.x[i];
+                const V3 was = d.drawHistory ? d.drawnNodes[i] : d.stAt[i];
+                d.drawnNodes[i] = here;
+                if (!(amount > 1e-4f)) continue;
+                const V3 head = dHead.point(was);
+                const float travel = chain.L * d.gK[k];
+                const V3 before = head + (dTorso.point(was) - head) * smooth01(travel / 12.0f);
+                V3 delta = (before - here) * (amount * smooth01(travel / 4.0f));
+                const float dist = len(delta);
+                if (!(dist > 0.001f)) continue;
+                float f = std::min(1.0f, 2.6f / dist);
+                for (size_t j = 0; j < nCols && f > 0.0001f; ++j) {
+                    const auto& col = d.colsNow[j];
+                    const V3 mid = here - col.mid;
+                    const float radius = col.reach + dist * f;
+                    if (dot(mid, mid) > radius * radius) continue;
+                    const float a = clamp01(dot(here - col.cap.a, col.ab) * col.invL2);
+                    const V3 axis = here - (col.cap.a + col.ab * a);
+                    const float into = -dot(axis, delta);
+                    if (!(into > 1e-6f)) continue;
+                    const float gap = len(axis);
+                    f = std::min(f, gap * std::max(0.0f, gap - col.R - chain.clear) / into);
+                }
+                if (f > 0.0f && finite(delta)) d.drawnNodes[i] += delta * f;
+            }
+        }
+    }
     std::copy(d.x.begin(), d.x.end(), d.stAt.begin());
 
     if (capeNow && running && carryOk && !d.helm && !tablesMoved && !easing && dtAll < 0.060f) {
@@ -4900,7 +5216,7 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
         }
         d.drawHistory = true;
     } else {
-        d.drawHistory = false;
+        d.drawHistory = handDraw;
     }
 
     float fade = 1.0f;
@@ -4973,6 +5289,9 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
     for (const Impl::Chain& C : d.ch) { bad += C.bad; mp = std::max(mp, C.maxPush); }
     d.stats.nonFinite = bad;
     d.stats.maxPush = mp;
+    d.stats.partnerPush = 0.0f;
+    if (in.partnerHair)
+        for (const Impl::Chain& C : d.ch) d.stats.partnerPush = std::max(d.stats.partnerPush, C.partnerPush);
     d.stats.asleep = nAsleep;
     d.stats.shellId = shId;
     d.stats.shellEase = sh ? d.shEase : 0.0f;
@@ -5185,6 +5504,9 @@ void Hang::write(const HangPose& poseNow, const layers::ShapeOut& out) {
 
             haveEye = viewOn && tanOn && out.tan.ownSide;
             if (viewOn) viewRibbon(Q, C, H, &boneRel, &boneInv, &okBone, 0, camRel, faceK, minHalfK, haveEye ? eyeDir : nullptr);
+
+            for (uint32_t i = 0; i < R.nO; ++i) H[i] *= 1.0f + R.crown[i];
+            if (R.nO > 0 && R.nO < Q) H[R.nO] *= 1.0f + 0.35f * R.crown[R.nO - 1];
             if (wf < 1.0f) for (uint32_t i = 0; i < Q; ++i) H[i] *= wf;
             d.rShown[r] = 1;
         } else {
