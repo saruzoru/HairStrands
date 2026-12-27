@@ -1169,6 +1169,9 @@ struct Hang::Impl {
     bool evShRib = false;
     CapeLift lift;
     shoulder::Follow shoulders{};
+    V3 neckOrigin{}, neckAxis{};
+    float rimTravel[2]{}, rimWidth = 1.0f;
+    mutable std::vector<uint8_t> rimLoad;
     float pushWorn(const TorsoShell::Frame& fr, V3& p, float need, float slack,
                    V3& n, uint8_t& hint, bool& close, bool* ledge = nullptr, float* height = nullptr, float up = 0.0f) const {
         if (!shoulders.on) return shell->push(fr, p, need, slack, n, hint, close, ledge, height, up);
@@ -2200,6 +2203,7 @@ bool Hang::init(const HangInit& in, const HangParams& p, std::string& why) {
     d.arcQ.assign(size_t(K) * Q, 0.0f);
     d.rLast.assign(size_t(K) * Q, V3{});
     d.rHasLast.assign(K, 0);
+    d.rimLoad.assign(size_t(K) * Q, 0);
     d.rPush.assign(size_t(K) * Q, V3{});
     d.rPushed.assign(K, 0);
     d.rSeg.assign(K, 0.0f);
@@ -3724,11 +3728,12 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store) const {
     float slk[kMaxQ];
     V3 pre[kMaxQ];
     for (uint32_t i = 0; i < Q; ++i) { slk[i] = evShSlack; pre[i] = out[i]; }
+    bool guardRim = false;
+    const Box* bx[kMaxGearBoxes];
+    uint32_t nb = 0;
     if (evShRib && fin) {
         const bool doShell = shell && (ch[R.c0].shClose || ch[R.c1].shClose || (lean && (ch[R.wc0].shClose || ch[R.wc1].shClose)));
-        const Box* bx[kMaxGearBoxes];
         uint8_t bi[kMaxGearBoxes];
-        uint32_t nb = 0;
         if (nGear) {
             static_assert(kMaxGearBoxes == 8);
             uint64_t touch = 0;
@@ -3749,6 +3754,7 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store) const {
             }
         }
         hAfter = nb != 0;
+        guardRim = doShell && shFrame.pads && shoulders.wornRim;
         if (doShell || nb) {
             uint8_t hint = shHint[size_t(R.c0) * N + 1];
             V3 nv;
@@ -4019,6 +4025,106 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store) const {
             if (more > 0.0f) smooth(strength(more));
         }
     }
+
+    uint8_t* load = store ? &rimLoad[size_t(r) * Q] : nullptr;
+    if (load) std::fill_n(load, Q, uint8_t(0));
+    auto clearRim = [&]() {
+        const float scale = shFrame.s;
+        const V3 axis = neckAxis * (1.0f / scale);
+        const float* width = &halfW[size_t(r) * Q];
+        const float* arc = &arcQ[size_t(r) * Q];
+        uint8_t hint = shHint[size_t(R.c0) * N + 1];
+        const float fade = 1.0f - smooth01(evShSlack / scale);
+        auto band = [&](V3 p) {
+            const V3 v = p - neckOrigin;
+            const float h = dot(v, axis);
+            return smooth01(std::min((h + 14.0f) * 0.20f, (7.0f - h) * 0.33f));
+        };
+        auto touchesHelmet = [&](const V3& p) {
+            if (!hm) return false;
+            HelmetShell::Q q;
+            return helmAsk(*hm, hm->in.point(p), q) && !q.open;
+        };
+        float before = band(out[nO - 1]);
+        for (uint32_t i = nO; i < Q; ++i) {
+            const float after = band(out[i]);
+            const float extent = std::max(before, after);
+            before = after;
+            if (extent <= 0 || touchesHelmet(out[i])) continue;
+            const bool free = i > nO && !touchesHelmet(out[i - 1]);
+            const float across = shoulders.on ? dot(out[i] - shoulders.center, shoulders.across) : 0.0f;
+            const float travel = rimTravel[across < 0] * smooth01((std::fabs(across) - 4.0f) * 0.16f);
+            const float extra = std::min(0.62f * scale, 0.34f * scale + std::max(width[i - 1], width[i]) * rThin[r] * rimWidth) + travel * scale;
+            auto check = [&](float f) {
+                V3 p = out[i - 1] + (out[i] - out[i - 1]) * f;
+                const float w = band(p) * fade;
+                if (!(w > 0.0f)) return false;
+                const V3 start = pre[i - 1] + (pre[i] - pre[i - 1]) * f;
+                const V3 taken = p - start;
+                V3 normal;
+                bool close;
+                const float slack = hm ? evShSlack : slk[i - 1] + (slk[i] - slk[i - 1]) * f;
+                float d = pushWorn(shFrame, p, evShNeed + extra * w, slack, normal, hint, close, nullptr, nullptr, kWornUp);
+
+                if (travel > 0.05f && (f == 1.0f || f == 0.5f)) {
+                    V3 fixed = start + taken, n;
+                    bool nearFixed;
+                    const float blend = smooth01((travel - 0.05f) * 4.0f);
+                    const float dep = shell->push(shFrame, fixed, evShNeed + 0.46f * scale * w, slack, n, hint, nearFixed, nullptr, nullptr, kWornUp);
+                    close |= nearFixed;
+                    if (dep * blend > d && (d <= 0.0f || dot(n, normal) > 0.0f)) {
+                        d = dep * blend;
+                        normal = n;
+                    }
+                }
+                if (!(d > 0)) return close;
+                auto room = [&](uint32_t j) {
+                    return kWornJoin * (arc[j] - arc[nO - 1]) - dot(out[j] - pre[j], normal);
+                };
+                const float available = f < 1.0f ? std::min(room(i), room(i - 1)) : room(i);
+                float shift = w * std::min({hm ? d : wornMove(d, normal, taken), (hm ? 0.86f : 1.1f) * scale, available});
+                if (hm && !free && f < 1.0f) shift = std::min(shift / f, 0.86f * scale);
+                if (hm && shift > 0.0f && (touchesHelmet(out[i] + normal * shift) ||
+                    (free && f < 1.0f && touchesHelmet(out[i - 1] + normal * shift)))) return true;
+
+                for (uint32_t b = 0; b < nb && shift > 0.0f; ++b) {
+                    auto avoid = [&](const V3& point) {
+                        const Box& gearBox = *bx[b];
+                        const float nearBy = boxIn(gearBox, point, evShNeed + shift);
+                        if (nearBy <= 0.0f) return;
+                        if (boxIn(gearBox, point + normal * shift, evShNeed) > boxIn(gearBox, point, evShNeed))
+                            shift = std::max(0.0f, shift - nearBy);
+                    };
+                    avoid(out[i]);
+                    if (f < 1.0f) {
+                        if (free) avoid(out[i - 1]);
+                        avoid(start + taken);
+                    }
+                }
+                if (shift > 0) {
+                    const V3 delta = normal * shift;
+                    if (free && f < 1.0f) out[i - 1] += delta;
+                    out[i] += delta;
+                    bend = std::max(bend, shift);
+                    if (load) {
+                        const uint8_t strength = uint8_t(255.0f * smooth01(shift * 5.0f / scale));
+                        load[i] = std::max(load[i], strength);
+                        if (free && f < 1.0f) load[i - 1] = std::max(load[i - 1], strength);
+                    }
+                }
+                return true;
+            };
+            const bool close = check(1.0f);
+            if (!free && !hm) continue;
+            const V3 span = out[i] - out[i - 1];
+            if (dot(span, span) < 1.44f * scale * scale) continue;
+            if (check(0.5f) || close || hm) {
+                check(0.25f);
+                check(0.75f);
+            }
+        }
+    };
+    if (guardRim && !hm) clearRim();
     if (fin && store) {
         if (limit && !gearOnly) limitTravel();
         if (bend > 0.0f || rPushed[r]) {
@@ -4086,6 +4192,12 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store) const {
                 ++hMoved;
             }
         }
+    }
+    if (guardRim && hm && !held) {
+        hard(false);
+        clearRim();
+        if (store && rPushed[r])
+            for (uint32_t i = nO; i < Q; ++i) rPush[size_t(r) * Q + i] = out[i] - pre[i];
     }
     if (fin && store) {
         hard(true);
@@ -4258,6 +4370,13 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
     if (!sh) d.shFrame.ov = nullptr;
     d.shell = sh;
     d.shoulders = pose.shoulders;
+    if (sh && pose.shoulders.wornRim) {
+        d.neckOrigin = trans(pose.shellBones[4]);
+        d.neckAxis = unitOr(d.neckOrigin - trans(pose.shellBones[3]), V3{0, 0, 1});
+        d.rimWidth = std::isfinite(pose.widthScale) ? std::max(0.0f, pose.widthScale) : 0.0f;
+        for (int side = 0; side < 2; ++side)
+            d.rimTravel[side] = pose.shoulders.on ? std::clamp(0.36f * (len(pose.shoulders.move[side]) / d.shFrame.s - 0.42f), 0.0f, 0.80f) : 0.0f;
+    }
     const bool capeNow = d.shFrame.ov != nullptr;
     const uint32_t capeMove = capeNow ? d.shFrame.ov->moveSerial() : 0;
     const bool capeMoved = capeNow && d.capeOn && capeMove != d.capeMove;
@@ -5673,6 +5792,10 @@ V3 Hang::chainNode(uint32_t c, uint32_t j) const {
 }
 float Hang::fallWeight(uint32_t mainStrand) const { return mainStrand < d_->fall.size() ? d_->fall[mainStrand] : 0.0f; }
 uint8_t Hang::growState(uint32_t mainStrand) const { return mainStrand < d_->grow.size() ? d_->grow[mainStrand] : uint8_t(kGrowNotDrawn); }
+const uint8_t* Hang::ribbonContact(uint32_t k) const {
+    const auto& d = *d_;
+    return d.ok && d.stepped && k < d.K && d.Q && d.rHasLast[k] ? &d.rimLoad[size_t(k) * d.Q] : nullptr;
+}
 bool Hang::ribbonDrawn(uint32_t k) const {
     return d_->ok && d_->stepped && k < d_->rib.size() && k < d_->rWf.size() && d_->rib[k].parent >= 0 && (d_->rOK[k] & 1) && d_->rWf[k] > 0.5f;
 }

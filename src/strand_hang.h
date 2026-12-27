@@ -204,6 +204,7 @@ public:
     const HangStats& stats() const;
 
     V3 ribbonPoint(uint32_t k, uint32_t j) const;
+    const uint8_t* ribbonContact(uint32_t k) const;
     V3 chainNode(uint32_t c, uint32_t j) const;
     float fallWeight(uint32_t mainStrand) const;
 

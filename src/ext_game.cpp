@@ -1239,7 +1239,7 @@ void Tails(const Set& s, std::uint32_t strands, std::vector<hs::layers::Tail>& o
         for (std::uint32_t k = 0; k < K; ++k) {
             const std::int32_t par = pp->hang.parentOf(k), at = pp->hang.startOf(k);
             if (par < 0 || at < 0 || at > 126 || std::uint32_t(par) >= strands || !pp->hang.ribbonDrawn(k)) continue;
-            out[par] = {pp->out.data() + std::size_t(k) * Q * 8, Q, std::uint8_t(at)};
+            out[par] = {pp->out.data() + std::size_t(k) * Q * 8, Q, std::uint8_t(at), pp->hang.ribbonContact(k)};
         }
     }
 }

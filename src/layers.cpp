@@ -610,8 +610,15 @@ static bool growChild(size_t P, size_t P0, const V3* G, float sigma, const Tail&
         }
         const float s = float(q - kRoot + 1) / float(P - kRoot);
         V3 c, side;
-        ribbon(s * float(tl.points - 1), c, side);
-        Cn[o] = c + off * (1.0f - 0.35f * s);
+        const float at = s * float(tl.points - 1);
+        ribbon(at, c, side);
+        float spread = 1.0f - 0.35f * s;
+        if (tl.contact) {
+            const uint32_t a = std::min(uint32_t(at), tl.points - 2);
+            const float pressure = std::lerp(float(tl.contact[a]), float(tl.contact[a + 1]), at - float(a));
+            spread *= 1.0f - (0.80f / 255.0f) * pressure;
+        }
+        Cn[o] = c + off * spread;
         const float sl = len(side);
         if (!(sl > 1e-6f) && s < 0.999f) { Hn[o] = V3{}; continue; }
         if (sl > 1e-6f) {

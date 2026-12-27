@@ -145,7 +145,7 @@ struct SleeveFit {
 
 struct Follow {
     V3 center{}, across{}, up{}, move[2]{};
-    bool on = false;
+    bool on = false, wornRim = false;
 
     void set(const V3 idle[2], const V3 live[2], V3 axis) {
         const float span = len(idle[0] - idle[1]);

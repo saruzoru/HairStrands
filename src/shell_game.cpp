@@ -302,6 +302,7 @@ struct Job {
     std::string err;
     std::uint32_t shapesUsed = 0, tris = 0, armTris = 0, badTris = 0;
     std::string coveredShapes;
+    bool wornRim = false;
     std::uint32_t sleeveTris = 0;
     hs::shoulder::SleeveFit sleeves[2];
     hs::V3 idleShoulder[2];
@@ -885,6 +886,7 @@ struct Actor {
     RE::NiPointer<RE::NiAVObject> bone[kBones], upper[2];
     hs::shoulder::SleeveFit sleeves[2];
     hs::V3 idleShoulder[2];
+    bool wornRim = false;
     bool bonesFound = false;
 
     std::shared_ptr<const hs::TorsoShell> shell;
@@ -967,6 +969,13 @@ void BeginGather(Actor& a, RE::Actor* actor) {
         for (int s = 0; s < int(RE::BIPED_OBJECT::kTotal); ++s) {
             if (IsGearSlot(s)) continue;
             auto* obj = biped->objects[s].partClone.get();
+            using Slot = RE::BIPED_OBJECT;
+            if (obj && !obj->GetAppCulled() && !g->job->wornRim &&
+                (s == Slot::kBody || s == Slot::kModShoulder || s == Slot::kModNeck ||
+                 s == Slot::kModChestPrimary || s == Slot::kModChestSecondary)) {
+                const auto* item = biped->objects[s].item;
+                g->job->wornRim = item && item != actor->GetSkin() && item->Is(RE::FormType::Armor);
+            }
             if (!obj || std::find(seen.begin(), seen.end(), obj) != seen.end()) continue;
             seen.push_back(obj);
             RE::BSVisit::TraverseScenegraphGeometries(obj, [&](RE::BSGeometry* geo) {
@@ -1195,6 +1204,8 @@ void FinishJob(Actor& a) {
                  a.label, a.id, a.bakes, in.padTris, in.padBlocks, job->opt.padCell, double(in.padBytes) / 1024.0, in.msPad);
     if (!current) return;
     a.shell = std::move(job->shell);
+    a.wornRim = job->wornRim && a.shell && a.shell->hasPads();
+    if (a.id == 0x14) spdlog::info("body shell: player collar and shoulder clearance {}", a.wornRim);
     for (int i = 0; i < 2; ++i) {
         a.sleeves[i] = job->sleeves[i];
         a.idleShoulder[i] = job->idleShoulder[i];
@@ -1420,6 +1431,7 @@ bool FillPose(Actor& a, hs::M34* bones, hs::GearBox* gear, std::uint32_t& gearCo
 
     if (a.shell) {
         unsigned n = 0;
+        shoulders.wornRim = a.wornRim;
         hs::V3 live[2]{}, idle[2]{};
         unsigned mask = 0;
         for (int i = 0; i < 2; ++i) {
@@ -1429,7 +1441,9 @@ bool FillPose(Actor& a, hs::M34* bones, hs::GearBox* gear, std::uint32_t& gearCo
                 live[i] = bone.point({});
                 idle[i] = bones[kSpine2].point(a.idleShoulder[i]);
                 const auto count = a.sleeves[i].append(bone, sleeves + n);
-                if (count) mask |= 1u << i;
+
+                if (count || (a.wornRim && hs::dot(a.idleShoulder[i], a.idleShoulder[i]) > 1.0f))
+                    mask |= 1u << i;
                 n += count;
             }
         }

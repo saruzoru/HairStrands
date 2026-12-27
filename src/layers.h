@@ -65,6 +65,7 @@ struct Tail {
     const float* v = nullptr;
     uint32_t points = 0;
     uint8_t code = 0;
+    const uint8_t* contact = nullptr;
 };
 struct EvalParams {
     float s = 1.0f;
