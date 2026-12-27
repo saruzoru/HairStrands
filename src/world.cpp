@@ -268,6 +268,29 @@ float ArmourFactor(RE::Actor* actor) {
     return 0.0f;
 }
 
+void AppendExternalFace(RE::Actor* actor, BodyCache& cache, const Config& cfg, std::vector<hs::Capsule>& out) {
+    auto* root = actor ? actor->Get3D(false) : nullptr;
+    if (!root) return;
+    if (root != cache.root) { cache.bones.clear(); cache.root = root; }
+    RE::NiAVObject* h = nullptr;
+    if (auto it = cache.bones.find("NPC Head [Head]"); it != cache.bones.end()) h = it->second.get();
+    else {
+        h = root->GetObjectByName(RE::BSFixedString("NPC Head [Head]"));
+        cache.bones.emplace("NPC Head [Head]", RE::NiPointer<RE::NiAVObject>(h));
+    }
+    if (!h) return;
+    const bool female = actor->GetActorBase() && actor->GetActorBase()->GetSex() == RE::SEX::kFemale;
+    const float sc = cfg.colliderScale * SafeBoneScale(h);
+    const float rFace = (female ? 4.7f : 5.0f) * sc;
+    const float rFront = (female ? 2.8f : 3.1f) * sc;
+    if (rFace > 0.0f) out.push_back({WorldPoint(h, {0.0f, 4.4f, 4.6f}), WorldPoint(h, {0.0f, 5.2f, -0.5f}), rFace, hs::kColExternal});
+    if (rFront > 0.0f) out.push_back({WorldPoint(h, {0.0f, 7.6f, 1.4f}), WorldPoint(h, {0.0f, 6.8f, -2.2f}), rFront, hs::kColExternal});
+}
+
+void AppendPlayerExternalFace(RE::Actor* player, const Config& cfg, std::vector<hs::Capsule>& out) {
+    AppendExternalFace(player, g_playerBody, cfg, out);
+}
+
 void GatherBody(RE::Actor* actor, BodyCache& cache, float pad, const Config& cfg, std::vector<hs::Capsule>& out, bool external,
                 const std::vector<HairZone>* zones) {
     auto* root = actor ? actor->Get3D(false) : nullptr;
@@ -294,13 +317,7 @@ void GatherBody(RE::Actor* actor, BodyCache& cache, float pad, const Config& cfg
         const std::uint8_t fl = baseFlag | ((!external && d.ownHead) ? hs::kColOwnHead : 0);
         out.push_back({c, c, r, fl});
     }
-    if (external) {
-        if (auto* h = bone("NPC Head [Head]")) {
-            const float r = (female ? 4.4f : 4.8f) * scale * SafeBoneScale(h);
-            const hs::V3 c = WorldPoint(h, {0.0f, 3.5f, 0.8f});
-            out.push_back({c, c, r, hs::kColExternal});
-        }
-    }
+    if (external) AppendExternalFace(actor, cache, cfg, out);
     for (const auto& d : kCapsules) {
         auto* a = bone(d.boneA);
         auto* b = bone(d.boneB);
@@ -365,10 +382,10 @@ void GatherBody(RE::Actor* actor, BodyCache& cache, float pad, const Config& cfg
         auto* f01 = bone(hd.f0[1]);
         if (!f10 || !f40 || !f01) {
             if (auto* f21 = bone(hd.f2[1])) {
-                out.push_back({WorldPoint(bH, {}), WorldPoint(f21, {}), (female ? 2.4f : 2.8f) * hsScale, handFlag});
+                out.push_back({WorldPoint(bH, {}), WorldPoint(f21, {}), (female ? 1.85f : 2.15f) * hsScale, handFlag});
             } else {
                 const hs::V3 c = WorldPoint(bH, {});
-                out.push_back({c, c, (female ? 2.6f : 3.0f) * hsScale, handFlag});
+                out.push_back({c, c, (female ? 2.0f : 2.3f) * hsScale, handFlag});
             }
             continue;
         }
@@ -376,15 +393,15 @@ void GatherBody(RE::Actor* actor, BodyCache& cache, float pad, const Config& cfg
         const hs::V3 p10 = WorldPoint(f10, {});
         const hs::V3 p40 = WorldPoint(f40, {});
         const hs::V3 p01 = WorldPoint(f01, {});
-        out.push_back({pH, p10, (female ? 2.2f : 2.6f) * hsScale, handFlag});
-        out.push_back({pH, p40, (female ? 2.1f : 2.5f) * hsScale, handFlag});
-        out.push_back({pH, p01, (female ? 2.1f : 2.5f) * hsScale, handFlag});
-        out.push_back({p10, p40, (female ? 2.0f : 2.4f) * hsScale, handFlag});
+        out.push_back({pH, p10, (female ? 1.65f : 1.95f) * hsScale, handFlag});
+        out.push_back({pH, p40, (female ? 1.60f : 1.90f) * hsScale, handFlag});
+        out.push_back({pH, p01, (female ? 1.55f : 1.85f) * hsScale, handFlag});
+        out.push_back({p10, p40, (female ? 1.50f : 1.80f) * hsScale, handFlag});
 
         const char* const* fPtrs[5] = {hd.f0, hd.f1, hd.f2, hd.f3, hd.f4};
         static constexpr float kExt[5] = {1.4f, 1.4f, 1.4f, 1.2f, 1.1f};
-        static constexpr float kRF[5] = {1.30f, 1.20f, 1.20f, 1.15f, 1.10f};
-        static constexpr float kRM[5] = {1.55f, 1.45f, 1.45f, 1.35f, 1.30f};
+        static constexpr float kRF[5] = {0.78f, 0.62f, 0.62f, 0.58f, 0.52f};
+        static constexpr float kRM[5] = {0.92f, 0.74f, 0.74f, 0.70f, 0.64f};
         for (int fi = 0; fi < 5; ++fi) {
             auto* b1 = bone(fPtrs[fi][1]);
             auto* b2 = bone(fPtrs[fi][2]);

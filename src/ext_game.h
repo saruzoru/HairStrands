@@ -36,6 +36,7 @@ struct AttachIn {
 
     std::uint32_t parts = 1;
 
+    bool attachAll = false;
 };
 
 const hs::HangMarks* MarksFor(const std::string& name);
@@ -48,7 +49,8 @@ void AttachMore(Set& s, const AttachIn& in);
 
 std::uint32_t PartsAsked(const Set& s);
 
-void Detach(SetPtr s, const std::string& why, bool safePoint);
+void Detach(SetPtr s, const std::string& why, bool safePoint, bool preserveWarm = false);
+void ClearWarmCache();
 
 bool Alive(const Set& s);
 

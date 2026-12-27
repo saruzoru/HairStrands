@@ -22,7 +22,7 @@ bool HeadgearHidesHair(RE::Actor* actor);
 
 bool HoodHidesHair(RE::Actor* actor, const Config& cfg);
 
-bool HairShapeHidden(RE::BSGeometry* shape);
+bool HairShapeHidden(RE::BSGeometry* shape, bool sharedParent = false);
 
 std::uint32_t HideLikeHeadgear(RE::Actor* actor, RE::NiAVObject* piece);
 

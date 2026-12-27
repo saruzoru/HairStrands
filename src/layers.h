@@ -85,6 +85,12 @@ struct EvalParams {
     const std::vector<Tail>* tails = nullptr;
 
     bool legacyExtrapolate = false;
+
+    const HeadSDF* headSdf = nullptr;
+    M34 sdfToSkin{};
+    uint32_t headBone = 0;
+    float headSdfClear = 0.08f;
+    bool headSdfHideDeep = false;
 };
 
 struct ShapeOut {

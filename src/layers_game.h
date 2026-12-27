@@ -95,9 +95,11 @@ struct Set {
 
     bool wantNow = false;
     bool lengthOn = false;
+    float wetSeen = 0.0f;
     float fadeNow = 0.0f;
     float widen = 1.0f, jobWiden = 1.0f;
     float showRamp = 0.0f;
+    std::uint8_t hideFrames = 0;
     std::chrono::steady_clock::time_point showLast{};
     float distNow = 0.0f;
     float peakWidth = 0.0f;
@@ -113,6 +115,7 @@ struct Set {
     std::vector<hs::M34> runMats;
     hs::M34 runBone{};
     hs::layers::EvalParams runP;
+    std::shared_ptr<const hs::HeadSDF> runSdf;
     std::vector<hs::V3> drawn;
     bool drawnFresh = false;
     bool resultExact = false;

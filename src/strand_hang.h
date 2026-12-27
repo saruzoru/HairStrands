@@ -187,6 +187,16 @@ public:
     bool anythingShown() const;
     bool bounds(V3& lo, V3& hi) const;
     void reset();
+    struct WarmState {
+        uint32_t G = 0, N = 0;
+        float lengthNow = 0.0f, variationNow = 0.0f;
+        M34 headPrev{}, torsoPrev{};
+        std::vector<V3> x, xp, drawnNodes;
+        std::vector<float> wet;
+        bool drawHistory = false;
+    };
+    bool saveWarmState(WarmState& out) const;
+    bool restoreWarmState(const WarmState& in);
     const HangStats& stats() const;
 
     V3 ribbonPoint(uint32_t k, uint32_t j) const;

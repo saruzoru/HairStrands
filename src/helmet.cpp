@@ -1828,9 +1828,17 @@ bool HoodHidesHair(RE::Actor* actor, const Config& cfg) {
            it->second.autoHoodEpoch == g_globalEpoch.load(std::memory_order_relaxed);
 }
 
-bool HairShapeHidden(RE::BSGeometry* shape) {
+bool HairShapeHidden(RE::BSGeometry* shape, bool sharedParent) {
     if (!shape) return true;
     if (shape->GetAppCulled() || shape->GetFlags().any(RE::NiAVObject::Flag::kHidden)) return true;
+    int depth = 0;
+    for (RE::NiAVObject* p = sharedParent ? nullptr : shape->parent; p && depth < 16; p = p->parent, ++depth) {
+        if (netimmerse_cast<RE::BSFadeNode*>(p)) break;
+        const char* nm = p->name.c_str();
+        if (nm && _stricmp(nm, "skeleton.nif") == 0) break;
+        if (p->GetAppCulled() || p->GetFlags().any(RE::NiAVObject::Flag::kHidden)) return true;
+        if (netimmerse_cast<RE::BSFaceGenNiNode*>(p)) break;
+    }
     auto* dism = netimmerse_cast<RE::BSDismemberSkinInstance*>(shape->GetGeometryRuntimeData().skinInstance.get());
     if (!dism) return false;
     const auto& rd = dism->GetRuntimeData();

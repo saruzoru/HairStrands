@@ -897,11 +897,20 @@ void StrandSim::clearHelmetFit() {
 void StrandSim::setHeadSDF(std::shared_ptr<const HeadSDF> sdf, const M34& sdfToHeadSkin) {
     sdf_ = std::move(sdf);
     sdfToSkin_ = sdfToHeadSkin;
+    M3 inv;
+    skinToSdfOk_ = invertLinear(sdfToSkin_, inv);
+    if (skinToSdfOk_) {
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c) skinToSdf_.m[r][c] = inv.m[r][c];
+        const V3 t = inv.mul(V3{sdfToSkin_.m[0][3], sdfToSkin_.m[1][3], sdfToSkin_.m[2][3]}) * -1.0f;
+        skinToSdf_.m[0][3] = t.x; skinToSdf_.m[1][3] = t.y; skinToSdf_.m[2][3] = t.z;
+    }
     sdfPrevOk_ = false;
 }
 
 void StrandSim::clearHeadSDF() {
     sdf_.reset();
+    skinToSdfOk_ = false;
     sdfPrevOk_ = false;
 }
 
@@ -2573,10 +2582,12 @@ void StrandSim::stepFrame(const std::vector<M34>& mats, float dt, const Params& 
     wetLockC_ = std::clamp(p.wetLockClump, 0.0f, 1.0f) * look;
 
     if (wetKey_[0] != p.wetHang || wetKey_[1] != p.wetFlatten || wetKey_[2] != p.wetScalpGap || wetMobVersion_ != mobVersion_ ||
-        wetFull_.size() != S * layout_.points) {
+        wetSdfFor_ != sdf_.get() || wetHeadFixVersion_ != headFixVersion_ || wetFull_.size() != S * layout_.points) {
         buildWetShape(p);
         wetKey_[0] = p.wetHang; wetKey_[1] = p.wetFlatten; wetKey_[2] = p.wetScalpGap;
         wetMobVersion_ = mobVersion_;
+        wetSdfFor_ = sdf_.get();
+        wetHeadFixVersion_ = headFixVersion_;
     }
     if (wkS_.size() != S) wkS_.assign(S, 0.0f);
     if (wetEff_.size() != S * layout_.points) wetEff_.assign(S * layout_.points, V3{});
@@ -2608,6 +2619,18 @@ void StrandSim::stepFrame(const std::vector<M34>& mats, float dt, const Params& 
             const float downAlign = dot(cardDown, V3{0, 0, -1});
             const float tiltRaw = std::clamp((0.965f - downAlign) / 0.965f, 0.0f, 1.0f);
             c.tiltS = tiltRaw * tiltRaw * (3.0f - 2.0f * tiltRaw);
+            {
+                V3 headFwd{hm.m[0][1], hm.m[1][1], hm.m[2][1]};
+                const float fl = len(headFwd);
+                if (fl > 1e-6f) {
+                    headFwd *= (1.0f / fl);
+                    const float supRaw = std::clamp((headFwd.z - 0.25f) / 0.55f, 0.0f, 1.0f);
+                    c.supine = supRaw * supRaw * (3.0f - 2.0f * supRaw);
+                }
+                const float dtRaw = std::clamp((0.35f - downAlign) / 0.55f, 0.0f, 1.0f);
+                const float deepTilt = dtRaw * dtRaw * (3.0f - 2.0f * dtRaw);
+                c.supine = std::max(c.supine, deepTilt);
+            }
             c.tiltGravW = std::clamp(std::max(p.guideWeight, p.weight), 0.0f, 1.5f);
             if (c.weight > 0) c.gravAcc = (V3{0, 0, -1} - cardDown) * (686.0f * c.weight);
             const float gw = std::clamp(p.guideWeight, 0.0f, 2.0f) * (1.0f + std::max(p.wetHeavier, 0.0f) * wet);
@@ -2652,6 +2675,27 @@ void StrandSim::stepFrame(const std::vector<M34>& mats, float dt, const Params& 
     if (dot(c.kick, c.kick) > 0.0f) { lastKick_ = c.kick; ++kickSerial_; }
 
     c.sdf = nullptr;
+    auto makeSdfFrame = [](const HeadSDF& sdf, const M34& W, SdfFrame& f) -> bool {
+        M3 inv;
+        if (!invertLinear(W, inv)) return false;
+        for (int r = 0; r < 3; ++r)
+            for (int q = 0; q < 3; ++q) { f.toSdf.m[r][q] = inv.m[r][q]; f.nrm.m[r][q] = inv.m[q][r]; }
+        const V3 nt = inv.mul(V3{W.m[0][3], W.m[1][3], W.m[2][3]}) * -1.0f;
+        f.toSdf.m[0][3] = nt.x; f.toSdf.m[1][3] = nt.y; f.toSdf.m[2][3] = nt.z;
+        const float det = W.m[0][0] * (W.m[1][1] * W.m[2][2] - W.m[1][2] * W.m[2][1]) -
+                          W.m[0][1] * (W.m[1][0] * W.m[2][2] - W.m[1][2] * W.m[2][0]) +
+                          W.m[0][2] * (W.m[1][0] * W.m[2][1] - W.m[1][1] * W.m[2][0]);
+        f.scale = std::cbrt(std::fabs(det));
+        const V3 glo = sdf.lo(), ghi = sdf.hi();
+        f.lo = {1e30f, 1e30f, 1e30f};
+        f.hi = {-1e30f, -1e30f, -1e30f};
+        for (int cnr = 0; cnr < 8; ++cnr) {
+            const V3 w = W.point({(cnr & 1) ? ghi.x : glo.x, (cnr & 2) ? ghi.y : glo.y, (cnr & 4) ? ghi.z : glo.z});
+            f.lo = {std::min(f.lo.x, w.x), std::min(f.lo.y, w.y), std::min(f.lo.z, w.z)};
+            f.hi = {std::max(f.hi.x, w.x), std::max(f.hi.y, w.y), std::max(f.hi.z, w.z)};
+        }
+        return std::isfinite(f.scale) && f.scale > 1e-3f && finite(f.lo) && finite(f.hi);
+    };
     if (sdf_ && p.headSDF && headBone_ < mats.size()) {
         const M34 W = mats[headBone_] * sdfToSkin_;
         M34 W0 = (reset || !sdfPrevOk_) ? W : sdfWPrev_;
@@ -2662,30 +2706,12 @@ void StrandSim::stepFrame(const std::vector<M34>& mats, float dt, const Params& 
             M34 Wk;
             for (int r = 0; r < 3; ++r)
                 for (int q = 0; q < 4; ++q) Wk.m[r][q] = W0.m[r][q] + (W.m[r][q] - W0.m[r][q]) * a;
-            M3 inv;
-            if (!invertLinear(Wk, inv)) { ok = false; break; }
-            SdfFrame& f = sdfSub_[k - 1];
-            for (int r = 0; r < 3; ++r)
-                for (int q = 0; q < 3; ++q) { f.toSdf.m[r][q] = inv.m[r][q]; f.nrm.m[r][q] = inv.m[q][r]; }
-            const V3 nt = inv.mul(V3{Wk.m[0][3], Wk.m[1][3], Wk.m[2][3]}) * -1.0f;
-            f.toSdf.m[0][3] = nt.x; f.toSdf.m[1][3] = nt.y; f.toSdf.m[2][3] = nt.z;
-            const float det = Wk.m[0][0] * (Wk.m[1][1] * Wk.m[2][2] - Wk.m[1][2] * Wk.m[2][1]) -
-                              Wk.m[0][1] * (Wk.m[1][0] * Wk.m[2][2] - Wk.m[1][2] * Wk.m[2][0]) +
-                              Wk.m[0][2] * (Wk.m[1][0] * Wk.m[2][1] - Wk.m[1][1] * Wk.m[2][0]);
-            f.scale = std::cbrt(std::fabs(det));
-            const V3 glo = sdf_->lo(), ghi = sdf_->hi();
-            f.lo = {1e30f, 1e30f, 1e30f};
-            f.hi = {-1e30f, -1e30f, -1e30f};
-            for (int cnr = 0; cnr < 8; ++cnr) {
-                const V3 w = Wk.point({(cnr & 1) ? ghi.x : glo.x, (cnr & 2) ? ghi.y : glo.y, (cnr & 4) ? ghi.z : glo.z});
-                f.lo = {std::min(f.lo.x, w.x), std::min(f.lo.y, w.y), std::min(f.lo.z, w.z)};
-                f.hi = {std::max(f.hi.x, w.x), std::max(f.hi.y, w.y), std::max(f.hi.z, w.z)};
-            }
-            ok = std::isfinite(f.scale) && f.scale > 1e-3f && finite(f.lo) && finite(f.hi);
+            ok = makeSdfFrame(*sdf_, Wk, sdfSub_[k - 1]);
         }
         if (ok) {
             c.sdf = sdfSub_;
             c.sdfMargin = std::clamp(p.colliderMargin, 0.0f, std::max(std::min(sdf_->pad(), sdf_->band()) - 0.5f, 0.0f));
+            lastSdfMargin_ = c.sdfMargin;
         }
         sdfWPrev_ = W;
         sdfPrevOk_ = ok;
@@ -2957,7 +2983,7 @@ void StrandSim::stepFrame(const std::vector<M34>& mats, float dt, const Params& 
     stats_.followers = lod ? uint32_t(followOrder_.size()) : 0u;
     if (lod && !followOrder_.empty()) {
         const float ease = followEase_ > 0.0f ? 1.0f - std::exp(-clamped / 0.08f) : 1.0f;
-        auto follow = [&](size_t s) { followFrame(s, n, reset, ease, p); };
+        auto follow = [&](size_t s) { followFrame(s, n, reset, ease, p, c); };
         if (p.parallel) std::for_each(std::execution::par, followOrder_.begin(), followOrder_.end(), follow);
         else std::for_each(followOrder_.begin(), followOrder_.end(), follow);
         followEase_ = std::max(followEase_ - clamped, 0.0f);
@@ -3147,7 +3173,7 @@ inline bool pushSegOut(V3& x0, V3& x1, bool lock0, const C& col, float margin, c
 }
 
 template <class C>
-inline bool turnSegOut(const V3& x0, V3& x1, float L, const C& col, float margin) {
+inline bool turnSegOut(const V3& x0, V3& x1, float L, const C& col, float margin, const V3* x1Prev = nullptr) {
     const Capsule& cap = col.cap;
     const V3 m = (x0 + x1) * 0.5f - col.mid;
     const float reach = std::sqrt(col.reach2) + L * 0.5f + 0.1f;
@@ -3173,6 +3199,23 @@ inline bool turnSegOut(const V3& x0, V3& x1, float L, const C& col, float margin
     const V3 dir = dl > 1e-6f ? dv * (1.0f / dl) : e;
     V3 u = dir - e * dot(dir, e);
     float ul = len(u);
+    if (!bodyCap && x1Prev && (ul < 0.35f || dip > 0.45f * surf)) {
+        const V3 dp = *x1Prev - x0;
+        const V3 up = dp - e * dot(dp, e);
+        const float upl = len(up);
+        if (upl > 1e-4f) {
+            const V3 upN = up * (1.0f / upl);
+            if (ul < 1e-4f) {
+                u = upN;
+                ul = 1.0f;
+            } else {
+                const float w = std::clamp((dip / surf - 0.35f) / 0.45f, 0.0f, 0.85f);
+                const V3 b = u * ((1.0f - w) / ul) + upN * w;
+                const float bl = len(b);
+                if (bl > 1e-4f) { u = b; ul = bl; }
+            }
+        }
+    }
     if (ul < 1e-4f) {
         u = std::fabs(e.z) < 0.9f ? V3{-e.y, e.x, 0.0f} : V3{0.0f, -e.z, e.y};
         ul = len(u);
@@ -3297,9 +3340,33 @@ struct SdfQ {
         if (!sdf->contains(q)) return false;
         V3 g;
         d = sdf->distanceGrad(q, g) * f->scale;
-        const V3 w = f->nrm.mul(g);
-        const float wl = len(w);
-        if (!(wl > 1e-6f) || !std::isfinite(d)) return false;
+        V3 w = f->nrm.mul(g);
+        float wl = len(w);
+        if (!(wl > 1e-6f) || !std::isfinite(d)) {
+            if (std::isfinite(d) && d < 0.0f) {
+                if (const SdfMesh* m = sdf->mesh()) {
+                    float dm = 0.0f;
+                    V3 gm;
+                    if (m->signedDistanceGrad(q, 1e30f, dm, gm)) {
+                        V3 wm = f->nrm.mul(gm);
+                        const float wml = len(wm);
+                        if (wml > 1e-6f && std::isfinite(dm)) {
+                            d = dm * f->scale;
+                            n = wm * (1.0f / wml);
+                            return true;
+                        }
+                    }
+                }
+                const V3 dir = q - (sdf->lo() + sdf->hi()) * 0.5f;
+                w = f->nrm.mul(dir);
+                wl = len(w);
+                if (wl > 1e-6f) {
+                    n = w * (1.0f / wl);
+                    return true;
+                }
+            }
+            return false;
+        }
         n = w * (1.0f / wl);
         return true;
     }
@@ -3314,7 +3381,7 @@ struct SdfQ {
 
 inline bool sdfPush(const SdfQ& q, V3& x, float need) {
     bool moved = false;
-    for (int it = 0; it < 2; ++it) {
+    for (int it = 0; it < 4; ++it) {
         float d = 0.0f;
         V3 n;
         if (!q.distNormal(x, d, n) || d >= need - 1e-4f) break;
@@ -3446,8 +3513,7 @@ inline uint64_t resolveStrand(V3* X, const V3* Xprev, size_t P, const V3* tPos, 
     if (nCols == 0 && nPlanes == 0 && !sdfq) return 0;
 
     float sdfNeed[kMax];
-    uint64_t sdfHave = 0, sdfRaised = 0;
-
+    uint64_t sdfHave = 0;
     V3 rigidP[kMax];
     float rigidMove[kMax];
     uint64_t rigidHave = 0;
@@ -3463,15 +3529,35 @@ inline uint64_t resolveStrand(V3* X, const V3* Xprev, size_t P, const V3* tPos, 
     auto needOf = [&](size_t j) {
         if (!((sdfHave >> j) & 1u)) {
             sdfNeed[j] = tPos ? sdfq->need(tPos[j], tRef2 ? &tRef2[j] : nullptr) : sdfq->margin;
-
-            float d3 = 0.0f;
-            if (useRigid && rigidOf(j) > 1e-3f && sdfq->dist(rigidP[j], d3) && std::min(sdfq->margin, d3) > sdfNeed[j] + 1e-4f) {
-                sdfNeed[j] = std::min(sdfq->margin, d3);
-                sdfRaised |= 1ull << j;
+            if (useRigid && rigidOf(j) > 1e-3f) {
+                float d3 = 1e30f;
+                sdfq->dist(rigidP[j], d3);
+                if (std::min(sdfq->margin, d3) > sdfNeed[j] + 1e-4f)
+                    sdfNeed[j] = std::min(sdfq->margin, d3);
             }
             sdfHave |= 1ull << j;
         }
         return sdfNeed[j];
+    };
+    auto midNeedOf = [&](size_t j) -> float {
+        float nm = std::min(needOf(j - 1), needOf(j));
+        if (!tPos) return nm;
+        const V3 mt = (tPos[j - 1] + tPos[j]) * 0.5f;
+        float dt = 0.0f;
+        float ref = sdfq->dist(mt, dt) ? dt : 1e30f;
+        if (tRef2) {
+            const V3 mb = (tRef2[j - 1] + tRef2[j]) * 0.5f;
+            float db = 0.0f;
+            ref = sdfq->dist(mb, db) ? (db < 0.0f ? db : std::max(ref, db)) : 1e30f;
+        }
+        if (useRigid && (rigidOf(j - 1) > 1e-3f || rigidOf(j) > 1e-3f)) {
+            const V3 mr = (rigidP[j - 1] + rigidP[j]) * 0.5f;
+            float dr = 1e30f;
+            sdfq->dist(mr, dr);
+            if (std::min(sdfq->margin, dr) > ref + 1e-4f)
+                ref = std::min(sdfq->margin, dr);
+        }
+        return std::min(nm, ref);
     };
     float segL[kMax], cumL[kMax], skipL[kMax];
     segL[0] = cumL[0] = 0.0f;
@@ -3495,6 +3581,8 @@ inline uint64_t resolveStrand(V3* X, const V3* Xprev, size_t P, const V3* tPos, 
     };
     uint64_t pushed = 0, hand = 0;
     bool moved = false;
+    float prevSd = 1e30f;
+    if (sdfq) { float d0 = 0.0f; if (sdfq->dist(X[0], d0)) prevSd = d0; }
     for (size_t j = 1; j < P; ++j) {
         V3 lo, hi;
         segBox(j, lo, hi);
@@ -3516,12 +3604,24 @@ inline uint64_t resolveStrand(V3* X, const V3* Xprev, size_t P, const V3* tPos, 
             const V3 a1 = X[j];
             if (pushPlaneOut(X[j], *planes[k], margin, tPos ? &tPos[j] : nullptr)) { pushed |= 1ull << j; moved = true; notePush(kPushPlane, len(X[j] - a1)); }
         }
-        float sd = 0.0f;
+        float sd = 1e30f;
         if (sdfq && sdfq->dist(X[j], sd) && sd < sdfq->margin) {
             const float nd = needOf(j);
             const V3 a1 = X[j];
-            if (sd < nd - 1e-4f && sdfPush(*sdfq, X[j], nd)) { pushed |= 1ull << j; moved = true; noteSdf(j, len(X[j] - a1)); }
+            if (sd < nd - 1e-4f && sdfPush(*sdfq, X[j], nd)) {
+                pushed |= 1ull << j; moved = true; noteSdf(j, len(X[j] - a1));
+                sdfq->dist(X[j], sd);
+            }
         }
+        if (sdfq && (sd < sdfq->margin + 1.0f || prevSd < sdfq->margin + 1.0f)) {
+            const V3 m = (X[j - 1] + X[j]) * 0.5f;
+            float sm = 0.0f;
+            if (sdfq->dist(m, sm) && sm < sdfq->margin - kSdfMidTol && sm < midNeedOf(j) - kSdfMidTol) {
+                pushed |= 1ull << j;
+                moved = true;
+            }
+        }
+        prevSd = sd;
     }
     if (moved) {
         size_t first = 1;
@@ -3530,6 +3630,8 @@ inline uint64_t resolveStrand(V3* X, const V3* Xprev, size_t P, const V3* tPos, 
         for (size_t j = first; j < P; ++j) {
             if (tPos && !((handPass1 >> j) & 1u)) enforceHeadMargin(X[j], tPos[j], hc, headMargin);
             setLength(j);
+            float pSd = 1e30f;
+            if (sdfq) { float d0 = 0.0f; if (sdfq->dist(X[j - 1], d0)) pSd = d0; }
 
             for (int round = 0; round < 3; ++round) {
                 V3 lo, hi;
@@ -3540,7 +3642,7 @@ inline uint64_t resolveStrand(V3* X, const V3* Xprev, size_t P, const V3* tPos, 
                     if (skipL[k] >= 0.0f && cumL[j - 1] < skipL[k]) continue;
                     if (!overlaps(col, lo, hi)) continue;
                     const V3 a1 = X[j];
-                    if (!turnSegOut(X[j - 1], X[j], segL[j], col, margin)) continue;
+                    if (!turnSegOut(X[j - 1], X[j], segL[j], col, margin, Xprev ? &Xprev[j] : nullptr)) continue;
                     notePush(pushClassOf(col.cap.flags), len(X[j] - a1));
                     pushed |= 1ull << j;
                     if (col.cap.flags & (kColHand | kColExternal)) hand |= 1ull << j;
@@ -3553,31 +3655,40 @@ inline uint64_t resolveStrand(V3* X, const V3* Xprev, size_t P, const V3* tPos, 
                         pushed |= 1ull << j; hit = true; notePush(kPushPlane, len(X[j] - a1));
                     }
                 }
-                float sd = 0.0f;
+                float sd = 1e30f;
                 if (sdfq && sdfq->dist(X[j], sd) && sd < sdfq->margin) {
                     const float nd = needOf(j);
                     const V3 a1 = X[j];
                     if (sd < nd - 1e-4f && sdfTurn(*sdfq, X[j - 1], X[j], segL[j], nd, true)) {
                         pushed |= 1ull << j; hit = true; noteSdf(j, len(X[j] - a1));
+                        sdfq->dist(X[j], sd);
+                    }
+                }
+                bool midMoved = false;
+                if (sdfq && (sd < sdfq->margin + 1.0f || pSd < sdfq->margin + 1.0f)) {
+                    const V3 m = (X[j - 1] + X[j]) * 0.5f;
+                    float sm = 0.0f;
+                    if (sdfq->dist(m, sm) && sm < sdfq->margin - kSdfMidTol) {
+                        const float nm = midNeedOf(j);
+                        V3 m2 = m;
+                        if (sm < nm - kSdfMidTol && sdfTurn(*sdfq, X[j - 1], m2, 0.5f * segL[j], nm - 0.5f * kSdfMidTol, true)) {
+                            const V3 a1 = X[j];
+                            X[j] = X[j - 1] + (m2 - X[j - 1]) * 2.0f;
+                            pushed |= 1ull << j;
+                            hit = true;
+                            midMoved = true;
+                            noteSdf(j, len(X[j] - a1));
+                        }
+                    }
+                }
+                if (round == 2 && midMoved && sdfq && sdfq->dist(X[j], sd) && sd < sdfq->margin) {
+                    const float nd = needOf(j);
+                    const V3 a1 = X[j];
+                    if (sd < nd - 1e-4f && sdfTurn(*sdfq, X[j - 1], X[j], segL[j], nd, true)) {
+                        pushed |= 1ull << j; noteSdf(j, len(X[j] - a1));
                     }
                 }
                 if (!hit) break;
-            }
-
-            if (sdfq && useRigid && (((sdfRaised >> j) & 1u) || ((sdfRaised >> (j - 1)) & 1u) || rigidOf(j) > kSdfRigidMove ||
-                                     rigidOf(j - 1) > kSdfRigidMove)) {
-                const V3 m = (X[j - 1] + X[j]) * 0.5f;
-                float sm = 0.0f;
-                if (sdfq->dist(m, sm) && sm < sdfq->margin - kSdfMidTol) {
-                    const float nm = std::min(needOf(j - 1), needOf(j));
-                    V3 m2 = m;
-                    if (sm < nm - kSdfMidTol && sdfTurn(*sdfq, X[j - 1], m2, 0.5f * segL[j], nm - 0.5f * kSdfMidTol, true)) {
-                        const V3 a1 = X[j];
-                        X[j] = X[j - 1] + (m2 - X[j - 1]) * 2.0f;
-                        pushed |= 1ull << j;
-                        noteSdf(j, len(X[j] - a1));
-                    }
-                }
             }
         }
     }
@@ -3860,12 +3971,15 @@ void StrandSim::stepGuides(int n, float h, bool reset, const Params& p, const Ct
                 const V3 bh = segB * (1.0f / L);
                 const V3 baseDir = (j == 1) ? bh : rotateMin(prevB, prevG, bh);
                 const float u = float(j) / float(P - 1);
-                const float sb = std::clamp(0.42f * hang * freeG * (0.25f + 0.75f * u), 0.0f, 0.65f);
+                const float sbBase = 0.42f + 0.25f * c.supine;
+                const float sbRoot = 0.25f + 0.15f * c.supine;
+                const float sbCap = 0.65f + 0.20f * c.supine;
+                const float sb = std::clamp(sbBase * hang * freeG * (sbRoot + (1.0f - sbRoot) * u), 0.0f, sbCap);
                 V3 dir = baseDir * (1.0f - sb) + V3{0.0f, 0.0f, -1.0f} * sb;
                 const float dl = len(dir);
                 dir = dl > 1e-5f ? dir * (1.0f / dl) : baseDir;
                 V3 x = B[j - 1] + dir * L;
-                enforceHeadMargin(x, Gn[j], headCentre_, p.headMargin);
+                if (!gSdf) enforceHeadMargin(x, Gn[j], headCentre_, p.headMargin);
                 for (size_t k = 0; k < ngc; ++k) pushOutRel(x, *gc[k], p.colliderMargin, Gn[j]);
                 for (size_t k = 0; k < ngp; ++k) pushPlaneOut(x, *gp[k], p.colliderMargin, &Gn[j]);
                 const V3 d2 = x - B[j - 1];
@@ -3982,6 +4096,18 @@ void StrandSim::stepGuides(int n, float h, bool reset, const Params& p, const Ct
                         const V3 d2 = X[j] - X[j - 1];
                         const float l3 = len(d2);
                         if (l3 > 1e-6f) X[j] = X[j - 1] + d2 * (L / l3);
+                    }
+                }
+                if (gSdf) {
+                    const SdfQ q{sdf_.get(), &c.sdf[st - 1], c.sdfMargin};
+                    for (size_t j = 1; j < P; ++j) {
+                        const float L = len(Tbase[j] - Tbase[j - 1]);
+                        if (j > 1) {
+                            const V3 d2 = X[j] - X[j - 1];
+                            const float l3 = len(d2);
+                            if (l3 > 1e-6f) X[j] = X[j - 1] + d2 * (L / l3);
+                        }
+                        if (sdfTurn(q, X[j - 1], X[j], L, q.need(Tbase[j]))) gColMoved[j] = true;
                     }
                 }
             }
@@ -4113,12 +4239,36 @@ void StrandSim::strandFrame(size_t s, const std::vector<M34>& mats, int n, float
                 if (nPCols < kMaxCols) pCols[nPCols++] = &col;
             }
         }
-        V3 X[kMaxP];
-        X[0] = tNew[0];
-        const float decay = reset ? 0.0f : std::exp(-25.0f * h * float(n));
-        for (size_t j = 1; j < P; ++j) X[j] = tNew[j] + (nPCols ? o_[b + j] * decay : V3{});
-        if (nPCols) resolveStrand(X, (const V3*)nullptr, P, tNew, headCentre_, p.headMargin, p.colliderMargin,
-                                  pCols, nPCols, (const Plane* const*)nullptr, 0, nullptr, push4);
+        V3 X[kMaxP], Xprev[kMaxP];
+        X[0] = Xprev[0] = tNew[0];
+        const float decay = reset ? 0.0f : std::exp(-8.0f * h * float(n));
+        for (size_t j = 1; j < P; ++j) {
+            X[j] = tNew[j] + (nPCols ? o_[b + j] * decay : V3{});
+            Xprev[j] = reset ? tNew[j] : (tNew[j] + o_[b + j]);
+        }
+        if (nPCols) {
+            const SdfFrame* pf = c.sdf ? &c.sdf[n - 1] : nullptr;
+            bool pSdfNear = false;
+            if (pf) {
+                V3 lo = X[0], hi = X[0];
+                for (size_t j = 1; j < P; ++j) {
+                    lo = {std::min(lo.x, X[j].x), std::min(lo.y, X[j].y), std::min(lo.z, X[j].z)};
+                    hi = {std::max(hi.x, X[j].x), std::max(hi.y, X[j].y), std::max(hi.z, X[j].z)};
+                }
+                pSdfNear = !(pf->lo.x > hi.x || pf->hi.x < lo.x || pf->lo.y > hi.y || pf->hi.y < lo.y || pf->lo.z > hi.z || pf->hi.z < lo.z);
+            }
+            SdfQ psq;
+            if (pSdfNear) { psq.sdf = sdf_.get(); psq.f = pf; psq.margin = c.sdfMargin; }
+            float pSdfPt[kMaxP]{};
+            resolveStrand(X, Xprev, P, tNew, headCentre_, p.headMargin, p.colliderMargin,
+                          pCols, nPCols, (const Plane* const*)nullptr, 0, nullptr, push4, false,
+                          pSdfNear ? &psq : nullptr, pSdfNear ? &tBone_[b] : nullptr, pSdfNear ? pSdfPt : nullptr);
+            if (pSdfNear && s < sdfPushMax_.size()) {
+                float mx = 0.0f;
+                for (size_t j = 0; j < P; ++j) mx = std::max(mx, pSdfPt[j]);
+                sdfPushMax_[s] = mx;
+            }
+        }
         if (c.shell) {
             float mv = 0.0f;
             uint32_t cnt = 0;
@@ -4219,7 +4369,7 @@ void StrandSim::strandFrame(size_t s, const std::vector<M34>& mats, int n, float
     const float floatPend = std::clamp(p.buoyancy, 0.0f, 2.0f) * 686.0f;
 
     const float kickScale = 0.7f + 0.6f * kScale_[s];
-    const float allowDecay = std::exp(-h / 0.1f);
+    const float allowDecay = std::exp(-h / 0.14f);
 
     for (int step = 1; step <= n; ++step) {
         const float a = float(step) / float(n);
@@ -4319,7 +4469,15 @@ void StrandSim::strandFrame(size_t s, const std::vector<M34>& mats, int n, float
 
             const V3 rest = leanOff[j];
 
-            const V3 force = wetPt ? c.floatAcc : (windAcc * u + c.gravAcc + ((subm || s >= layout_.cardStrands) ? V3{} : c.wetSag));
+            float sagScale = 1.0f;
+            if (!subm && s < layout_.cardStrands && dot(c.wetSag, c.wetSag) > 1e-6f) {
+                const float rs = len(restC_[b] - headCentreSkin_);
+                const float z0h = headCentreSkin_.z - 0.6f * rs, z1h = headCentreSkin_.z - 0.1f * rs;
+                float sk = std::clamp((restC_[i].z - z0h) / std::max(z1h - z0h, 1e-4f), 0.0f, 1.0f);
+                sk = sk * sk * (3.0f - 2.0f * sk);
+                sagScale = 1.0f - sk;
+            }
+            const V3 force = wetPt ? c.floatAcc : (windAcc * u + c.gravAcc + ((subm || s >= layout_.cardStrands) ? V3{} : c.wetSag * sagScale));
             V3 oNew = o_[i] + vel - (o_[i] - rest) * kc - o_[i] * kl - acc * in + force * (h * h);
             if (kw > 0) oNew -= (o_[i] - wMean[j]) * kw;
             if (kL > 0) oNew -= (o_[i] - lMean[j]) * kL;
@@ -4343,7 +4501,7 @@ void StrandSim::strandFrame(size_t s, const std::vector<M34>& mats, int n, float
             const float dl = len(d);
             if (dl > 1e-6f) x = prevX + d * (L / dl);
 
-            if (!(handAllow_[i] > 0.0f)) turnHeadMargin(prevX, x, L, t_[i], hc, p.headMargin);
+            if (!(handAllow_[i] > 0.0f) && !(c.sdf && c.supine > 0.05f)) turnHeadMargin(prevX, x, L, t_[i], hc, p.headMargin);
             if (len(x - t_[i]) > Reff[j]) turnToReach(prevX, x, L, t_[i], Reff[j], true);
             o_[i] = trimOffset(x - t_[i], Reff[j]);
             prevPrevX = prevX;
@@ -4378,6 +4536,7 @@ void StrandSim::strandFrame(size_t s, const std::vector<M34>& mats, int n, float
             const float stickR = std::max(p.wetStickRange, 0.0f) * wetAir;
             const float stickK = std::clamp(p.wetStick, 0.0f, 1.0f) * wetAir * (0.4f + 0.6f * (s < patch_.size() ? patch_[s] : 1.0f)) * (1.0f - loose);
             if ((nNear || sdfNear) && stickK > 0.001f && stickR > 0.01f) {
+                bool anyStuck = false;
                 for (size_t j = P / 4; j < P; ++j) {
                     V3 x = t_[b + j] + o_[b + j];
                     bool stuck = false;
@@ -4398,7 +4557,15 @@ void StrandSim::strandFrame(size_t s, const std::vector<M34>& mats, int n, float
                     float sd = 0.0f;
                     V3 sn;
                     if (sdfNear && sq.distNormal(x, sd, sn)) {
-                        const float gap = sd - sq.margin;
+                        const V3 qSdf = sq.f->toSdf.point(x);
+                        float stickSurf = sq.margin;
+                        if (qSdf.z >= -4.5f && (qSdf.y <= 2.0f || qSdf.z >= 5.0f)) {
+                            const float scalpFloor = std::max(sq.margin, std::max(p.wetScalpGap, 0.80f) * sq.f->scale);
+                            float dT = 1e30f;
+                            if (sq.dist(t_[b + j], dT)) stickSurf = std::max(sq.margin, std::min(scalpFloor, dT));
+                            else stickSurf = scalpFloor;
+                        }
+                        const float gap = sd - stickSurf;
                         if (gap > 0.0f && gap < stickR) {
                             const float pull = stickK * (1.0f - gap / stickR);
                             x = x - sn * (gap * pull);
@@ -4409,6 +4576,25 @@ void StrandSim::strandFrame(size_t s, const std::vector<M34>& mats, int n, float
                     if (stuck) {
                         enforceHeadMargin(x, t_[b + j], hc, p.headMargin);
                         o_[b + j] = x - t_[b + j];
+                        anyStuck = true;
+                    }
+                }
+                if (anyStuck) {
+                    V3 px = t_[b];
+                    for (size_t j = 1; j < P; ++j) {
+                        const size_t i = b + j;
+                        const V3 oOld = o_[i];
+                        const float L = len(t_[i] - t_[i - 1]);
+                        V3 x = t_[i] + oOld;
+                        const V3 d = x - px;
+                        const float dl = len(d);
+                        if (dl > 1e-6f) x = px + d * (L / dl);
+                        if (!(handAllow_[i] > 0.0f)) turnHeadMargin(px, x, L, t_[i], hc, p.headMargin);
+                        if (len(x - t_[i]) > Reff[j]) turnToReach(px, x, L, t_[i], Reff[j], true);
+                        const V3 oNew = trimOffset(x - t_[i], Reff[j]);
+                        oPrev_[i] += oNew - oOld;
+                        o_[i] = oNew;
+                        px = t_[i] + oNew;
                     }
                 }
             }
@@ -4424,7 +4610,10 @@ void StrandSim::strandFrame(size_t s, const std::vector<M34>& mats, int n, float
                 const size_t i = b + j;
                 V3 rp = restC_[i] + headFixAt(i);
                 if (helmetActive_) rp += helmetDelta_[i];
-                if (i < wetEff_.size()) rp += wetEff_[i];
+                if (!wetFull_.empty() && s < wkS_.size() && wkS_[s] > 1e-4f) {
+                    const float wkk = wkS_[s] * (helmetActive_ ? (1.0f - helmetTuck_[i]) : 1.0f);
+                    rp += wetFull_[i] * wkk;
+                }
                 float ws = 1.0f;
                 if (j >= headRows_[s]) {
                     ws = 0.0f;
@@ -4475,7 +4664,9 @@ void StrandSim::strandFrame(size_t s, const std::vector<M34>& mats, int n, float
                     V3 v = vOld;
                     const float vn = dot(v, nrm);
                     if (vn < 0.0f) v -= nrm * vn;
-                    oPrev_[i] = oNew - (((pushed >> j) & 1u) ? v * 0.8f : v);
+                    const float dampC = handBits ? (((handBits >> j) & 1u) ? 0.20f : 0.45f)
+                                                 : (((pushed >> j) & 1u) ? 0.80f : 1.0f);
+                    oPrev_[i] = oNew - v * dampC;
                     o_[i] = oNew;
                 }
             }
@@ -4631,7 +4822,7 @@ void StrandSim::buildLeads(uint32_t stride) {
     leadMobVersion_ = mobVersion_;
 }
 
-void StrandSim::followFrame(size_t s, int n, bool reset, float ease, const Params& p) {
+void StrandSim::followFrame(size_t s, int n, bool reset, float ease, const Params& p, const Ctx& c) {
     const size_t P = layout_.points, b = s * P;
     const int32_t ld = lead_[s];
     if (ld < 0) return;
@@ -4641,6 +4832,7 @@ void StrandSim::followFrame(size_t s, int n, bool reset, float ease, const Param
     const StrandGuide guide = (!onArc && p.guides && s < strandGuide_.size() && !gX_.empty()) ? strandGuide_[s] : StrandGuide{};
     V3 chainPrev = tBone_[b];
     V3 lo{}, hi{};
+    bool anyOff = false;
     for (size_t j = 0; j < P; ++j) {
         const size_t i = b + j;
         V3 tb = tBone_[i];
@@ -4656,6 +4848,7 @@ void StrandSim::followFrame(size_t s, int n, bool reset, float ease, const Param
 
         o_[i] = ease >= 1.0f ? o_[bl + j] : o_[i] + (o_[bl + j] - o_[i]) * ease;
         oPrev_[i] = ease >= 1.0f ? oPrev_[bl + j] : oPrev_[i] + (oPrev_[bl + j] - oPrev_[i]) * ease;
+        if (j > 0 && dot(o_[i], o_[i]) > 1e-8f) anyOff = true;
         accF_[i] = accF_[bl + j];
         handAllow_[i] = 0.0f;
         bodyAllow_[i] = 0.0f;
@@ -4663,6 +4856,63 @@ void StrandSim::followFrame(size_t s, int n, bool reset, float ease, const Param
         if (j == 0) lo = hi = q;
         lo = {std::min(lo.x, q.x), std::min(lo.y, q.y), std::min(lo.z, q.z)};
         hi = {std::max(hi.x, q.x), std::max(hi.y, q.y), std::max(hi.z, q.z)};
+    }
+    if (anyOff && c.sdf && sdf_ && P >= 2 && P <= 64) {
+        const SdfFrame& f = c.sdf[n - 1];
+        if (!(f.lo.x > hi.x || f.hi.x < lo.x || f.lo.y > hi.y || f.hi.y < lo.y || f.lo.z > hi.z || f.hi.z < lo.z)) {
+            const SdfQ sq{sdf_.get(), &f, c.sdfMargin};
+            V3 X[64], X0[64];
+            float segL[64];
+            for (size_t j = 0; j < P; ++j) {
+                X[j] = X0[j] = t_[b + j] + o_[b + j];
+                segL[j] = j ? len(X[j] - X[j - 1]) : 0.0f;
+            }
+            bool movedAny = false;
+            float pSd = 1e30f;
+            { float d0 = 0.0f; if (sq.dist(X[0], d0)) pSd = d0; }
+            for (size_t j = 1; j < P; ++j) {
+                if (movedAny) {
+                    const V3 e = X[j] - X[j - 1];
+                    const float el = len(e);
+                    if (el > 1e-6f) X[j] = X[j - 1] + e * (segL[j] / el);
+                }
+                float sd = 1e30f;
+                if (sq.dist(X[j], sd) && sd < sq.margin) {
+                    const float nd = sq.need(t_[b + j], &tBone_[b + j]);
+                    if (sd < nd - 1e-4f && sdfTurn(sq, X[j - 1], X[j], segL[j], nd, true)) {
+                        movedAny = true;
+                        sq.dist(X[j], sd);
+                    }
+                }
+                if (sd < sq.margin + 1.0f || pSd < sq.margin + 1.0f) {
+                    const V3 m = (X[j - 1] + X[j]) * 0.5f;
+                    float sm = 0.0f;
+                    if (sq.dist(m, sm) && sm < sq.margin - kSdfMidTol) {
+                        const float nm = std::min(sq.need(t_[b + j - 1], &tBone_[b + j - 1]), sq.need(t_[b + j], &tBone_[b + j]));
+                        V3 m2 = m;
+                        if (sm < nm - kSdfMidTol && sdfTurn(sq, X[j - 1], m2, 0.5f * segL[j], nm - 0.5f * kSdfMidTol, true)) {
+                            X[j] = X[j - 1] + (m2 - X[j - 1]) * 2.0f;
+                            movedAny = true;
+                        }
+                    }
+                }
+                pSd = sd;
+            }
+            if (movedAny) {
+                lo = hi = X[0];
+                for (size_t j = 1; j < P; ++j) {
+                    const size_t i = b + j;
+                    if (finite(X[j]) && len(X[j] - X0[j]) > 1e-6f) {
+                        const V3 oNew = X[j] - t_[i];
+                        oPrev_[i] += oNew - o_[i];
+                        o_[i] = oNew;
+                    }
+                    const V3 q = t_[i] + o_[i];
+                    lo = {std::min(lo.x, q.x), std::min(lo.y, q.y), std::min(lo.z, q.z)};
+                    hi = {std::max(hi.x, q.x), std::max(hi.y, q.y), std::max(hi.z, q.z)};
+                }
+            }
+        }
     }
     sLo_[s] = lo;
     sHi_[s] = hi;
@@ -4682,24 +4932,63 @@ void StrandSim::buildWetShape(const Params& p) {
     const V3 H = headCentreSkin_;
     const float hang = std::clamp(p.wetHang, 0.0f, 1.0f), flat = std::clamp(p.wetFlatten, 0.0f, 1.0f);
     const float gap = std::max(p.wetScalpGap, 0.0f);
+    auto restFitted = [&](size_t idx) -> V3 {
+        return restC_[idx] + (idx < headFix_.size() ? headFix_[idx] : V3{});
+    };
+    const bool useSdf = sdf_ && skinToSdfOk_;
+    wetScalpGap_ = gap;
+    const float sdfClear = std::max(gap, 0.80f);
+    auto needOf = [&](const V3& pSkin) -> float {
+        const V3 q = skinToSdf_.point(pSkin);
+        return std::min(sdfClear, sdf_->contains(q) ? sdf_->distance(q) : 1e30f);
+    };
+    auto sdfOutNormalSkin = [&](const V3& pSkin, float& sdOut, V3& nSkinOut) -> bool {
+        const V3 q = skinToSdf_.point(pSkin);
+        if (!sdf_->contains(q)) return false;
+        V3 n;
+        sdOut = sdf_->distanceGrad(q, n);
+        if (sdOut <= -sdf_->band() + 0.05f || dot(n, n) < 1e-6f || !std::isfinite(sdOut)) {
+            bool got = false;
+            if (const SdfMesh* m = sdf_->mesh()) {
+                float dm = 0.0f;
+                V3 gm;
+                if (m->signedDistanceGrad(q, 1e30f, dm, gm) && dot(gm, gm) > 1e-6f && std::isfinite(dm)) {
+                    sdOut = dm;
+                    n = gm;
+                    got = true;
+                }
+            }
+            if (!got) n = q - (sdf_->lo() + sdf_->hi()) * 0.5f;
+        }
+        nSkinOut = {skinToSdf_.m[0][0] * n.x + skinToSdf_.m[1][0] * n.y + skinToSdf_.m[2][0] * n.z,
+                    skinToSdf_.m[0][1] * n.x + skinToSdf_.m[1][1] * n.y + skinToSdf_.m[2][1] * n.z,
+                    skinToSdf_.m[0][2] * n.x + skinToSdf_.m[1][2] * n.y + skinToSdf_.m[2][2] * n.z};
+        const float nl = len(nSkinOut);
+        if (!(nl > 1e-6f) || !std::isfinite(nl)) return false;
+        nSkinOut *= 1.0f / nl;
+        return dot(nSkinOut, nSkinOut) > 0.5f;
+    };
     constexpr size_t kMaxP = 64;
-    V3 Y[kMaxP];
+    V3 Y[kMaxP], rBase[kMaxP];
     for (size_t s = 0; s < S; ++s) {
         const size_t b = s * P;
-        const float rs = len(restC_[b] - H);
+        const size_t np = std::min(P, kMaxP);
+        for (size_t j = 0; j < np; ++j) rBase[j] = restFitted(b + j);
+        const float rs = len(restFitted(b) - H);
         const float rMin = rs + gap;
         rootR_[s] = rMin;
         if (P > kMaxP || (hang <= 0.0f && flat <= 0.0f)) continue;
         const float hs = (s < mob_.size() && mob_[s] <= 0.0f) ? 0.0f : hang;
-        Y[0] = restC_[b];
+        Y[0] = rBase[0];
+        float needPrev = useSdf ? needOf(rBase[0]) : 0.0f;
         for (size_t j = 1; j < P; ++j) {
-            const V3 d = restC_[b + j] - restC_[b + j - 1];
+            const V3 d = rBase[j] - rBase[j - 1];
             const float L = len(d);
-            if (L < 1e-6f) { Y[j] = Y[j - 1]; continue; }
+            if (L < 1e-6f) { Y[j] = Y[j - 1]; if (useSdf) needPrev = needOf(rBase[j]); continue; }
             const float u = float(j) / float(P - 1);
 
             const float z0h = H.z - 0.6f * rs, z1h = H.z - 0.1f * rs;
-            float sk = std::clamp((restC_[b + j].z - z0h) / std::max(z1h - z0h, 1e-4f), 0.0f, 1.0f);
+            float sk = std::clamp((rBase[j].z - z0h) / std::max(z1h - z0h, 1e-4f), 0.0f, 1.0f);
             sk = sk * sk * (3.0f - 2.0f * sk);
             const float a = hs * (0.35f + 0.65f * u) * (1.0f - sk);
             V3 nd = d * ((1.0f - a) / L) + V3{0, 0, -a};
@@ -4715,7 +5004,7 @@ void StrandSim::buildWetShape(const Params& p) {
                 y = H + r * ((rMin + (rl - rMin) * (1.0f - k)) / rl);
             }
 
-            const float rLim = std::min(rMin, len(restC_[b + j] - H));
+            const float rLim = std::min(rMin, len(rBase[j] - H));
             for (int it = 0; it < 2; ++it) {
                 r = y - H;
                 rl = len(r);
@@ -4724,9 +5013,41 @@ void StrandSim::buildWetShape(const Params& p) {
                 const float el = len(e);
                 if (el > 1e-6f) y = Y[j - 1] + e * (L / el);
             }
+            if (useSdf) {
+                const float needJ = needOf(rBase[j]);
+                for (int it = 0; it < 4; ++it) {
+                    float sd = 0.0f;
+                    V3 nSkin;
+                    if (!sdfOutNormalSkin(y, sd, nSkin) || sd >= needJ - 1e-4f) break;
+                    y += nSkin * (needJ - sd);
+                    const V3 e = y - Y[j - 1];
+                    const float el = len(e);
+                    if (el > 1e-6f) y = Y[j - 1] + e * (L / el);
+                }
+                V3 M = (Y[j - 1] + y) * 0.5f;
+                const float needMid = std::min({needPrev, needJ, needOf((rBase[j - 1] + rBase[j]) * 0.5f)});
+                float sdM = 0.0f;
+                V3 nM;
+                if (sdfOutNormalSkin(M, sdM, nM) && sdM < needMid - 0.01f) {
+                    M += nM * (needMid - sdM);
+                    const V3 em = M - Y[j - 1];
+                    const float eml = len(em);
+                    if (eml > 1e-6f) y = Y[j - 1] + em * (L / eml);
+                    for (int it = 0; it < 2; ++it) {
+                        float sd = 0.0f;
+                        V3 nSkin;
+                        if (!sdfOutNormalSkin(y, sd, nSkin) || sd >= needJ - 1e-4f) break;
+                        y += nSkin * (needJ - sd);
+                        const V3 e = y - Y[j - 1];
+                        const float el = len(e);
+                        if (el > 1e-6f) y = Y[j - 1] + e * (L / el);
+                    }
+                }
+                needPrev = needJ;
+            }
             Y[j] = y;
         }
-        for (size_t j = 0; j < P; ++j) wetFull_[b + j] = Y[j] - restC_[b + j];
+        for (size_t j = 0; j < P; ++j) wetFull_[b + j] = Y[j] - rBase[j];
     }
 
     auto lines = [&](const std::vector<int32_t>& grp, size_t K, std::vector<V3>& out) {
@@ -4738,13 +5059,13 @@ void StrandSim::buildWetShape(const Params& p) {
             const int32_t g = grp[s];
             if (g < 0) continue;
             ++cnt[size_t(g)];
-            for (size_t j = 0; j < P; ++j) m[size_t(g) * P + j] += restC_[s * P + j] + wetFull_[s * P + j];
+            for (size_t j = 0; j < P; ++j) m[size_t(g) * P + j] += restFitted(s * P + j) + wetFull_[s * P + j];
         }
         for (size_t g = 0; g < K; ++g) if (cnt[g]) for (size_t j = 0; j < P; ++j) m[g * P + j] *= 1.0f / float(cnt[g]);
         for (size_t s = 0; s < layout_.cardStrands; ++s) {
             const int32_t g = grp[s];
             if (g < 0) continue;
-            for (size_t j = 0; j < P; ++j) out[s * P + j] = m[size_t(g) * P + j] - (restC_[s * P + j] + wetFull_[s * P + j]);
+            for (size_t j = 0; j < P; ++j) out[s * P + j] = m[size_t(g) * P + j] - (restFitted(s * P + j) + wetFull_[s * P + j]);
         }
     };
     lines(wisp_, wispSeed_.size(), dWispWet_);
@@ -5165,7 +5486,22 @@ V3 StrandSim::fillShift(size_t s) const {
     if (i >= o_.size() || !pointDrawn(uint32_t(i / layout_.points), uint32_t(i % layout_.points))) return {};
     const V3 delta = o_[i] * strandScale(i / layout_.points);
     const float d2 = dot(delta, delta);
-    return d2 > 4.0f ? delta * (2.0f / std::sqrt(d2)) : delta;
+    const V3 shift = d2 > 4.0f ? delta * (2.0f / std::sqrt(d2)) : delta;
+    if (sdf_ && sdfPrevOk_ && sdfLastN_ > 0) {
+        const M34& toSdf = sdfSub_[sdfLastN_ - 1].toSdf;
+        const size_t root = s * layout_.points, end = root + layout_.points;
+        const float childScale = strandScale(s);
+        float weight = 1.0f;
+        for (size_t k = root; k < end; ++k) {
+            if (!pointDrawn(uint32_t(s), uint32_t(k - root))) continue;
+            const V3 to = t_[k] + o_[k] * childScale + shift;
+            const float room = sdf_->distance(toSdf.point(to));
+            if (!(room > 0.02f)) return {};
+            weight = std::min(weight, (room - 0.02f) * 5.0f);
+        }
+        return shift * weight;
+    }
+    return shift;
 }
 
 bool StrandSim::roundDrawn(size_t s, V3* W, V3* dW) const {
@@ -5244,6 +5580,16 @@ bool StrandSim::roundDrawn(size_t s, V3* W, V3* dW) const {
         const float r0 = len(r), lim = std::min({r0, len(restAt(j) - headCentreSkin_), rootR}) - kBendSink;
         const float r1 = len(q);
         if (r1 < lim) share[j] = std::clamp((r0 - lim) / std::max(r0 - r1, 1e-4f), 0.0f, 1.0f);
+    }
+    if (sdf_ && sdfPrevOk_ && sdfLastN_ > 0) {
+        const M34& toSdf = sdfSub_[sdfLastN_ - 1].toSdf;
+        for (size_t j = 1; j < P; ++j) {
+            if (!(share[j] > 0.0f) || dot(dW[j], dW[j]) <= 1e-8f) continue;
+            const float d0 = sdf_->distance(toSdf.point(W0[j]));
+            const float d1 = sdf_->distance(toSdf.point(W0[j] + dW[j]));
+            const float req = std::min(0.08f, d0);
+            if (d1 < req - 0.005f) share[j] = std::min(share[j], std::clamp((d0 - req) / std::max(d0 - d1, 1e-4f), 0.0f, share[j]));
+        }
     }
     for (size_t j = 2; j < P; ++j) share[j] = std::min(share[j], share[j - 1] + kBendShare);
     for (size_t j = P - 1; j-- > 1;) share[j] = std::min(share[j], share[j + 1] + kBendShare);
@@ -5361,6 +5707,33 @@ void StrandSim::write(float* dyn, const WriteGuard* guard, const TangentOut* tan
     };
 
     const auto& drawMats = shellMats ? *shellMats : lastMats_;
+    bool sdfWriteOn = nW > 0 && sdf_ && sdfLastN_ > 0 && skinToSdfOk_ && drawMats.size() > headBone_;
+    SdfFrame sdfWriteFrame{};
+    if (sdfWriteOn) {
+        const M34 W = drawMats[headBone_] * sdfToSkin_;
+        M3 inv;
+        sdfWriteOn = finite(V3{W.m[0][3], W.m[1][3], W.m[2][3]}) && invertLinear(W, inv);
+        if (sdfWriteOn) {
+            for (int r = 0; r < 3; ++r)
+                for (int q = 0; q < 3; ++q) { sdfWriteFrame.toSdf.m[r][q] = inv.m[r][q]; sdfWriteFrame.nrm.m[r][q] = inv.m[q][r]; }
+            const V3 nt = inv.mul(V3{W.m[0][3], W.m[1][3], W.m[2][3]}) * -1.0f;
+            sdfWriteFrame.toSdf.m[0][3] = nt.x; sdfWriteFrame.toSdf.m[1][3] = nt.y; sdfWriteFrame.toSdf.m[2][3] = nt.z;
+            const float det = W.m[0][0] * (W.m[1][1] * W.m[2][2] - W.m[1][2] * W.m[2][1]) -
+                              W.m[0][1] * (W.m[1][0] * W.m[2][2] - W.m[1][2] * W.m[2][0]) +
+                              W.m[0][2] * (W.m[1][0] * W.m[2][1] - W.m[1][1] * W.m[2][0]);
+            sdfWriteFrame.scale = std::cbrt(std::fabs(det));
+            const V3 glo = sdf_->lo(), ghi = sdf_->hi();
+            sdfWriteFrame.lo = {1e30f, 1e30f, 1e30f};
+            sdfWriteFrame.hi = {-1e30f, -1e30f, -1e30f};
+            for (int cnr = 0; cnr < 8; ++cnr) {
+                const V3 w = W.point({(cnr & 1) ? ghi.x : glo.x, (cnr & 2) ? ghi.y : glo.y, (cnr & 4) ? ghi.z : glo.z});
+                sdfWriteFrame.lo = {std::min(sdfWriteFrame.lo.x, w.x), std::min(sdfWriteFrame.lo.y, w.y), std::min(sdfWriteFrame.lo.z, w.z)};
+                sdfWriteFrame.hi = {std::max(sdfWriteFrame.hi.x, w.x), std::max(sdfWriteFrame.hi.y, w.y), std::max(sdfWriteFrame.hi.z, w.z)};
+            }
+            sdfWriteOn = std::isfinite(sdfWriteFrame.scale) && sdfWriteFrame.scale > 1e-3f && finite(sdfWriteFrame.lo) && finite(sdfWriteFrame.hi);
+        }
+    }
+    const SdfQ writeSdf{sdf_.get(), &sdfWriteFrame, lastSdfMargin_};
 
     auto posed = [&](const PointSkin& sk) {
         M34 M = M34::zero();
@@ -5446,14 +5819,61 @@ void StrandSim::write(float* dyn, const WriteGuard* guard, const TangentOut* tan
                     const float rl = len(r);
                     if (rl > 1e-4f && rl < rLim) v = headCentreSkin_ + r * (rLim / rl);
                 }
+                if (sdf_ && skinToSdfOk_ && j > 0) {
+                    const bool headSpace = s < headRows_.size() && j < headRows_[s];
+                    const V3 ref0 = headSpace
+                        ? (rb + d + (i < wetEff_.size() ? wetEff_[i] : V3{}))
+                        : (rb + ((wk_i > 1e-4f && i < wetFull_.size()) ? wetFull_[i] * wk_i : V3{}));
+                    V3 pTest = headSpace ? v : (ref0 + wetShape);
+                    V3 q1 = skinToSdf_.point(pTest);
+                    if (sdf_->contains(q1)) {
+                        const V3 q0 = skinToSdf_.point(ref0);
+                        const float d0 = sdf_->contains(q0) ? sdf_->distance(q0) : 1e30f;
+                        const bool scalpZone = q1.z >= -4.5f && (q1.y <= 2.0f || q1.z >= 5.0f);
+                        const float limClear = scalpZone ? std::max(wetScalpGap_, 0.80f) : lastSdfMargin_;
+                        const float need = std::min(limClear, d0);
+                        for (int it = 0; it < 2; ++it) {
+                            V3 g;
+                            float d1 = sdf_->distanceGrad(q1, g);
+                            if (!std::isfinite(d1) || d1 >= need - 1e-4f) break;
+                            if (d1 <= -sdf_->band() + 0.05f || dot(g, g) < 1e-6f) {
+                                bool got = false;
+                                if (const SdfMesh* m = sdf_->mesh()) {
+                                    float dm = 0.0f;
+                                    V3 gm;
+                                    if (m->signedDistanceGrad(q1, 1e30f, dm, gm) && dot(gm, gm) > 1e-6f && std::isfinite(dm)) {
+                                        d1 = dm;
+                                        g = gm;
+                                        got = true;
+                                    }
+                                }
+                                if (!got) g = q1 - (sdf_->lo() + sdf_->hi()) * 0.5f;
+                                if (d1 >= need - 1e-4f) break;
+                            }
+                            V3 nSkin{skinToSdf_.m[0][0] * g.x + skinToSdf_.m[1][0] * g.y + skinToSdf_.m[2][0] * g.z,
+                                     skinToSdf_.m[0][1] * g.x + skinToSdf_.m[1][1] * g.y + skinToSdf_.m[2][1] * g.z,
+                                     skinToSdf_.m[0][2] * g.x + skinToSdf_.m[1][2] * g.y + skinToSdf_.m[2][2] * g.z};
+                            const float nl = len(nSkin);
+                            if (!(nl > 1e-6f) || !std::isfinite(nl)) break;
+                            nSkin *= 1.0f / nl;
+                            const V3 push = nSkin * (need - d1);
+                            pTest += push;
+                            v += push;
+                            q1 = skinToSdf_.point(pTest);
+                        }
+                    }
+                }
             }
             cen[j] = v;
         }
       }
 
+      const bool stepSdfOn = sdf_ && sdfLastN_ > 0;
+      const SdfQ stepSdf{sdf_.get(), stepSdfOn ? &sdfSub_[sdfLastN_ - 1] : nullptr, lastSdfMargin_};
       M3 rootFwd;
       if (shaped && P <= kMaxP && inv_.size() == size_t(layout_.strands) * P && wetRootFwd(s, rootFwd)) {
           V3 qPrev{}, wPrev{};
+          float pSd = 1e30f;
           for (size_t j = 0; j < P; ++j) {
               const size_t i = s * P + j;
 
@@ -5462,11 +5882,51 @@ void StrandSim::write(float* dyn, const WriteGuard* guard, const TangentOut* tan
               if (i < wetEff_.size()) base += wetEff_[i];
               const V3 drawnW = tBone_[i] + dW0;
               V3 q = drawnW + rootFwd.mul(cen[j] - base);
-              if (j > 0) {
+              if (j == 0) {
+                  if (stepSdfOn) stepSdf.dist(q, pSd);
+              } else {
                   const float L = len(drawnW - wPrev);
                   const V3 e = q - qPrev;
                   const float el = len(e);
                   if (el > 1e-6f) q = qPrev + e * (L / el);
+                  if (stepSdfOn) {
+                      const V3 qSdf = stepSdf.f->toSdf.point(q);
+                      const float lim = (qSdf.z >= -4.5f && (qSdf.y <= 2.0f || qSdf.z >= 5.0f))
+                          ? std::max(stepSdf.margin, std::max(wetScalpGap_, 0.80f) * stepSdf.f->scale)
+                          : stepSdf.margin;
+                      float sd = 1e30f;
+                      float dDrawn = 1e30f;
+                      bool haveDrawn = false;
+                      auto getDrawn = [&]() {
+                          if (!haveDrawn) { stepSdf.dist(drawnW, dDrawn); haveDrawn = true; }
+                          return dDrawn;
+                      };
+                      if (stepSdf.dist(q, sd) && sd < lim) {
+                          const float nd = std::min(lim, getDrawn());
+                          if (sd < nd - 1e-4f && sdfTurn(stepSdf, qPrev, q, L, nd, true))
+                              stepSdf.dist(q, sd);
+                      }
+                      if (sd < lim + 1.0f || pSd < lim + 1.0f) {
+                          const V3 mid = (qPrev + q) * 0.5f;
+                          float sm = 0.0f;
+                          if (stepSdf.dist(mid, sm) && sm < lim - kSdfMidTol) {
+                              float dPrevRef = 1e30f, dMidRef = 1e30f;
+                              stepSdf.dist(wPrev, dPrevRef);
+                              stepSdf.dist((wPrev + drawnW) * 0.5f, dMidRef);
+                              const float nm = std::min({lim, dPrevRef, getDrawn(), dMidRef});
+                              V3 m2 = mid;
+                              if (sm < nm - kSdfMidTol && sdfTurn(stepSdf, qPrev, m2, 0.5f * L, nm - 0.5f * kSdfMidTol, true)) {
+                                  q = qPrev + (m2 - qPrev) * 2.0f;
+                                  float sdPost = 1e30f;
+                                  const float nd = std::min(lim, getDrawn());
+                                  if (stepSdf.dist(q, sdPost) && sdPost < nd - 1e-4f)
+                                      sdfTurn(stepSdf, qPrev, q, L, nd, true);
+                                  stepSdf.dist(q, sd);
+                              }
+                          }
+                      }
+                      pSd = sd;
+                  }
               }
               const V3 m = inv_[i].mul(q - drawnW);
               if (finite(m)) cen[j] = base + m;
@@ -5522,7 +5982,7 @@ void StrandSim::write(float* dyn, const WriteGuard* guard, const TangentOut* tan
               bool turned = false;
               for (int round = 0; round < 2; ++round) {
                   bool hit = false;
-                  for (size_t k = 0; k < nh; ++k) hit |= turnSegOut(W[j - 1], W[j], L, *hits[k], guard->colliderMargin);
+                  for (size_t k = 0; k < nh; ++k) hit |= turnSegOut(W[j - 1], W[j], L, *hits[k], guard->colliderMargin, &W0[j]);
                   if (!hit) break;
                   any = turned = true;
               }
@@ -5551,6 +6011,86 @@ void StrandSim::write(float* dyn, const WriteGuard* guard, const TangentOut* tan
               }
           }
           guardMoved = any;
+      }
+      if (sdfWriteOn && guardMoved && P <= kMaxP) {
+          M34 Ms[kMaxP];
+          V3 W0[kMaxP], W[kMaxP];
+          float segL[kMaxP];
+          V3 lo{}, hi{};
+          for (size_t j = 0; j < P; ++j) {
+              Ms[j] = posed(skin_[s * P + j]);
+              W0[j] = W[j] = Ms[j].point(cen[j]);
+              segL[j] = j ? len(W[j] - W[j - 1]) : 0.0f;
+              if (j == 0) lo = hi = W[0];
+              lo = {std::min(lo.x, W[j].x), std::min(lo.y, W[j].y), std::min(lo.z, W[j].z)};
+              hi = {std::max(hi.x, W[j].x), std::max(hi.y, W[j].y), std::max(hi.z, W[j].z)};
+          }
+          if (!(sdfWriteFrame.lo.x > hi.x || sdfWriteFrame.hi.x < lo.x || sdfWriteFrame.lo.y > hi.y || sdfWriteFrame.hi.y < lo.y ||
+                sdfWriteFrame.lo.z > hi.z || sdfWriteFrame.hi.z < lo.z)) {
+              float wNeed[kMaxP];
+              uint64_t wHave = 0;
+              auto wNeedOf = [&](size_t j) {
+                  if (!((wHave >> j) & 1u)) {
+                      const V3 q = skinToSdf_.point(restBase(s * P + j));
+                      const float d = sdf_->contains(q) ? sdf_->distance(q) * sdfWriteFrame.scale : 1e30f;
+                      wNeed[j] = std::min(writeSdf.margin, d);
+                      wHave |= 1ull << j;
+                  }
+                  return wNeed[j];
+              };
+              bool wMoved = false;
+              float pSd = 1e30f;
+              { float d0 = 0.0f; if (writeSdf.dist(W[0], d0)) pSd = d0; }
+              for (size_t j = 1; j < P; ++j) {
+                  if (wMoved) {
+                      const V3 e = W[j] - W[j - 1];
+                      const float el = len(e);
+                      if (el > 1e-6f) W[j] = W[j - 1] + e * (segL[j] / el);
+                  }
+                  float sd = 1e30f;
+                  if (writeSdf.dist(W[j], sd) && sd < writeSdf.margin) {
+                      const float nd = wNeedOf(j);
+                      if (sd < nd - 1e-4f && sdfTurn(writeSdf, W[j - 1], W[j], segL[j], nd, true)) {
+                          wMoved = true;
+                          writeSdf.dist(W[j], sd);
+                      }
+                      if (sd < nd - 0.02f && sdfPush(writeSdf, W[j], nd)) {
+                          wMoved = true;
+                          writeSdf.dist(W[j], sd);
+                      }
+                  }
+                  if (sd < writeSdf.margin + 1.0f || pSd < writeSdf.margin + 1.0f) {
+                      const V3 m = (W[j - 1] + W[j]) * 0.5f;
+                      float sm = 0.0f;
+                      if (writeSdf.dist(m, sm) && sm < writeSdf.margin - kSdfMidTol) {
+                          const V3 rmid = (restBase(s * P + j - 1) + restBase(s * P + j)) * 0.5f;
+                          const V3 qm = skinToSdf_.point(rmid);
+                          const float dm = sdf_->contains(qm) ? sdf_->distance(qm) * sdfWriteFrame.scale : 1e30f;
+                          const float nm = std::min({wNeedOf(j - 1), wNeedOf(j), dm});
+                          V3 m2 = m;
+                          if (sm < nm - kSdfMidTol && sdfTurn(writeSdf, W[j - 1], m2, 0.5f * segL[j], nm - 0.5f * kSdfMidTol, true)) {
+                              W[j] = W[j - 1] + (m2 - W[j - 1]) * 2.0f;
+                              wMoved = true;
+                              float sdPost = 1e30f;
+                              if (writeSdf.dist(W[j], sdPost) && sdPost < wNeedOf(j) - 1e-4f)
+                                  sdfTurn(writeSdf, W[j - 1], W[j], segL[j], wNeedOf(j), true);
+                          }
+                      }
+                  }
+                  pSd = sd;
+              }
+              if (wMoved) {
+                  for (size_t j = 1; j < P; ++j) {
+                      const V3 dw = W[j] - W0[j];
+                      if (dot(dw, dw) <= 1e-10f) continue;
+                      M3 invM;
+                      if (invertLinear(Ms[j], invM)) {
+                          const V3 dc = invM.mul(dw);
+                          if (finite(dc)) cen[j] += dc;
+                      }
+                  }
+              }
+          }
       }
 
       if (rootHide_.size() == size_t(layout_.strands) && rootHide_[s] > 0 && rootHide_[s] < P) {

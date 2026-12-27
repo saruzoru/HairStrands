@@ -139,8 +139,8 @@ RE::BSLightingShaderMaterialBase* MaterialOf(RE::BSGeometry* g) {
 }
 
 void SetCulled(ShapeSlot& sl, bool cull) {
-    if (sl.culled == cull || !sl.shape) return;
-    sl.shape->SetAppCulled(cull);
+    if (!sl.shape) return;
+    if (sl.shape->GetAppCulled() != cull) sl.shape->SetAppCulled(cull);
     sl.culled = cull;
 }
 
@@ -398,16 +398,21 @@ void MirrorLook(Set& s) {
         lm->specularPower = hm->specularPower;
         lm->specularColorScale = hm->specularColorScale;
         lm->specularColor = hm->specularColor;
-        if (tint && lm->GetFeature() == RE::BSShaderMaterial::Feature::kHairTint)
-            static_cast<RE::BSLightingShaderMaterialHairTint*>(lm)->tintColor = static_cast<RE::BSLightingShaderMaterialHairTint*>(hm)->tintColor;
+        if (tint && lm->GetFeature() == RE::BSShaderMaterial::Feature::kHairTint) {
+            auto& t = static_cast<RE::BSLightingShaderMaterialHairTint*>(lm)->tintColor;
+            t = static_cast<RE::BSLightingShaderMaterialHairTint*>(hm)->tintColor;
+            if (Cfg().coatPass && (s.player || Cfg().npcWetLook) && s.wetSeen > 0.01f) {
+                const float w = s.wetSeen, k = 1.0f - std::clamp(Cfg().coatSky, 0.0f, 0.9f) * w;
+                const float mx = std::max({t.red, t.green, t.blue, 1e-3f});
+                auto f = [&](float c) { return c * k * std::pow(std::max(c / mx, 0.05f), 0.6f * w); };
+                t = {f(t.red), f(t.green), f(t.blue)};
+            }
+        }
     }
 }
 
 bool HeadgearWorn(RE::Actor* a) {
-    using Slot = RE::BGSBipedObjectForm::BipedObjectSlot;
-    for (Slot sl : {Slot::kHead, Slot::kHair, Slot::kLongHair, Slot::kCirclet})
-        if (hsp::helmet::WornArmor(a, sl)) return true;
-    return false;
+    return hsp::helmet::HeadgearShelterClass(a) > 0;
 }
 
 auto& g_deferred = *new std::vector<std::unique_ptr<Set>>();
@@ -723,6 +728,7 @@ void FlushDeferred() {
 bool Maintain(Set& s, RE::Actor* actor, const hs::StrandSim& sim) {
     const auto& c = Cfg();
     ++s.frames;
+    s.wetSeen = std::clamp(sim.lookWetness(), 0.0f, 1.0f);
     SyncBones(s);
     bool want = c.enabled && c.hairLayers && (s.player || c.hairLayersNPCs) && actor && Alive(s);
     auto* ui = s.player ? RE::UI::GetSingleton() : nullptr;
@@ -732,7 +738,8 @@ bool Maintain(Set& s, RE::Actor* actor, const hs::StrandSim& sim) {
 
     if (want && s.lengthOn && !c.hairLayersWithLength) want = false;
 
-    if (want && (s.layer0->GetAppCulled() || s.layer0->GetFlags().any(RE::NiAVObject::Flag::kHidden) || sim.hasHelmetFit())) want = false;
+    if (want && (s.layer0->GetAppCulled() || s.layer0->GetFlags().any(RE::NiAVObject::Flag::kHidden) || sim.hasHelmetFit() ||
+                 hsp::helmet::HairShapeHidden(s.layer0.get(), s.player))) want = false;
     if (want) {
         bool recheck = s.headgearFrame == 0;
         if (s.player) {
@@ -754,7 +761,13 @@ bool Maintain(Set& s, RE::Actor* actor, const hs::StrandSim& sim) {
         auto* cam = RE::Main::WorldRootCamera();
         if (cam) d = cam->world.translate.GetDistance(s.headBone->world.translate);
         const float D = std::max(c.layerDistance, 1.0f);
-        float full = D;
+        float zoom = 1.0f;
+        if (cam) {
+            const float top = cam->GetRuntimeData2().viewFrustum.fTop;
+            if (std::isfinite(top) && top > 0.02f && top < 2.0f) zoom = std::clamp(0.44f / top, 1.0f, 6.0f);
+        }
+        const float dEff = d / zoom;
+        float full = D * zoom;
 
         const float minPx = s.player ? c.layerMinPixelsPlayer : c.layerMinPixels;
         if (!raceMenu && minPx > 0.0f && s.peakWidth > 0.0f) {
@@ -764,14 +777,14 @@ bool Maintain(Set& s, RE::Actor* actor, const hs::StrandSim& sim) {
                 f = (top > 0.05f && top < 5.0f) ? 540.0f / top : 1048.0f;
             }
             const float w = s.peakWidth * std::clamp(c.layerWidth, 0.05f, 2.0f);
-            full = std::min(D, std::max(f * w / minPx, 1.0f));
+            full = std::min(D * zoom, std::max(f * w / minPx, 1.0f));
         }
 
         const float share = !raceMenu && std::isfinite(d) ? std::clamp(full / std::max(d, 1.0f), 0.35f, 1.0f) : 1.0f;
         s.widen = 1.0f / share;
         s.distLimit = D;
         s.distLimitMin = std::min(s.distLimitMin, full);
-        fade = std::isfinite(d) ? std::clamp((D - d) / (0.25f * D), 0.0f, 1.0f) : 0.0f;
+        fade = std::isfinite(dEff) ? std::clamp((D - dEff) / (0.25f * D), 0.0f, 1.0f) : 0.0f;
 
         if (raceMenu) fade = 1.0f;
         fade *= share;
@@ -782,7 +795,13 @@ bool Maintain(Set& s, RE::Actor* actor, const hs::StrandSim& sim) {
         const auto tn = std::chrono::steady_clock::now();
         const float dtS = s.showLast.time_since_epoch().count() ? std::clamp(std::chrono::duration<float>(tn - s.showLast).count(), 0.0f, 0.1f) : 0.0f;
         s.showLast = tn;
-        s.showRamp = want ? std::min(1.0f, s.showRamp + dtS / 0.8f) : 0.0f;
+        if (!want) {
+            if (s.hideFrames < 255) ++s.hideFrames;
+            if (s.hideFrames >= 10) s.showRamp = 0.0f;
+        } else {
+            s.hideFrames = 0;
+            s.showRamp = std::min(1.0f, s.showRamp + dtS / 0.8f);
+        }
         const float r = s.showRamp;
         fade *= r * r * (3.0f - 2.0f * r);
     }
@@ -887,17 +906,30 @@ void Run(Set& s, const hs::StrandSim& sim, const std::vector<hs::M34>& mats, con
     const auto t2 = std::chrono::steady_clock::now();
     s.runMats = mats;
     hs::layers::EvalParams ep = s.jobP;
-    if (!s.skin.empty()) { ep.skin = &s.skin; ep.mats = &s.runMats; }
+    ep.mats = &s.runMats;
+    if (!s.skin.empty()) ep.skin = &s.skin;
     if (!s.tails.empty()) {
         for (std::size_t g = 0; g < s.tails.size(); ++g)
             if (s.tails[g].v && sim.strandReversed(std::uint32_t(g))) s.tails[g].code |= 0x80;
         ep.tails = &s.tails;
     }
     const float wet = std::clamp(sim.lookWetness(), 0.0f, 1.0f);
+    s.wetSeen = wet;
     const bool under = sim.stats().underwater > 0.5f;
     ep.s = under ? 1.0f : 1.0f - std::clamp(p.wetCollapse * wet, 0.0f, 1.0f);
     ep.ws = under ? 1.0f : 1.0f - std::clamp(p.wetThin * wet, 0.0f, 0.9f);
     ep.ws *= std::clamp(Cfg().layerWidth, 0.05f, 2.0f) * s.jobWiden;
+    if (Cfg().collisionsOn && Cfg().p.headSDF && sim.headSDF()) {
+        s.runSdf = sim.headSDFPtr();
+        ep.headSdf = s.runSdf.get();
+        ep.sdfToSkin = sim.sdfToSkin();
+        ep.headBone = sim.headBoneIndex();
+        ep.headSdfClear = 0.08f;
+        ep.headSdfHideDeep = sim.hideDeep();
+    } else {
+        s.runSdf.reset();
+        ep.headSdf = nullptr;
+    }
     for (std::size_t k = 0; k < s.shapes.size(); ++k) s.shapes[k]->evaluated = s.ev.shapeVisible(std::uint32_t(k), ep.fade);
     std::vector<hs::layers::ShapeOut> so;
     ShapeOuts(s, so);

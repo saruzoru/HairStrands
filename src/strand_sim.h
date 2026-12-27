@@ -450,6 +450,9 @@ public:
     EarStats earHideCurves(const std::vector<V3>& centres, size_t P, const std::vector<uint8_t>& drawn,
                            const std::vector<V3>* others, std::vector<uint8_t>& hide) const;
     const HeadSDF* headSDF() const { return sdf_.get(); }
+    std::shared_ptr<const HeadSDF> headSDFPtr() const { return sdf_; }
+    bool hideDeep() const { return hideDeep_; }
+    uint32_t headBoneIndex() const { return headBone_; }
 
     void armSdfProbe(uint32_t every) { probeEvery_ = every ? every : 1; probeReady_ = false; probe_.clear(); }
     bool sdfProbeReady() const { return probeReady_; }
@@ -564,6 +567,7 @@ private:
         V3 guideWetSag{};
         V3 wetSag{};
         float tiltS = 0.0f;
+        float supine = 0.0f;
         float tiltGravW = 0.0f;
         float turb = 0;
         float wet = 0;
@@ -575,7 +579,7 @@ private:
     };
     void strandFrame(size_t s, const std::vector<M34>& mats, int n, float h, bool reset, const Params& p, const Ctx& c);
 
-    void followFrame(size_t s, int n, bool reset, float ease, const Params& p);
+    void followFrame(size_t s, int n, bool reset, float ease, const Params& p, const Ctx& c);
     void buildLeads(uint32_t stride);
     void stepGuides(int n, float h, bool reset, const Params& p, const Ctx& c);
     void computeMobility(const std::vector<float>& mobB, const std::vector<float>& bendB);
@@ -700,6 +704,9 @@ private:
     std::vector<float> wkS_;
     float wetKey_[3] = {-1, -1, -1};
     uint32_t wetMobVersion_ = ~0u;
+    const HeadSDF* wetSdfFor_ = nullptr;
+    uint32_t wetHeadFixVersion_ = ~0u;
+    float wetScalpGap_ = 0.6f;
     void buildWetShape(const Params& p);
 
     void stepFrame(const std::vector<M34>& boneMats, float dt, const Params& p, const FrameInput& in);
@@ -781,6 +788,9 @@ private:
 
     std::shared_ptr<const HeadSDF> sdf_;
     M34 sdfToSkin_{};
+    M34 skinToSdf_{};
+    bool skinToSdfOk_ = false;
+    float lastSdfMargin_ = 0.3f;
 
     std::vector<V3> headFix_;
     const HeadSDF* headFixFor_ = nullptr;

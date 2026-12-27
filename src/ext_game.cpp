@@ -139,6 +139,12 @@ struct SlotBuf {
     std::vector<std::uint8_t> rest8;
     std::shared_ptr<hs::tanq::Queue> q;
     std::atomic<hs::tanq::Queue*> qp{nullptr};
+    RE::FormID uvActor = 0;
+    std::string uvModel;
+    std::uint32_t uvPart = ~0u;
+    float uvLen = -1.0f, uvEndZ = 0.0f, uvRag = 0.0f, uvWidth = 0.0f, uvVar = -1.0f, uvTaper = -1.0f;
+    bool uvValid = false;
+    std::vector<float> uvF;
     SlotBuf() = default;
     SlotBuf(const SlotBuf&) = delete;
     SlotBuf& operator=(const SlotBuf&) = delete;
@@ -316,6 +322,9 @@ struct Part {
     bool uvUp = false;
     std::uint32_t showAt = 0;
     bool culled = true;
+    bool readyToShow = false;
+    std::uint8_t hideFrames = 0;
+    bool tempCulled = false;
 
     std::uintptr_t mvKey = 0;
     std::uint32_t mvRetry = 0;
@@ -374,8 +383,8 @@ std::vector<SetPtr>& Deferred() {
 std::atomic<bool> g_taskQueued{false};
 
 void SetCulled(Part& s, bool cull) {
-    if (s.culled == cull || !s.shape) return;
-    s.shape->SetAppCulled(cull);
+    if (!s.shape) return;
+    if (s.shape->GetAppCulled() != cull) s.shape->SetAppCulled(cull);
     s.culled = cull;
 }
 
@@ -397,11 +406,43 @@ void Evict(Part& o) {
     ReleaseSlot(o);
     o.evicted = true;
     o.wantNow = false;
+    o.readyToShow = false;
     spdlog::info("hair length: '{}' ({:08X}) gives slot {} to the player", o.name, o.actorID, was);
 }
 
-int TakeSlot(Part* s, bool player) {
+struct WarmExt {
+    std::string model;
+    std::chrono::steady_clock::time_point savedAt{};
+    hsp::shell::ActorPtr shellAct;
+    std::vector<hs::Hang::WarmState> parts;
+};
+std::unordered_map<RE::FormID, WarmExt>& WarmCache() {
+    static auto* m = new std::unordered_map<RE::FormID, WarmExt>();
+    return *m;
+}
+void PurgeWarmCache() {
+    if (!g_safePoint) return;
+    const auto now = std::chrono::steady_clock::now();
+    auto& m = WarmCache();
+    for (auto it = m.begin(); it != m.end();) {
+        if (now - it->second.savedAt > std::chrono::seconds(5)) it = m.erase(it);
+        else ++it;
+    }
+}
+
+int TakeSlot(Part* s, bool player, RE::FormID preferActor = 0, const std::string& preferModel = {}, std::uint32_t preferPart = ~0u) {
     Pool& pl = ThePool();
+    if (preferActor && !preferModel.empty()) {
+        for (std::size_t i = 0; i < pl.slots.size(); ++i) {
+            auto& sl = pl.slots[i];
+            if (!sl.user && sl.buf && sl.buf->uvValid && sl.buf->uvActor == preferActor &&
+                sl.buf->uvModel == preferModel && sl.buf->uvPart == preferPart) {
+                sl.user = s;
+                sl.userPlayer = player;
+                return int(i);
+            }
+        }
+    }
     for (std::size_t i = 0; i < pl.slots.size(); ++i)
         if (!pl.slots[i].user) {
             pl.slots[i].user = s;
@@ -425,6 +466,7 @@ void DropBuf(Slot& slot) {
     if (!b) return;
     if (b->q) hs::tanq::Close(*b->q);
     b->qp.store(nullptr, std::memory_order_release);
+    b->uvValid = false;
     if (b->swapped && b->target) { b->target->Release(); b->target = nullptr; }
     if (b->game) { b->game->Release(); b->game = nullptr; }
 }
@@ -477,6 +519,19 @@ bool UploadAll(Part& s, D3D d3d) {
     }
     std::fill(s.dirty.begin(), s.dirty.end(), std::uint8_t(0));
     ++s.fullUploads;
+    if (s.uvHave) {
+        b.uvActor = s.actorID;
+        b.uvModel = s.model;
+        b.uvPart = s.part;
+        b.uvLen = s.hang.lengthNow();
+        b.uvEndZ = s.params.endZ;
+        b.uvRag = s.params.ragged;
+        b.uvWidth = s.params.width;
+        b.uvVar = s.params.variation;
+        b.uvTaper = s.params.taper;
+        b.uvF = s.uvF;
+        b.uvValid = true;
+    }
     return true;
 }
 
@@ -669,6 +724,7 @@ void SetupBuffer(Part& s, D3D d3d) {
 
 bool WriteUV(Part& s) {
     auto& b = *s.buf;
+    b.uvValid = false;
     s.hang.buildUV(s.uvF);
     if (s.uvF.size() != std::size_t(s.verts) * 2 || b.data.size() < std::size_t(s.verts) * b.stride) return false;
     for (std::uint32_t v = 0; v < s.verts; ++v) {
@@ -851,7 +907,7 @@ static std::unique_ptr<Part> AttachPart(Set& grp, const AttachIn& in, std::uint3
     const double initMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
     auto* parent = AttachParentFor(in);
     if (!parent) { why = "no node to attach to"; return nullptr; }
-    set->slot = TakeSlot(set.get(), in.player);
+    set->slot = TakeSlot(set.get(), in.player, set->actorID, set->model, partIdx);
     if (set->slot < 0) { why = std::format("all {} slots of the template are in use", pl.slots.size()); return nullptr; }
     Slot& slot = pl.slots[set->slot];
     auto refuse = [&](std::string w) {
@@ -971,6 +1027,47 @@ static std::unique_ptr<Part> AttachPart(Set& grp, const AttachIn& in, std::uint3
     const auto& wb = sh->worldBound;
     const auto& hp = head->world.translate;
     const char* pn = set->parent->name.c_str();
+    bool uvCacheHit = false;
+    if (slot.buf && slot.buf->target && slot.buf->target == vb && slot.buf->count == nv &&
+        slot.buf->data.size() >= std::size_t(nv) * slot.buf->stride) {
+        auto& b = *slot.buf;
+        set->buf = slot.buf;
+        set->bufTried = true;
+        set->dirty.assign(set->strands, 0);
+        if (b.nbtOk) {
+            std::vector<hs::V3> rest(set->verts);
+            std::vector<float> restW(set->verts);
+            for (std::uint32_t v = 0; v < set->verts; ++v) {
+                rest[v] = {set->restDyn[v * 4], set->restDyn[v * 4 + 1], set->restDyn[v * 4 + 2]};
+                restW[v] = set->restDyn[v * 4 + 3];
+            }
+            std::string twhy;
+            if (hs::buildTangentRest(rest, set->strands, set->points, b.rest8.data(), restW.data(), set->verts, set->tanRest, twhy))
+                set->tanReady = true;
+        }
+        auto closeF = [](float a, float b2) { return std::fabs(a - b2) < 1e-4f; };
+        if (b.uvValid && b.uvActor == set->actorID && b.uvModel == set->model && b.uvPart == partIdx &&
+            closeF(set->params.length, b.uvLen) && closeF(set->params.endZ, b.uvEndZ) &&
+            closeF(set->params.ragged, b.uvRag) && closeF(set->params.width, b.uvWidth) &&
+            closeF(set->params.variation, b.uvVar) && closeF(set->params.taper, b.uvTaper) &&
+            b.uvF.size() == std::size_t(nv) * 2) {
+            set->uvF = b.uvF;
+            set->uvHave = true;
+            set->uvSeen = set->hang.uvVersion();
+            set->uvUp = true;
+            set->showAt = 0;
+            set->uvFresh = false;
+            set->fullPending = false;
+            uvCacheHit = true;
+        } else {
+            if (b.nbtOk)
+                for (std::uint32_t v = 0; v < b.count; ++v)
+                    std::memcpy(&b.data[std::size_t(v) * b.stride + b.nbtOff], &b.rest8[std::size_t(v) * 8], 8);
+            set->uvHave = set->uvFresh = set->uvUp = false;
+            set->fullPending = false;
+        }
+    }
+    (void)uvCacheHit;
     spdlog::info("hair length: '{}' ({:08X}): slot {} of {} ('{}': {} ribbons x {} points, {} vertices) attached under '{}' (flags {:#x}); "
                  "{} chains, {} ribbons with a parent{}, {:.0f}% of the hair's strands fall, longest {:.1f} units, built in {:.1f} ms; head bone "
                  "'{}'{}, spine {}; hair material {}, shadows cast {} / receive {}{}; vertex buffer {} ({} bytes, D3D usage {}), NiSkinPartition {} "
@@ -1010,8 +1107,21 @@ bool Alive(const Set& g) {
     return true;
 }
 
-void Detach(SetPtr sp, const std::string& why, bool safePoint) {
+void Detach(SetPtr sp, const std::string& why, bool safePoint, bool preserveWarm) {
     if (!sp) return;
+    if (preserveWarm && sp->player && !sp->parts.empty()) {
+        WarmExt w;
+        w.model = sp->parts[0]->model;
+        w.savedAt = std::chrono::steady_clock::now();
+        w.parts.reserve(sp->parts.size());
+        for (const auto& pp : sp->parts) {
+            hs::Hang::WarmState ws;
+            if (pp && pp->hangOk) pp->hang.saveWarmState(ws);
+            w.parts.push_back(std::move(ws));
+        }
+        if (safePoint && sp->shellAct) w.shellAct = std::move(sp->shellAct);
+        WarmCache()[sp->actorID] = std::move(w);
+    }
     for (auto& pp : sp->parts) {
         Part& s = *pp;
         SetCulled(s, true);
@@ -1019,6 +1129,7 @@ void Detach(SetPtr sp, const std::string& why, bool safePoint) {
         const int was = s.slot;
         ReleaseSlot(s);
         s.wantNow = false;
+        s.readyToShow = false;
         spdlog::info("hair length: '{}' ({:08X}): detached ({}), slot {} released{}", s.name, s.actorID, why, was,
                      safePoint ? "" : "; taken out of the scene at the next safe point");
     }
@@ -1033,6 +1144,10 @@ void Detach(SetPtr sp, const std::string& why, bool safePoint) {
     if (g_taskQueued.exchange(true)) return;
     if (auto* tasks = SKSE::GetTaskInterface()) tasks->AddTask([] { FlushDeferred(); });
     else g_taskQueued = false;
+}
+
+void ClearWarmCache() {
+    WarmCache().clear();
 }
 
 void SetSafePoint(bool safe) { g_safePoint = safe; }
@@ -1054,7 +1169,7 @@ std::uint32_t ParentCuts(const Set& s, std::uint32_t strands, std::vector<std::u
     out.assign(strands, 255);
     std::uint32_t n = 0;
     for (const auto& pp : s.parts) {
-        if (!pp || !pp->hangOk || pp->culled) continue;
+        if (!pp || !pp->hangOk || (pp->culled && !pp->tempCulled)) continue;
         const std::uint32_t K = pp->hang.strands();
         for (std::uint32_t k = 0; k < K; ++k) {
             if (!pp->hang.ribbonDrawn(k)) continue;
@@ -1182,17 +1297,36 @@ static bool PartMaintain(Part& s, RE::Actor* actor, const hs::StrandSim& sim, co
     ++s.tick;
     ++s.frames;
     s.params = p;
-    bool want = c.enabled && actor && s.hangOk && !s.dead && s.slot >= 0 && PartAlive(s);
+    const bool hardOk = c.enabled && actor && s.hangOk && !s.dead && s.slot >= 0 && PartAlive(s);
     s.raceMenu = false;
-    if (want && s.player) {
+    if (hardOk && s.player) {
         auto* ui = RE::UI::GetSingleton();
         s.raceMenu = ui && ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME);
     }
-    if (want && s.player && !s.raceMenu)
-        if (auto* pc = RE::PlayerCamera::GetSingleton(); pc && pc->IsInFirstPerson()) want = false;
+    bool hiddenNow = false;
+    if (hardOk && s.player && !s.raceMenu)
+        if (auto* pc = RE::PlayerCamera::GetSingleton(); pc && pc->IsInFirstPerson()) hiddenNow = true;
 
     (void)sim;
-    if (want && hsp::helmet::HairShapeHidden(s.layer0.get())) want = false;
+    if (hardOk && !hiddenNow && hsp::helmet::HairShapeHidden(s.layer0.get(), s.player && s.parent.get() == s.layer0Parent.get())) hiddenNow = true;
+    bool want = false;
+    if (!hardOk) {
+        want = false;
+        s.hideFrames = 0;
+        s.tempCulled = false;
+    } else if (hiddenNow) {
+        SetCulled(s, true);
+        s.tempCulled = true;
+        if (s.hideFrames < 255) ++s.hideFrames;
+        want = s.wantPrev && s.hideFrames < 10;
+    } else {
+        want = true;
+        s.hideFrames = 0;
+        if (s.tempCulled) {
+            s.tempCulled = false;
+            if (s.readyToShow && s.anyShown) SetCulled(s, false);
+        }
+    }
 
     if (want && !s.wantPrev) s.hang.reset();
     s.wantPrev = want;
@@ -1247,6 +1381,7 @@ static bool PartMaintain(Part& s, RE::Actor* actor, const hs::StrandSim& sim, co
 bool Maintain(Set& g, RE::Actor* actor, const hs::StrandSim& sim, const hs::HangParams& p) {
     ++g.tick;
     ++g.frames;
+    PurgeWarmCache();
     bool want = false;
     for (auto& pp : g.parts) want = PartMaintain(*pp, actor, sim, p) || want;
 
@@ -1486,9 +1621,10 @@ static void PartPresent(Part& s, D3D d3d) {
             }
             show = s.uvUp && s.serial >= s.showAt && s.anyShown;
         }
-        SetCulled(s, !show);
+        s.readyToShow = show;
         ++s.presents;
-        s.shownFrames += show ? 1u : 0u;
+    } else if (!s.wantNow || !s.jobWant || !s.shape) {
+        s.readyToShow = false;
     }
     s.msMain += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -1496,6 +1632,23 @@ static void PartPresent(Part& s, D3D d3d) {
 void Present(Set& g, D3D d3d) {
     const auto t0 = std::chrono::steady_clock::now();
     for (auto& pp : g.parts) PartPresent(*pp, d3d);
+    bool allReady = true;
+    if (g.useParts > 1) {
+        if (g.parts.size() < g.useParts) {
+            allReady = false;
+        } else {
+            for (const auto& pp : g.parts) {
+                if (!pp || pp->dead || pp->slot < 0 || !pp->wantNow) continue;
+                if (!pp->readyToShow) { allReady = false; break; }
+            }
+        }
+    }
+    for (auto& pp : g.parts) {
+        if (!pp) continue;
+        const bool show = allReady && pp->readyToShow && pp->wantNow && !pp->tempCulled && !pp->dead && pp->slot >= 0;
+        SetCulled(*pp, !show);
+        if (pp->presents) pp->shownFrames += show ? 1u : 0u;
+    }
     g.msMain += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
@@ -1525,7 +1678,9 @@ bool RegisterMV(Part& s) {
 
 static void PartSubmitMotion(Part& s, bool workerBusy, std::uint32_t tick) {
     if (!s.shape || !s.headBone || !s.skinBone || s.slot < 0) return;
-    if (s.culled || s.shape->GetAppCulled()) return;
+    if (s.culled || s.shape->GetAppCulled() ||
+        hsp::helmet::HairShapeHidden(s.layer0.get()) ||
+        hsp::helmet::HairShapeHidden(s.shape.get())) return;
     if (s.mvKey && !workerBusy && s.uvHave && s.mvUvVersion != s.uvSeen) {
         if (s.mvUvPending != s.uvSeen) {
             s.mvUvPending = s.uvSeen;
@@ -1560,7 +1715,8 @@ std::uint32_t SubmitCoat(Set& g, const hs::StrandSim& sim, float wet, const floa
     std::uint32_t sent = 0;
     for (auto& pp : g.parts) {
         Part& s = *pp;
-        const bool want = wet > 0.01f && s.mvKey && s.hangOk && !s.dead && s.slot >= 0 && !s.culled;
+        const bool want = wet > 0.01f && s.mvKey && s.hangOk && !s.dead && s.slot >= 0 && !s.culled &&
+                          !hsp::helmet::HairShapeHidden(s.layer0.get()) && !hsp::helmet::HairShapeHidden(s.shape.get());
         if (!want) {
             if (s.coatHanded && s.mvKey) hsp::render::SubmitHairCoat(s.mvKey, nullptr, 0, nullptr, nullptr, nullptr);
             s.coatSent = s.coatHanded = false;
@@ -1571,7 +1727,7 @@ std::uint32_t SubmitCoat(Set& g, const hs::StrandSim& sim, float wet, const floa
         const std::uint32_t K = std::min<std::uint32_t>(s.hang.strands(), s.strands);
         for (std::uint32_t k = 0; k < K; ++k) {
             const std::int32_t par = s.hang.parentOf(k);
-            if (par < 0) continue;
+            if (par < 0 || !s.hang.ribbonDrawn(k)) continue;
             coat[k] = wet * sim.strandPatch(std::uint32_t(par));
             id[k] = float(par);
         }
@@ -1611,11 +1767,25 @@ static void LogMarked(const Set& g, const hs::HangMarks* marks) {
 }
 
 SetPtr TryAttach(const AttachIn& in, std::string& why, bool* final) {
+    PurgeWarmCache();
     SetPtr set(new Set());
     set->name = in.name;
     set->actorID = in.actor ? in.actor->GetFormID() : 0;
     set->player = in.player;
     set->asked = in.parts;
+    WarmExt warm;
+    bool warmHit = false;
+    if (in.player) {
+        auto& wc = WarmCache();
+        if (auto it = wc.find(set->actorID); it != wc.end()) {
+            if (it->second.model == in.model &&
+                std::chrono::steady_clock::now() - it->second.savedAt < std::chrono::seconds(5)) {
+                warm = std::move(it->second);
+                warmHit = true;
+            }
+            wc.erase(it);
+        }
+    }
     auto first = AttachPart(*set, in, 0, why, final);
     if (!first) return nullptr;
 
@@ -1625,7 +1795,42 @@ SetPtr TryAttach(const AttachIn& in, std::string& why, bool* final) {
     set->useParts = std::max<std::uint32_t>(first->st.parts, 1);
     const std::uint32_t candidates = first->st.candidates;
     set->parts.push_back(std::move(first));
-    set->moreDone = set->useParts <= 1;
+    if (warmHit && warm.shellAct) set->shellAct = std::move(warm.shellAct);
+    const bool attachAll = (in.attachAll || warmHit) && set->useParts > 1;
+    if (attachAll) {
+        for (std::uint32_t part = 1; part < set->useParts; ++part) {
+            std::string w2;
+            bool f2 = false;
+            auto next = AttachPart(*set, in, part, w2, &f2);
+            if (!next) {
+                spdlog::info("hair length: '{}' ({:08X}): part {} of {} not attached immediately: {}", set->name, set->actorID, part + 1, set->useParts, w2);
+                break;
+            }
+            set->parts.push_back(std::move(next));
+        }
+    }
+    set->moreDone = set->parts.size() >= set->useParts;
+    if (warmHit) {
+        std::uint32_t restored = 0, uvHits = 0;
+        for (std::size_t i = 0; i < set->parts.size(); ++i) {
+            auto& pp = *set->parts[i];
+            if (i < warm.parts.size() && pp.hangOk && pp.hang.restoreWarmState(warm.parts[i])) {
+                pp.ran = true;
+                ++restored;
+                if (pp.uvUp && pp.buf && std::fabs(pp.hang.lengthNow() - pp.buf->uvLen) < 1e-4f) {
+                    pp.uvSeen = pp.hang.uvVersion();
+                    ++uvHits;
+                } else if (pp.uvUp) {
+                    pp.uvHave = pp.uvUp = pp.uvFresh = pp.fullPending = false;
+                }
+            } else if (pp.uvUp) {
+                ++uvHits;
+            }
+        }
+        spdlog::info("hair length: '{}' ({:08X}): warm re-attach ({}/{} parts, {} restored, body shell {}, {} GPU UV cache hits)",
+                     set->name, set->actorID, set->parts.size(), set->useParts, restored,
+                     set->shellAct ? "kept" : "none", uvHits);
+    }
     if (!set->moreDone)
         spdlog::info("hair length: '{}' ({:08X}): {} of its strands can be made longer, {} ribbons per slot: {} slots will be used ({} allowed by "
                      "iHairLengthPlayerSlots, {} in the template); the other parts attach on the next frames",
@@ -1656,7 +1861,7 @@ void AttachMore(Set& g, const AttachIn& in) {
         ++g.moreTries;
         if (final || g.moreTries >= 8) {
             g.moreDone = true;
-            spdlog::info("hair length: '{}' ({:08X}): part {} of {} not attached: {} (not tried again; the added hair stays at {} of {} parts)", g.name,
+            spdlog::info("hair length: '{}' ({:08X}): part {} of {} not attached: {} (not tried again; the added hair stays hidden with {} of {} parts)", g.name,
                          g.actorID, part + 1, g.useParts, why, g.parts.size(), g.useParts);
         } else {
             if (g.moreTries == 1)
@@ -1669,7 +1874,7 @@ void AttachMore(Set& g, const AttachIn& in) {
     PartMaintain(*next, in.actor, *in.sim, in.params);
     g.parts.push_back(std::move(next));
     g.moreTries = 0;
-    g.moreTick = g.tick + 1;
+    g.moreTick = g.tick;
     if (g.parts.size() < g.useParts) return;
     g.moreDone = true;
     std::uint32_t ribbons = 0;

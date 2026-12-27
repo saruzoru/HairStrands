@@ -669,6 +669,88 @@ EvalStats Evaluator::run(const V3* Gd, const EvalParams& p, const ShapeOut* out,
             for (int r = 0; r < 3; ++r) m.m[r][3] -= p.bone.m[r][3];
     }
     const bool viewOn = okBone && (faceK > 0.0f || minHalfK > 0.0f);
+
+    M34 sdfSkinToSdf{};
+    float sdfScale = 1.0f;
+    bool sdfOk = false;
+    std::vector<M34> sdfBoneToSdf;
+    std::vector<M34> sdfSdfToBone;
+    M34 sdfSingleToSdf{};
+    M34 sdfSdfToSingle{};
+    bool sdfUseBones = false;
+    auto invertAff = [](const M34& m, M34& out) -> bool {
+        M3 inv;
+        if (!invertLinear(m, inv)) return false;
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c) out.m[r][c] = inv.m[r][c];
+        const V3 t = inv.mul(V3{m.m[0][3], m.m[1][3], m.m[2][3]}) * -1.0f;
+        out.m[0][3] = t.x; out.m[1][3] = t.y; out.m[2][3] = t.z;
+        return true;
+    };
+    auto mulAff = [](const M34& a, const M34& b) -> M34 {
+        M34 r = M34::zero();
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j)
+                r.m[i][j] = a.m[i][0] * b.m[0][j] + a.m[i][1] * b.m[1][j] + a.m[i][2] * b.m[2][j];
+            r.m[i][3] = a.m[i][0] * b.m[0][3] + a.m[i][1] * b.m[1][3] + a.m[i][2] * b.m[2][3] + a.m[i][3];
+        }
+        return r;
+    };
+    if (p.headSdf && !p.legacyExtrapolate && invertAff(p.sdfToSkin, sdfSkinToSdf)) {
+        const M34& A = p.sdfToSkin;
+        const float det = A.m[0][0] * (A.m[1][1] * A.m[2][2] - A.m[1][2] * A.m[2][1]) -
+                          A.m[0][1] * (A.m[1][0] * A.m[2][2] - A.m[1][2] * A.m[2][0]) +
+                          A.m[0][2] * (A.m[1][0] * A.m[2][1] - A.m[1][1] * A.m[2][0]);
+        sdfScale = std::cbrt(std::fabs(det));
+        if (std::isfinite(sdfScale) && sdfScale > 1e-4f) {
+            if (ownSkin && p.headBone < p.mats->size()) {
+                const M34 headW = mulAff((*p.mats)[p.headBone], p.sdfToSkin);
+                M34 w2s;
+                if (invertAff(headW, w2s)) {
+                    const float wdet = headW.m[0][0] * (headW.m[1][1] * headW.m[2][2] - headW.m[1][2] * headW.m[2][1]) -
+                                       headW.m[0][1] * (headW.m[1][0] * headW.m[2][2] - headW.m[1][2] * headW.m[2][0]) +
+                                       headW.m[0][2] * (headW.m[1][0] * headW.m[2][1] - headW.m[1][1] * headW.m[2][0]);
+                    const float ws = std::cbrt(std::fabs(wdet));
+                    if (std::isfinite(ws) && ws > 1e-4f) {
+                        sdfScale = ws;
+                        sdfBoneToSdf.resize(p.mats->size());
+                        sdfSdfToBone.resize(p.mats->size());
+                        sdfOk = true;
+                        for (size_t k = 0; k < p.mats->size(); ++k) {
+                            sdfBoneToSdf[k] = mulAff(w2s, (*p.mats)[k]);
+                            if (!invertAff(sdfBoneToSdf[k], sdfSdfToBone[k])) { sdfOk = false; break; }
+                        }
+                        sdfUseBones = sdfOk;
+                    }
+                }
+            } else {
+                const float boneLen2 = dot(V3{p.bone.m[0][0], p.bone.m[1][0], p.bone.m[2][0]},
+                                           V3{p.bone.m[0][0], p.bone.m[1][0], p.bone.m[2][0]});
+                if (p.mats && p.headBone < p.mats->size() && boneLen2 > 1e-8f) {
+                    const M34 headW = mulAff((*p.mats)[p.headBone], p.sdfToSkin);
+                    M34 w2s;
+                    if (invertAff(headW, w2s)) {
+                        const float wdet = headW.m[0][0] * (headW.m[1][1] * headW.m[2][2] - headW.m[1][2] * headW.m[2][1]) -
+                                           headW.m[0][1] * (headW.m[1][0] * headW.m[2][2] - headW.m[1][2] * headW.m[2][0]) +
+                                           headW.m[0][2] * (headW.m[1][0] * headW.m[2][1] - headW.m[1][1] * headW.m[2][0]);
+                        const float ws = std::cbrt(std::fabs(wdet));
+                        const M34 b2s = mulAff(w2s, p.bone);
+                        M34 s2b;
+                        if (std::isfinite(ws) && ws > 1e-4f && invertAff(b2s, s2b)) {
+                            sdfScale = ws;
+                            sdfSingleToSdf = b2s;
+                            sdfSdfToSingle = s2b;
+                            sdfOk = true;
+                        }
+                    }
+                } else {
+                    sdfSingleToSdf = sdfSkinToSdf;
+                    sdfSdfToSingle = p.sdfToSkin;
+                    sdfOk = true;
+                }
+            }
+        }
+    }
     std::atomic<uint32_t> nEval{0}, nVis{0}, nClamp{0}, nBad{0}, nCut{0};
 
     auto one = [&](uint32_t c) {
@@ -831,23 +913,277 @@ EvalStats Evaluator::run(const V3* Gd, const EvalParams& p, const ShapeOut* out,
                 if (earHide_[size_t(c) * P + j]) H[j] = {};
         bool grown = false;
         if (p.tails && P >= 8 && P <= kMaxP) {
-            int g = 0;
-            for (int i = 1; i < 3; ++i) if (ch.weight[i] > ch.weight[g]) g = i;
-            const Tail* tl = ch.guide[g] < p.tails->size() ? &(*p.tails)[ch.guide[g]] : nullptr;
-            if (tl && tl->v && tl->points >= 2) grown = growChild(P, P0, Gd + size_t(ch.guide[g]) * P0, ch.sigma[g], *tl, C, H);
+            int ord[3] = {0, 1, 2};
+            if (ch.weight[ord[1]] > ch.weight[ord[0]]) std::swap(ord[0], ord[1]);
+            if (ch.weight[ord[2]] > ch.weight[ord[1]]) std::swap(ord[1], ord[2]);
+            if (ch.weight[ord[1]] > ch.weight[ord[0]]) std::swap(ord[0], ord[1]);
+            for (int k = 0; k < 3 && !grown; ++k) {
+                const int i = ord[k];
+                if (k > 0 && !(ch.weight[i] > 0.0f)) continue;
+                const Tail* tl = ch.guide[i] < p.tails->size() ? &(*p.tails)[ch.guide[i]] : nullptr;
+                if (tl && tl->v && tl->points >= 2) grown = growChild(P, P0, Gd + size_t(ch.guide[i]) * P0, ch.sigma[i], *tl, C, H);
+            }
         }
         if (tailTrim && !grown) {
             const ChildRec& cr = b.children[c];
-            int g = 0;
-            for (int i = 1; i < 3; ++i) if (cr.weight[i] > cr.weight[g]) g = i;
-            const uint32_t gs = cr.guide[g];
-            if (gs < tailTrim->size() && (*tailTrim)[gs] != 255) {
+            int ord[3] = {0, 1, 2};
+            if (cr.weight[ord[1]] > cr.weight[ord[0]]) std::swap(ord[0], ord[1]);
+            if (cr.weight[ord[2]] > cr.weight[ord[1]]) std::swap(ord[1], ord[2]);
+            if (cr.weight[ord[1]] > cr.weight[ord[0]]) std::swap(ord[0], ord[1]);
+            int pick = -1;
+            for (int k = 0; k < 3; ++k) {
+                const int i = ord[k];
+                if (k > 0 && !(cr.weight[i] > 0.0f)) continue;
+                const uint32_t gs = cr.guide[i];
+                if (gs < tailTrim->size() && (*tailTrim)[gs] != 255) { pick = i; break; }
+            }
+            if (pick >= 0) {
+                const uint32_t gs = cr.guide[pick];
+
                 constexpr float kChildTrimFade = 1.0f;
                 const uint8_t code = (*tailTrim)[gs];
                 const float c0 = float(code & 0x7F), sign = (code & 0x80) ? -1.0f : 1.0f;
                 for (size_t j = 0; j < P; ++j) {
-                    const float f = sign * (c0 - float(j) * cr.sigma[g]) * (1.0f / kChildTrimFade);
+                    const float f = sign * (c0 - float(j) * cr.sigma[pick]) * (1.0f / kChildTrimFade);
                     if (f < 1.0f) H[j] = f > 0.0f ? H[j] * f : V3{};
+                }
+            }
+        }
+        if (sdfOk && last >= 1 && P <= kMaxP) {
+            const HeadSDF& hsdf = *p.headSdf;
+            const float clear = std::max(p.headSdfClear, 0.0f) / sdfScale;
+            const V3* rc = &restC_[size_t(c) * P];
+            V3 Q[kMaxP], Q0[kMaxP];
+            float segL[kMaxP];
+            M34 pToSdf[kMaxP], pFromSdf[kMaxP];
+            bool pCustom[kMaxP]{};
+            V3 lo{}, hi{};
+            for (size_t j = 0; j <= last; ++j) {
+                if (sdfUseBones) {
+                    const PointSkin& sk = (*p.skin)[size_t(c) * P + j];
+                    if (sk.bone[0] == p.headBone && sk.w[0] >= 0.9999f) {
+                        Q[j] = Q0[j] = sdfSkinToSdf.point(C[j]);
+                    } else {
+                        M34 M = M34::zero();
+                        float ws = 0.0f;
+                        for (int q = 0; q < 4; ++q) {
+                            if (sk.w[q] > 0.0f && sk.bone[q] < sdfBoneToSdf.size()) {
+                                M.addScaled(sdfBoneToSdf[sk.bone[q]], sk.w[q]);
+                                ws += sk.w[q];
+                            }
+                        }
+                        if (ws < 1e-4f) {
+                            Q[j] = Q0[j] = sdfSkinToSdf.point(C[j]);
+                        } else {
+                            pToSdf[j] = M;
+                            pCustom[j] = invertAff(M, pFromSdf[j]);
+                            Q[j] = Q0[j] = M.point(C[j]);
+                        }
+                    }
+                } else {
+                    Q[j] = Q0[j] = sdfSingleToSdf.point(C[j]);
+                }
+                segL[j] = j ? len(Q[j] - Q[j - 1]) : 0.0f;
+                if (j == 0) lo = hi = Q[0];
+                lo = {std::min(lo.x, Q[j].x), std::min(lo.y, Q[j].y), std::min(lo.z, Q[j].z)};
+                hi = {std::max(hi.x, Q[j].x), std::max(hi.y, Q[j].y), std::max(hi.z, Q[j].z)};
+            }
+            const V3 hlo = hsdf.lo(), hhi = hsdf.hi();
+            if (!(hlo.x > hi.x || hhi.x < lo.x || hlo.y > hi.y || hhi.y < lo.y || hlo.z > hi.z || hhi.z < lo.z)) {
+                auto sdfGradSafe = [&](const V3& pt, float& d, V3& g) -> bool {
+                    if (!hsdf.contains(pt)) return false;
+                    d = hsdf.distanceGrad(pt, g);
+                    if (!std::isfinite(d)) return false;
+                    float gl = len(g);
+                    if (!(gl > 1e-5f)) {
+                        if (d < 0.0f) {
+                            if (const SdfMesh* m = hsdf.mesh()) {
+                                float dm = 0.0f;
+                                V3 gm;
+                                if (m->signedDistanceGrad(pt, 1e30f, dm, gm) && len(gm) > 1e-5f) {
+                                    d = dm;
+                                    g = unitOr0(gm);
+                                    return true;
+                                }
+                            }
+                            const V3 dir = pt - (hlo + hhi) * 0.5f;
+                            if (len(dir) > 1e-5f) { g = unitOr0(dir); return true; }
+                        }
+                        return false;
+                    }
+                    g = g * (1.0f / gl);
+                    return true;
+                };
+                auto turnOut = [&](const V3& x0, V3& x1, float L, float req) -> bool {
+                    float dStart = 0.0f;
+                    V3 n1;
+                    if (!(L > 1e-6f) || !sdfGradSafe(x1, dStart, n1) || dStart >= req - 0.005f) return false;
+                    V3 best = x1;
+                    float bestD = dStart;
+                    auto distOr = [&](const V3& pt) { return hsdf.contains(pt) ? hsdf.distance(pt) : 1e30f; };
+                    V3 y = x1, n = n1;
+                    float d = dStart;
+                    for (int it = 0; it < 4; ++it) {
+                        const V3 seg = y - x0;
+                        const float h0 = d - dot(seg, n);
+                        const float dz = std::clamp(req - h0, -L, L);
+                        V3 hor = seg - n * dot(seg, n);
+                        float hl = len(hor);
+                        if (hl < 1e-5f) {
+                            hor = std::fabs(n.z) < 0.9f ? V3{-n.y, n.x, 0.0f} : V3{0.0f, -n.z, n.y};
+                            hl = len(hor);
+                            if (hl < 1e-6f) break;
+                        }
+                        y = x0 + hor * (std::sqrt(std::max(L * L - dz * dz, 0.0f)) / hl) + n * dz;
+                        if (!sdfGradSafe(y, d, n)) {
+                            const float dy = distOr(y);
+                            if (dy >= req - 1e-4f && fin(y)) { x1 = y; return true; }
+                            break;
+                        }
+                        if (d >= req - 1e-4f && fin(y)) { x1 = y; return true; }
+                        if (d > bestD) { best = y; bestD = d; }
+                    }
+                    if (bestD < req - 0.01f) {
+                        const V3 seg = x1 - x0;
+                        const float sl = len(seg);
+                        if (sl > 1e-6f) {
+                            const V3 u0 = seg * (1.0f / sl);
+                            float d0 = 0.0f;
+                            V3 n0 = n1;
+                            if (!sdfGradSafe(x0, d0, n0)) n0 = n1;
+                            const V3 nm = unitOr0(n0 + n1);
+                            const V3 cand[3] = {n0, n1, len(nm) > 1e-4f ? nm : n1};
+                            float bestT = 2.0f;
+                            V3 clearPos{};
+                            for (const V3& candDir : cand) {
+                                auto at = [&](float t) {
+                                    V3 dir = u0 * (1.0f - t) + candDir * t;
+                                    const float dl = len(dir);
+                                    dir = dl > 1e-4f ? dir * (1.0f / dl) : candDir;
+                                    return x0 + dir * L;
+                                };
+                                const V3 e = at(1.0f);
+                                const float de = distOr(e);
+                                if (de < req) {
+                                    if (de > bestD) { best = e; bestD = de; }
+                                    continue;
+                                }
+                                float lo = 0.0f, hi = 1.0f;
+                                V3 cl = e;
+                                for (int k = 0; k < 7; ++k) {
+                                    const float mid = 0.5f * (lo + hi);
+                                    const V3 xm = at(mid);
+                                    if (distOr(xm) >= req) { hi = mid; cl = xm; }
+                                    else lo = mid;
+                                }
+                                if (hi < bestT) { bestT = hi; clearPos = cl; }
+                            }
+                            if (bestT <= 1.0f && fin(clearPos)) { x1 = clearPos; return true; }
+                            V3 p1 = unitOr0(cross(n1, u0));
+                            if (len(p1) < 1e-4f) {
+                                const V3 alt = std::fabs(n1.z) < 0.9f ? V3{-n1.y, n1.x, 0.0f} : V3{0.0f, -n1.z, n1.y};
+                                p1 = unitOr0(alt);
+                            }
+                            const V3 perp[2] = {p1, p1 * -1.0f};
+                            for (const V3& candDir : perp) {
+                                auto at = [&](float t) {
+                                    V3 dir = u0 * (1.0f - t) + candDir * t;
+                                    const float dl = len(dir);
+                                    dir = dl > 1e-4f ? dir * (1.0f / dl) : candDir;
+                                    return x0 + dir * L;
+                                };
+                                const V3 e = at(1.0f);
+                                const float de = distOr(e);
+                                if (de < req) {
+                                    if (de > bestD) { best = e; bestD = de; }
+                                    continue;
+                                }
+                                float lo = 0.0f, hi = 1.0f;
+                                V3 cl = e;
+                                for (int k = 0; k < 7; ++k) {
+                                    const float mid = 0.5f * (lo + hi);
+                                    const V3 xm = at(mid);
+                                    if (distOr(xm) >= req) { hi = mid; cl = xm; }
+                                    else lo = mid;
+                                }
+                                if (hi < bestT) { bestT = hi; clearPos = cl; }
+                            }
+                            if (bestT <= 1.0f && fin(clearPos)) { x1 = clearPos; return true; }
+                        }
+                    }
+                    if (bestD > dStart && fin(best)) { x1 = best; return true; }
+                    return false;
+                };
+                const float dRestRoot = hsdf.distance(sdfSkinToSdf.point(rc[0]));
+                float dRoot = hsdf.contains(Q[0]) ? hsdf.distance(Q[0]) : clear;
+                bool movedAny = false;
+                const float req0 = dRestRoot >= 0.0f ? std::min(clear, dRestRoot) : dRestRoot;
+                if (dRestRoot >= -1.0f && dRoot < req0 - 0.005f) {
+                    V3 q0 = Q[0];
+                    for (int it = 0; it < 3; ++it) {
+                        float d0 = 0.0f;
+                        V3 n0;
+                        if (!sdfGradSafe(q0, d0, n0) || d0 >= req0 - 1e-4f) break;
+                        q0 += n0 * (req0 - d0);
+                    }
+                    const V3 dq = q0 - Q[0];
+                    if (fin(q0) && len(dq) <= 1.0f) {
+                        for (size_t j = 0; j <= last; ++j) Q[j] += dq;
+                        dRoot = hsdf.contains(Q[0]) ? hsdf.distance(Q[0]) : clear;
+                        movedAny = true;
+                    }
+                }
+                float dPrev = dRoot;
+                for (size_t j = 1; j <= last; ++j) {
+                    if (movedAny && segL[j] > 1e-6f) {
+                        const V3 e = Q[j] - Q[j - 1];
+                        const float el = len(e);
+                        if (el > 1e-6f) Q[j] = Q[j - 1] + e * (segL[j] / el);
+                    }
+                    const float dRest = hsdf.distance(sdfSkinToSdf.point(rc[j]));
+                    float req = clear;
+                    if (p.headSdfHideDeep) {
+                        if (dRest < -1.0f) {
+                            dPrev = hsdf.contains(Q[j]) ? hsdf.distance(Q[j]) : 1e30f;
+                            continue;
+                        }
+                    } else {
+                        req = std::min(clear, dRest);
+                    }
+                    if (j == 1 && dRoot < req) req = std::min(req, std::max(dRoot, 0.0f) + 0.5f * (req - std::max(dRoot, 0.0f)));
+                    float d = hsdf.contains(Q[j]) ? hsdf.distance(Q[j]) : 1e30f;
+                    if (d < req - 0.005f) {
+                        if (turnOut(Q[j - 1], Q[j], segL[j], req)) {
+                            movedAny = true;
+                            d = hsdf.contains(Q[j]) ? hsdf.distance(Q[j]) : 1e30f;
+                        }
+                    }
+                    if (d < clear + 0.8f || dPrev < clear + 0.8f) {
+                        const V3 m = (Q[j - 1] + Q[j]) * 0.5f;
+                        const float dm = hsdf.contains(m) ? hsdf.distance(m) : 1e30f;
+                        if (dm < req - 0.02f) {
+                            V3 m2 = m;
+                            if (turnOut(Q[j - 1], m2, 0.5f * segL[j], req - 0.01f)) {
+                                Q[j] = Q[j - 1] + (m2 - Q[j - 1]) * 2.0f;
+                                movedAny = true;
+                                d = hsdf.contains(Q[j]) ? hsdf.distance(Q[j]) : 1e30f;
+                                if (d < req - 0.005f && turnOut(Q[j - 1], Q[j], segL[j], req)) {
+                                    movedAny = true;
+                                    d = hsdf.contains(Q[j]) ? hsdf.distance(Q[j]) : 1e30f;
+                                }
+                            }
+                        }
+                    }
+                    dPrev = d;
+                }
+                if (movedAny) {
+                    for (size_t j = 0; j <= last; ++j) {
+                        if (dot(Q[j] - Q0[j], Q[j] - Q0[j]) <= 1e-10f) continue;
+                        V3 back;
+                        if (sdfUseBones) back = pCustom[j] ? pFromSdf[j].point(Q[j]) : p.sdfToSkin.point(Q[j]);
+                        else back = sdfSdfToSingle.point(Q[j]);
+                        if (fin(back)) C[j] = back;
+                    }
                 }
             }
         }

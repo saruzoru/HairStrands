@@ -4,3 +4,4 @@ out/
 *.user
 CMakeUserPresets.json
 extern/
+__pycache__/
