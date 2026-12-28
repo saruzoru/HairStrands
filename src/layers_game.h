@@ -4,6 +4,7 @@
 #pragma once
 
 #include "layers.h"
+#include "draw_ahead.h"
 #include "tan_handoff.h"
 
 #include <d3d11.h>
@@ -50,6 +51,7 @@ struct ShapeSlot {
     std::uint32_t index = 0, verts = 0, children = 0;
     std::vector<float> restDyn;
     std::vector<float> out;
+    hs::PoseTrack track;
     bool evaluated = false;
     bool culled = true;
 
@@ -76,6 +78,8 @@ struct Set {
     std::string name, model, file;
     RE::FormID actorID = 0;
     bool player = false;
+    bool paced = false, cut = false, paceParallel = false;
+    double poseTime = 0.0, poseWant = 0.0;
     RE::NiPointer<RE::NiNode> cloneRoot;
     RE::NiPointer<RE::NiAVObject> headBone;
     RE::NiPointer<RE::NiNode> parent;
@@ -161,6 +165,8 @@ void Run(Set& s, const hs::StrandSim& sim, const std::vector<hs::M34>& mats, con
 hs::V3* DrawnCentres(Set& s, const hs::Layout& L);
 
 void Present(Set& s, D3D d3d, const std::vector<hs::M34>* mats = nullptr, const hs::StrandSim* sim = nullptr);
+void Pace(Set& s, bool paced, double time, double want, bool cut, bool parallel);
+void Place(Set& s, double want);
 
 void SubmitMotion(Set& s, bool workerBusy);
 

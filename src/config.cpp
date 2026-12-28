@@ -142,6 +142,7 @@ bool LoadConfig(Config& cfg) {
     };
     B("bEnabled", cfg.enabled);
     B("bAsync", cfg.async);
+    B("bEvenLateFrames", cfg.evenFrames);
     B("bDebugLog", cfg.debugLog);
     B("bRaceMenuHair", cfg.raceMenuHair);
     B("bTestLines", cfg.testLines);
@@ -229,6 +230,7 @@ bool LoadConfig(Config& cfg) {
     F("fCoatIntensity", cfg.coatIntensity, 0.0f, 10.0f);
     F("fCoatGloss", cfg.coatGloss, 10.0f, 4000.0f);
     F("fCoatSky", cfg.coatSky, 0.0f, 5.0f);
+    F("fShadeLight", cfg.shadeLight, 0.0f, 2.0f);
     F("fWetSag", p.wetSag, 0.0f, 2.0f);
     F("fWetCollapse", p.wetCollapse, 0.0f, 1.0f);
     F("fWetStick", p.wetStick, 0.0f, 1.0f);
@@ -257,6 +259,13 @@ bool LoadConfig(Config& cfg) {
     F("fLayerWidth", cfg.layerWidth, 0.05f, 2.0f);
     F("fLayerMinPixels", cfg.layerMinPixels, 0.0f, 8.0f);
     F("fLayerMinPixelsPlayer", cfg.layerMinPixelsPlayer, 0.0f, 8.0f);
+    if (Config::kSplitEndsReady) {
+        B("bSplitEnds", cfg.splitEnds);
+        I("iSplitParts", cfg.splitParts, 2, 4);
+        F("fSplitDistance", cfg.splitDistance, 20.0f, 2000.0f);
+        F("fSplitShare", cfg.splitShare, 0.0f, 1.0f);
+        B("bSplitAuto", cfg.splitAuto);
+    }
     B("bHairLength", cfg.hairLength);
     F("fHairLength", cfg.hairLengthDefault, 0.0f, 1.0f);
     F("fHairLengthVariation", cfg.hairLengthVariationDefault, 0.0f, 1.0f);
@@ -288,6 +297,7 @@ bool LoadConfig(Config& cfg) {
         F("fHairLengthLodNear", hg.lodNear, 50.0f, 5000.0f);
         F("fHairLengthLodFar", hg.lodFar, 100.0f, 10000.0f);
         B("bHairLengthSleep", hg.sleep);
+        B("bHairLengthLively", cfg.hairLengthLively);
         if (auto it = kv.find("sHairLengthOff"); it != kv.end()) cfg.hairLengthOff = it->second;
         I("iHairLengthPlayerSlots", cfg.hairLengthSlots, 1, 4);
         B("bHairLengthDebugTint", cfg.hairLengthDebugTint);
@@ -318,6 +328,8 @@ bool LoadConfig(Config& cfg) {
     B("bHelmetIgnoreFSMP", cfg.helmetIgnoreFsmp);
     B("bSceneIgnoreFSMP", cfg.sceneIgnoreFsmp);
     I("iHelmetHoodMode", cfg.helmetHoodMode, 0, 2);
+    I("iHelmetHairSmoothness", cfg.p.helmetSmooth, 0, 2);
+    I("iHelmetHairStrands", cfg.fineStrands, 0, 1365);
     F("fHelmetMargin", cfg.helmetMargin, 0.0f, 3.0f);
     F("fHelmetRimFeather", cfg.helmetRimFeather, 0.5f, 6.0f);
     F("fHelmetRimSlope", cfg.helmetRimSlope, 0.0f, 5.0f);
@@ -379,6 +391,7 @@ Sheet Write(const Config& c) {
     s.Put("bEnabled", c.enabled);
     s.Note("hair is calculated on other CPU cores while the game goes on. 0: the game waits for it in every frame");
     s.Put("bAsync", c.async);
+    s.Put("bEvenLateFrames", c.evenFrames);
     s.Note("hair keeps moving while RaceMenu is open");
     s.Put("bRaceMenuHair", c.raceMenuHair);
     s.Note("a key that saves a hair report for a bug report, in the game and in RaceMenu. The menu has a button for it (page Help).\n"
@@ -417,6 +430,8 @@ Sheet Write(const Config& c) {
     s.Put("iHairLengthPlayerSlots", c.hairLengthSlots);
     s.Note("the extra strands up close also cover added length, down to its end. 0: no extra strands while hair is longer");
     s.Put("bHairLayersWithLength", c.hairLayersWithLength);
+    s.Note("added length swings further and longer. Costs more CPU time.");
+    s.Put("bHairLengthLively", c.hairLengthLively);
     s.Note("how added length moves: weight, how far it trails behind when you move (0 to 1) and when you turn (0 to 1), how soon\n"
            "it stops swinging, wind. Wind strength in the menu sets fHairLengthWind together with fWindResponse");
     s.Put("fHairLengthWeight", h.weight);
@@ -519,6 +534,18 @@ Sheet Write(const Config& c) {
     s.Put("fLayerWidth", c.layerWidth);
     s.Note("extra strands on NPCs too. Not finished: an NPC with your hairstyle can share the shine of your hair");
     s.Put("bHairLayersNPCs", c.hairLayersNPCs);
+    if (Config::kSplitEndsReady) {
+        s.Note("split ends: near the camera the lower part of a strand opens into thinner ones. Your own hair only");
+        s.Put("bSplitEnds", c.splitEnds);
+        s.Note("parts of a strand, 2 to 4. More parts cost more time");
+        s.Put("iSplitParts", c.splitParts);
+        s.Note("camera distance up to which strands are split (units). In RaceMenu they are at any distance");
+        s.Put("fSplitDistance", c.splitDistance);
+        s.Note("share of the strands that split, 0 to 1. Less is faster");
+        s.Put("fSplitShare", c.splitShare);
+        s.Note("fewer strands split while the hair's calculation does not finish in time");
+        s.Put("bSplitAuto", c.splitAuto);
+    }
     s.Note("far from the camera hair moves less: distance where that starts and where it ends (units), and how much less (0 to 1)");
     s.Put("fFadeStart", p.fadeStart);
     s.Put("fFadeEnd", p.fadeEnd);
@@ -598,6 +625,7 @@ Sheet Write(const Config& c) {
     s.Put("fCoatIntensity", c.coatIntensity);
     s.Put("fCoatGloss", c.coatGloss);
     s.Put("fCoatSky", c.coatSky);
+    s.Put("fShadeLight", c.shadeLight);
     s.Note("water drips from the tips: on or off, drops per second from soaked hair, size of the drops");
     s.Put("bDrips", c.drips);
     s.Put("fDripRate", c.dripRate);
@@ -632,6 +660,10 @@ Sheet Write(const Config& c) {
     s.Put("bHelmetHairNPCs", c.helmetHairNPCs);
     s.Note("under hoods: 0 = hair is hidden, 1 = only the bangs show, 2 = all hair is fitted, as under an open helmet");
     s.Put("iHelmetHoodMode", c.helmetHoodMode);
+    s.Note("strands that bend under a helmet: 0 = straight between their points, 1 = as curves, 2 = curves with more points (only yours)");
+    s.Put("iHelmetHairSmoothness", c.p.helmetSmooth);
+    s.Note("2: at most so many strands get more points, the most bent ones first (0 to 1365)");
+    s.Put("iHelmetHairStrands", c.fineStrands);
     s.Note("gap between hair and the inside of the helmet (units)");
     s.Put("fHelmetMargin", c.helmetMargin);
     s.Note("below the rim hair goes back to its own shape over this distance (units), and over more of it where it was pushed in\n"

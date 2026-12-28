@@ -11,6 +11,7 @@
 namespace hsp {
 struct Config {
     bool enabled = true;
+    bool evenFrames = true;
     bool async = true;
     bool debugLog = false;
     int logEverySeconds = 10;
@@ -67,6 +68,7 @@ struct Config {
     bool coatPass = true;
     float coatIntensity = 1.0f;
     float coatGloss = 60.0f;
+    float shadeLight = 1.0f;
     float coatSky = 0.4f;
 
     bool castShadows = true;
@@ -96,6 +98,13 @@ struct Config {
 
     float layerMinPixelsPlayer = 1.0f;
 
+    static constexpr bool kSplitEndsReady = false;
+    bool splitEnds = kSplitEndsReady;
+    int splitParts = 2;
+    float splitDistance = 200.0f;
+    float splitShare = 1.0f;
+    bool splitAuto = true;
+
     bool hairLength = true;
     float hairLengthDefault = 0.0f;
 
@@ -107,6 +116,8 @@ struct Config {
     std::string hairLengthOff;
 
     int hairLengthSlots = 4;
+
+    bool hairLengthLively = false;
 
     bool hairLengthDebugTint = false;
     bool hairLayersWithLength = true;
@@ -134,6 +145,7 @@ struct Config {
     bool sceneIgnoreFsmp = true;
 
     int helmetHoodMode = 0;
+    int fineStrands = 1365;
     float helmetMargin = 0.75f;
     float helmetRimFeather = 1.8f;
     float helmetRimSlope = 1.8f;

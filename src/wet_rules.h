@@ -71,6 +71,18 @@ inline float TintScaleVanilla(float wet, float darkenVanilla) {
     return 1.0f - std::clamp(darkenVanilla, 0.0f, 0.9f) * std::clamp(wet, 0.0f, 1.0f);
 }
 
+inline constexpr float kDarkFade = 0.05f;
+inline float WetFade(float tint, float pass, float l) {
+    tint = std::clamp(tint, 0.05f, 1.0f);
+    const float u = std::max(l, 0.0f) / kDarkFade, s = u * u / (1.0f + u * u);
+    const float full = std::max(tint * pass, 1.0f / 9.0f);
+    return (1.0f + (std::min(full, 1.0f) - 1.0f) * s) / tint;
+}
+
+inline float PartLight(float r, float g, float b, float light) {
+    return 0.43f * (0.2126f * r + 0.7152f * g + 0.0722f * b) * std::max(light, 0.0f);
+}
+
 inline constexpr float kDryCurl = 1.2f;
 inline float CurlAmount(float wetCurl, float wet, float curl) {
     const float w = std::isfinite(wet) ? std::clamp(wet, 0.0f, 1.0f) : 0.0f;

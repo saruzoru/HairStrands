@@ -70,7 +70,47 @@ inline M3 Transposed(const M3& a) {
     return r;
 }
 
-inline bool Make(const M34& spine2, bool female, const V3* const jc[2], const V3* const ju[2], Pose& out, const V3* const jp[2] = nullptr) {
+struct Turns {
+    M3 clav[2], arm[2];
+    bool on = false;
+};
+inline float AngleBetween(const M3& a, const M3& b) {
+    float t = 0.0f;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) t += a.m[i][j] * b.m[i][j];
+    return std::acos(std::clamp(0.5f * (t - 1.0f), -1.0f, 1.0f)) * 57.29578f;
+}
+inline M3 Rotation(const M34& t) {
+    M3 r;
+    for (int c = 0; c < 3; ++c) {
+        const float l = std::max(len(V3{t.m[0][c], t.m[1][c], t.m[2][c]}), 1e-6f);
+        for (int i = 0; i < 3; ++i) r.m[i][c] = t.m[i][c] / l;
+    }
+    return r;
+}
+
+inline M3 TurnOf(const M34& restSpine, const M34& rest, const M34& spine, const M34& now) {
+    const M3 from = Mul(Transposed(Rotation(restSpine)), Rotation(rest)), to = Mul(Transposed(Rotation(spine)), Rotation(now));
+    return Mul(to, Transposed(from));
+}
+
+inline M3 Blend(const M3& a, const M3& b, float w) {
+    V3 c[3];
+    for (int k = 0; k < 3; ++k) c[k] = V3{a.m[0][k] + (b.m[0][k] - a.m[0][k]) * w, a.m[1][k] + (b.m[1][k] - a.m[1][k]) * w, a.m[2][k] + (b.m[2][k] - a.m[2][k]) * w};
+    const float lx = len(c[0]);
+    if (!(lx > 0.1f)) return b;
+    const V3 x = c[0] * (1.0f / lx), y0 = c[1] - x * dot(c[1], x);
+    const float ly = len(y0);
+    if (!(ly > 0.1f)) return b;
+    const V3 y = y0 * (1.0f / ly), z{x.y * y.z - x.z * y.y, x.z * y.x - x.x * y.z, x.x * y.y - x.y * y.x};
+    M3 r;
+    const V3 o[3] = {x, y, z};
+    for (int k = 0; k < 3; ++k) { r.m[0][k] = o[k].x; r.m[1][k] = o[k].y; r.m[2][k] = o[k].z; }
+    return r;
+}
+
+inline bool Make(const M34& spine2, bool female, const V3* const jc[2], const V3* const ju[2], Pose& out, const V3* const jp[2] = nullptr,
+                 const Turns* turns = nullptr) {
     out.ok = false;
     M3 B;
     for (int c = 0; c < 3; ++c) {
@@ -93,6 +133,15 @@ inline bool Make(const M34& spine2, bool female, const V3* const jc[2], const V3
         out.jp[s] = (jp && jp[s] && finite(*jp[s]) && len(*jp[s] - dp) < kJointSlack) ? *jp[s] : dp;
         out.jpTo[s] = out.jp[s] + (spine2.point(V3{id.paulTo[s][0], id.paulTo[s][1], id.paulTo[s][2]}) - dp);
         out.rp[s] = Mul(Mul(B, FromQuat(id.paul[s])), Bt);
+        if (turns && turns->on) {
+            const M3 idle = out.rc[s];
+            out.rc[s] = Mul(Mul(B, turns->clav[s]), Bt);
+            out.ra[s] = Mul(Mul(B, turns->arm[s]), Bt);
+            out.juTo[s] = out.jc[s] + out.rc[s].mul(out.ju[s] - out.jc[s]);
+            const M3 on = Mul(out.rc[s], Transposed(idle));
+            out.jpTo[s] = out.jc[s] + on.mul(out.jpTo[s] - out.jc[s]);
+            out.rp[s] = Mul(on, out.rp[s]);
+        }
     }
     out.ok = true;
     return true;

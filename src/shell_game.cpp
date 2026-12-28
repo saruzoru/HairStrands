@@ -221,9 +221,12 @@ RE::NiPointer<RE::NiNode> Demand(const char* model) {
     return r == RE::BSResource::ErrorCode::kNone ? root : RE::NiPointer<RE::NiNode>();
 }
 
+constexpr const char* kUpperArms[2] = {"NPC R UpperArm [RUar]", "NPC L UpperArm [LUar]"};
 struct Rest {
     bool ok = false;
     hs::M34 bind[kBones];
+    bool arms = false;
+    hs::M34 clav[2], arm[2];
 };
 const Rest* SkeletonRest(RE::Actor* actor) {
     static auto* cache = new std::unordered_map<std::string, Rest>();
@@ -251,6 +254,18 @@ const Rest* SkeletonRest(RE::Actor* actor) {
             if (!FiniteM(r.bind[i])) { why = std::string("the rest transform of '") + kAxis[i] + "' is not finite"; all = false; }
         }
         r.ok = all;
+        r.arms = all;
+        for (int i = 0; i < 2 && r.arms; ++i) {
+            auto* arm = root->GetObjectByName(RE::BSFixedString(kUpperArms[i]));
+            auto* clav = arm ? arm->parent : nullptr;
+            if (!clav || Lower(clav->name.c_str() ? clav->name.c_str() : "").find("clavicle") == std::string::npos) { r.arms = false; break; }
+            RE::NiTransform t = clav->local;
+            int guard = 0;
+            for (auto* p = clav->parent; p && guard < 64; p = p->parent, ++guard) t = p->local * t;
+            r.clav[i] = ToM34(t);
+            r.arm[i] = ToM34(t * arm->local);
+            r.arms = FiniteM(r.clav[i]) && FiniteM(r.arm[i]);
+        }
     } else {
         why = "the model could not be loaded";
     }
@@ -298,6 +313,7 @@ struct Job {
     hs::M34 bind[kBones];
     bool bindFromSkeleton = false;
     bool female = true;
+    hs::shoulder::Turns turns;
     hs::TorsoShellOptions opt;
 
     bool dropHeadgear = false;
@@ -364,6 +380,7 @@ bool BindFromSkins(Job& j) {
 }
 
 constexpr float kStandAbove = 4.5f;
+constexpr float kArmMoved = 2.0f;
 
 bool ShapeToSoup(Job& j, const ShapeCopy& sc, std::vector<hs::TorsoTri>& out, std::string& why) {
     int ref = -1, refAxis = -1;
@@ -408,14 +425,18 @@ bool ShapeToSoup(Job& j, const ShapeCopy& sc, std::vector<hs::TorsoTri>& out, st
                            hasJoint[1][1] ? &joint[1][1] : (hasJoint[1][2] ? &joint[1][2] : nullptr)};
     const hs::V3* jp[2] = {hasJoint[0][3] ? &joint[0][3] : nullptr, hasJoint[1][3] ? &joint[1][3] : nullptr};
     hs::shoulder::Pose pose;
-    hs::shoulder::Make(j.bind[kSpine2], j.female, jc, ju, pose, jp);
+    hs::shoulder::Make(j.bind[kSpine2], j.female, jc, ju, pose, jp, &j.turns);
+
+    const bool turned = pose.ok && j.turns.on;
+    hs::shoulder::Pose idle = pose;
+    if (turned) hs::shoulder::Make(j.bind[kSpine2], j.female, jc, ju, idle, jp);
     hs::M34 toSpine;
     if (pose.ok && Invert(j.bind[kSpine2], toSpine)) {
         for (int i = 0; i < 2; ++i)
             if (hasArm[i]) j.idleShoulder[i] = toSpine.point(pose.juTo[i]);
     }
 
-    auto drawnOf = [&](const hs::V3& p, const float* wl, float inv) -> hs::V3 {
+    auto drawnOf = [&](const hs::V3& p, const float* wl, float inv, const hs::shoulder::Pose& pose) -> hs::V3 {
         if (!pose.ok || !hs::finite(p) || !(wl[0] + wl[1] + wl[2] + wl[3] + wl[4] + wl[5] > 0.0f)) return p;
         const float wc[2] = {wl[0] * inv, wl[1] * inv}, wa[2] = {wl[2] * inv, wl[3] * inv}, wp[2] = {wl[4] * inv, wl[5] * inv};
         const hs::V3 q = hs::shoulder::Move(pose, p, wc, wa, wp);
@@ -423,7 +444,7 @@ bool ShapeToSoup(Job& j, const ShapeCopy& sc, std::vector<hs::TorsoTri>& out, st
     };
 
     const std::size_t nBlocks = sc.blocks.size();
-    std::vector<std::vector<hs::V3>> pos(nBlocks), drawn(nBlocks);
+    std::vector<std::vector<hs::V3>> pos(nBlocks), drawn(nBlocks), still(nBlocks);
     std::vector<std::vector<float>> arm(nBlocks);
     for (std::size_t bi = 0; bi < nBlocks; ++bi) {
         const auto& bl = sc.blocks[bi];
@@ -431,6 +452,7 @@ bool ShapeToSoup(Job& j, const ShapeCopy& sc, std::vector<hs::TorsoTri>& out, st
         if (bl.bytes.size() < std::size_t(n) * bl.lay.stride) { why = "its vertex copy is short"; return false; }
         pos[bi].resize(n);
         drawn[bi].resize(n);
+        if (turned) still[bi].resize(n);
         arm[bi].assign(n, -1.0f);
         std::uint32_t bad = 0;
         for (std::uint32_t v = 0; v < n; ++v) {
@@ -459,7 +481,8 @@ bool ShapeToSoup(Job& j, const ShapeCopy& sc, std::vector<hs::TorsoTri>& out, st
         if (weights)
             for (std::uint32_t v = 0; v < n; ++v) {
                 arm[0][v] = tot[v] > 1e-5f ? as[v] / tot[v] : 0.0f;
-                drawn[0][v] = drawnOf(pos[0][v], &wl[std::size_t(v) * 6], tot[v] > 1e-5f ? 1.0f / tot[v] : 0.0f);
+                drawn[0][v] = drawnOf(pos[0][v], &wl[std::size_t(v) * 6], tot[v] > 1e-5f ? 1.0f / tot[v] : 0.0f, pose);
+                if (turned) still[0][v] = drawnOf(pos[0][v], &wl[std::size_t(v) * 6], tot[v] > 1e-5f ? 1.0f / tot[v] : 0.0f, idle);
             }
     }
     if (!weights) {
@@ -472,6 +495,7 @@ bool ShapeToSoup(Job& j, const ShapeCopy& sc, std::vector<hs::TorsoTri>& out, st
         const auto& bl = sc.blocks[pt.block];
         const auto& P = pos[pt.block];
         auto& D = drawn[pt.block];
+        auto& S = turned ? still[pt.block] : D;
         auto& AW = arm[pt.block];
         const std::uint32_t n = bl.lay.count;
 
@@ -493,7 +517,8 @@ bool ShapeToSoup(Job& j, const ShapeCopy& sc, std::vector<hs::TorsoTri>& out, st
                 if (limb[bone] >= 0) wl[limb[bone]] += w;
             }
             a = tot > 1e-5f ? as / tot : 0.0f;
-            D[v] = drawnOf(P[v], wl, tot > 1e-5f ? 1.0f / tot : 0.0f);
+            D[v] = drawnOf(P[v], wl, tot > 1e-5f ? 1.0f / tot : 0.0f, pose);
+            if (turned) S[v] = drawnOf(P[v], wl, tot > 1e-5f ? 1.0f / tot : 0.0f, idle);
             return a;
         };
         auto emit = [&](std::uint32_t i0, std::uint32_t i1, std::uint32_t i2) {
@@ -506,14 +531,14 @@ bool ShapeToSoup(Job& j, const ShapeCopy& sc, std::vector<hs::TorsoTri>& out, st
                 if (!(std::fabs(cx - sx) < 17.0f && cz > sz + 3.0f)) {
                     if (!pose.ok) { ++j.armTris; return; }
                     sleeve = true;
-                    const auto offset = (D[i0] + D[i1] + D[i2]) * (1.0f / 3.0f) - pose.juTo[cx >= sx ? 0 : 1];
+                    const auto offset = (S[i0] + S[i1] + S[i2]) * (1.0f / 3.0f) - idle.juTo[cx >= sx ? 0 : 1];
                     if (!(offset.z > -20.0f && offset.x * offset.x + offset.y * offset.y < 12.0f * 12.0f)) {
                         ++j.armTris;
                         return;
                     }
                 }
 
-                if (pose.ok && (D[i0].z + D[i1].z + D[i2].z) * (1.0f / 3.0f) - pose.juTo[cx >= sx ? 0 : 1].z > kStandAbove) {
+                if (pose.ok && (S[i0].z + S[i1].z + S[i2].z) * (1.0f / 3.0f) - idle.juTo[cx >= sx ? 0 : 1].z > kStandAbove) {
                     ++j.standOff;
 
                     if (hs::finite(D[i0]) && hs::finite(D[i1]) && hs::finite(D[i2])) j.padOnly.push_back(hs::TorsoTri{D[i0], D[i1], D[i2]});
@@ -524,6 +549,8 @@ bool ShapeToSoup(Job& j, const ShapeCopy& sc, std::vector<hs::TorsoTri>& out, st
                     for (auto v : {i0, i1, i2})
                         if (AW[v] >= 0.35f) j.sleeves[side].sample(armLocal[side].point(P[v]));
                 }
+
+                if (turned && hs::len(D[i0] + D[i1] + D[i2] - S[i0] - S[i1] - S[i2]) > 3.0f * kArmMoved) { ++j.armTris; return; }
             }
             if (!hs::finite(a) || !hs::finite(b) || !hs::finite(c)) { ++j.badTris; return; }
 
@@ -578,6 +605,7 @@ void RunJob(Job& j) {
     j.shapes.clear();
     j.shapes.shrink_to_fit();
     in.padOnly = std::move(j.padOnly);
+    in.turned = j.turns.on;
     j.tris = std::uint32_t(in.body.size());
     const auto t1 = Clock::now();
     j.msPrep = std::chrono::duration<float, std::milli>(t1 - t0).count();
@@ -894,6 +922,12 @@ struct Actor {
     bool wornRim = false;
     bool bonesFound = false;
 
+    hs::shoulder::Turns arms, armsBaked, armsNext;
+    bool restArms = false, armsDue = false, female = true;
+    hs::M34 restSpine, restClav[2], restArm[2];
+    std::chrono::milliseconds armsWait{0};
+    Clock::time_point armsAt{}, armsOff{}, armsBake{}, armsUp{}, hookAt{};
+
     std::shared_ptr<const hs::TorsoShell> shell;
     std::uint64_t shellFp = 0;
     std::uint64_t failFp = 0;
@@ -956,6 +990,11 @@ std::uint64_t Fingerprint(RE::Actor* actor, const Actor& a) {
 }
 
 void Fail(Actor& a, std::uint64_t fp, const std::string& why) {
+    if (a.id == 0x14 && a.shell && a.shellFp == fp) {
+        a.armsDue = false;
+        spdlog::info("body shell: '{}' ({:08X}): the shell stays as it is: {}", a.label, a.id, why);
+        return;
+    }
     a.failFp = fp;
     a.shell.reset();
     a.shellFp = 0;
@@ -1025,7 +1064,15 @@ void BeginGather(Actor& a, RE::Actor* actor) {
     if (const Rest* rest = SkeletonRest(actor); rest && rest->ok) {
         for (int i = 0; i < kBones; ++i) g->job->bind[i] = rest->bind[i];
         g->job->bindFromSkeleton = true;
+        if (a.id == 0x14 && rest->arms) {
+            a.restSpine = rest->bind[kSpine2];
+            for (int i = 0; i < 2; ++i) { a.restClav[i] = rest->clav[i]; a.restArm[i] = rest->arm[i]; }
+            a.restArms = true;
+            g->job->turns = a.armsNext;
+            a.female = actor->GetActorBase() && actor->GetActorBase()->GetSex() == RE::SEX::kFemale;
+        }
     }
+    a.armsDue = false;
     if (auto* base = actor ? actor->GetActorBase() : nullptr) g->job->female = base->GetSex() == RE::SEX::kFemale;
     g->frames = 1;
     g->ms = g->maxMs = std::chrono::duration<double, std::milli>(Clock::now() - g->started).count();
@@ -1235,6 +1282,9 @@ void FinishJob(Actor& a) {
     }
     a.shellFp = a.jobFp;
     a.failFp = 0;
+    if (a.id == 0x14 && (job->turns.on || a.armsBaked.on))
+        spdlog::info("body shell: player shoulders baked {}", job->turns.on ? "as the scene holds them" : "in the idle again");
+    a.armsBaked = job->turns;
 }
 
 void CancelPending(Actor& a) {
@@ -1267,6 +1317,7 @@ bool HasCurrent(const Actor& a) {
 void NewRoot(Actor& a, RE::NiAVObject* root) {
     if (a.id == 0x14) {
         CancelPending(a);
+        a.arms.on = a.armsBaked.on = a.armsNext.on = a.armsDue = a.restArms = false;
         a.shell.reset();
         a.shellFp = a.failFp = a.fpWant = 0;
         a.wornRim = false;
@@ -1274,8 +1325,7 @@ void NewRoot(Actor& a, RE::NiAVObject* root) {
     }
     a.root.reset(root);
     for (int i = 0; i < 2; ++i) {
-        const char* name = i ? "NPC L UpperArm [LUar]" : "NPC R UpperArm [RUar]";
-        a.upper[i].reset(root ? root->GetObjectByName(RE::BSFixedString(name)) : nullptr);
+        a.upper[i].reset(root ? root->GetObjectByName(RE::BSFixedString(kUpperArms[i])) : nullptr);
     }
     a.bonesFound = root != nullptr;
     for (int i = 0; i < kBones; ++i) {
@@ -1328,6 +1378,63 @@ void ScanExtra(const Actor& a, RE::NiAVObject* o, int depth, std::uint32_t& visi
         }
         ScanExtra(a, cn, depth + 1, visited, found);
     }
+}
+
+constexpr float kArmsOff = 25.0f, kClavOff = 9.0f;
+constexpr auto kArmsHold = std::chrono::milliseconds(700), kArmsEvery = std::chrono::milliseconds(2500), kArmsLongest = std::chrono::milliseconds(20000), kSceneOver = std::chrono::milliseconds(1500);
+void WatchArms(Actor& a, const hs::M34& spine, Clock::time_point now) {
+    if (a.id != 0x14 || !a.restArms || a.menuOpen) return;
+    const bool scene = now - a.hookAt < kSceneOver;
+    if (!scene) {
+        a.arms.on = a.armsNext.on = false;
+        a.armsWait = kArmsEvery;
+        if (a.armsBaked.on && !a.job && !a.gather) a.armsDue = true;
+        return;
+    }
+
+    const hs::V3 front{spine.m[0][1], spine.m[1][1], spine.m[2][1]};
+    if (front.z < (a.armsBaked.on ? -0.75f : -0.6f) * hs::len(front)) {
+        a.arms.on = false;
+        if (!a.armsBaked.on || a.job || a.gather || a.armsDue || now - a.armsUp < kArmsHold || now - a.armsBake < a.armsWait) return;
+        a.armsNext.on = false;
+        a.armsWait = std::min(2 * a.armsWait, kArmsLongest);
+        a.armsBake = now;
+        a.armsDue = true;
+        return;
+    }
+    a.armsUp = now;
+    hs::shoulder::Turns t;
+    for (int i = 0; i < 2; ++i) {
+        auto* arm = a.upper[i].get();
+        if (!arm || !arm->parent) return;
+        const auto A = ToM34(arm->world), C = ToM34(arm->parent->world);
+        if (!FiniteM(A) || !FiniteM(C)) return;
+        t.clav[i] = hs::shoulder::TurnOf(a.restSpine, a.restClav[i], spine, C);
+        t.arm[i] = hs::shoulder::TurnOf(a.restSpine, a.restArm[i], spine, A);
+    }
+    const float dt = std::chrono::duration<float>(now - a.armsAt).count();
+    a.armsAt = now;
+    if (!a.arms.on || dt > 0.5f) {
+        a.arms = t;
+        a.arms.on = true;
+        a.armsOff = now;
+        return;
+    }
+    bool off = false;
+    const auto& id = a.female ? hs::shoulder::kIdleFemale : hs::shoulder::kIdleMale;
+    for (int i = 0; i < 2; ++i) {
+        a.arms.clav[i] = hs::shoulder::Blend(a.arms.clav[i], t.clav[i], std::clamp(dt, 0.0f, 0.2f));
+        a.arms.arm[i] = hs::shoulder::Blend(a.arms.arm[i], t.arm[i], std::clamp(dt, 0.0f, 0.2f));
+        const auto c = a.armsBaked.on ? a.armsBaked.clav[i] : hs::shoulder::FromQuat(id.clav[i]);
+        const auto u = a.armsBaked.on ? a.armsBaked.arm[i] : hs::shoulder::FromQuat(id.arm[i]);
+        off = off || hs::shoulder::AngleBetween(c, a.arms.clav[i]) > kClavOff || hs::shoulder::AngleBetween(u, a.arms.arm[i]) > kArmsOff;
+    }
+    if (!off) a.armsOff = now;
+    if (a.job || a.gather || a.armsDue || now - a.armsOff < kArmsHold || now - a.armsBake < a.armsWait) return;
+    a.armsWait = now - a.armsBake > 2 * kArmsLongest ? kArmsEvery : std::min(2 * a.armsWait, kArmsLongest);
+    a.armsNext = a.arms;
+    a.armsBake = now;
+    a.armsDue = true;
 }
 
 bool MaintainGear(Actor& a, RE::Actor* actor, bool safe, Clock::time_point now) {
@@ -1411,7 +1518,8 @@ bool Maintain(ActorPtr& ap, RE::Actor* actor, bool on, bool safe, bool shown, co
     }
 
     if (!safe) {
-        const bool changed = a.fpWant != a.shellFp && a.fpWant != a.failFp;
+        a.hookAt = now;
+        const bool changed = (a.fpWant != a.shellFp && a.fpWant != a.failFp) || a.armsDue;
         if (!shown && !a.gather && !a.job) return false;
         return (player && ready) || a.stale || a.gather || now >= a.nextWatch || (shown && now >= a.nextScan) ||
                (changed && !a.job && now - a.fpAt >= debounce);
@@ -1428,7 +1536,7 @@ bool Maintain(ActorPtr& ap, RE::Actor* actor, bool on, bool safe, bool shown, co
         return false;
     }
 
-    const bool due = !a.job && !a.gather && a.fpWant != a.shellFp && a.fpWant != a.failFp && now - a.fpAt >= debounce;
+    const bool due = !a.job && !a.gather && ((a.fpWant != a.shellFp && a.fpWant != a.failFp) || a.armsDue) && now - a.fpAt >= debounce;
     const bool watch = now >= a.nextWatch || (player && (ready || due));
     if (watch || a.gather) {
         if (watch) {
@@ -1448,7 +1556,7 @@ bool Maintain(ActorPtr& ap, RE::Actor* actor, bool on, bool safe, bool shown, co
     }
     if (player && ready && a.job) FinishJob(a);
 
-    const bool changed = a.fpWant != a.shellFp && a.fpWant != a.failFp;
+    const bool changed = (a.fpWant != a.shellFp && a.fpWant != a.failFp) || a.armsDue;
     try {
         const bool first = player && !a.gather && changed && !a.job && now - a.fpAt >= debounce;
         if (first) BeginGather(a, actor);
@@ -1500,6 +1608,7 @@ bool FillPose(Actor& a, hs::M34* bones, hs::GearBox* gear, std::uint32_t& gearCo
         ok = ok && FiniteM(bones[i]);
     }
     if (!ok) return false;
+    WatchArms(a, bones[kSpine2], Clock::now());
 
     if (HasCurrent(a)) {
         unsigned n = 0;

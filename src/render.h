@@ -20,6 +20,7 @@ struct CoatSettings {
     float intensity = 1.0f;
     float gloss = 60.0f;
     float sky = 0.4f;
+    float darkenVanilla = 0.35f;
     float rootWidth = 0.22f, tipWidth = 0.10f;
 };
 void SetCoat(const CoatSettings& c);
@@ -46,6 +47,8 @@ struct MotionVectorSettings {
 void SetMotionVectors(const MotionVectorSettings& s);
 
 bool SetHairMesh(std::uintptr_t key, const CoatMesh& m, bool player);
+
+bool SetHairUV(std::uintptr_t key, const std::vector<float>& uv);
 void RemoveHairMesh(std::uintptr_t key);
 
 bool WantsHairFrames();
@@ -70,6 +73,10 @@ void ClearSubmitted();
 float RenderFocalPx();
 
 bool CommunityShadersLoaded();
+
+RE::NiColor ShadeAmbient();
+void MirrorShade(RE::BSGeometry* from, RE::BSGeometry* to);
+float SceneLight(float shade);
 
 bool OwnSideNormals(int setting);
 

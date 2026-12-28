@@ -49,6 +49,7 @@ struct TorsoShellInput {
     std::vector<TorsoTri> gear;
 
     std::vector<TorsoTri> padOnly;
+    bool turned = false;
 };
 
 struct TorsoShellOptions {
@@ -146,6 +147,7 @@ public:
 
     bool build(const TorsoShellInput& in, const TorsoShellOptions& opt, TorsoShellInfo& info);
     bool ok() const { return ok_; }
+    bool turned() const { return turned_; }
     uint32_t id() const { return id_; }
 
     void pose(const M34* bones, Pose& out) const;
@@ -213,6 +215,7 @@ private:
     inline bool locate(const Frame& f, const V3& p, uint8_t& hint, float& t, V3& rel) const;
     inline V3 axisAt(float h) const;
     bool ok_ = false;
+    bool turned_ = false;
     uint32_t id_ = 0;
     int nNodes_ = 0, nAz_ = 0, rows_ = 0;
     float hBase_ = 0.0f, dh_ = 0.5f, invDh_ = 2.0f, azScale_ = 0.0f, maxR_ = 0.0f;

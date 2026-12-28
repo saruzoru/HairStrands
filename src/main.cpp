@@ -29,7 +29,7 @@
 #include <thread>
 
 namespace {
-constexpr const char* kVersion = "0.13.57";
+constexpr const char* kVersion = "0.14.1";
 
 using hsp::Cfg;
 
@@ -143,6 +143,10 @@ struct Instance {
 
     std::vector<std::uint8_t> aheadPrev;
     float aheadGap = 0, aheadAge = 0;
+
+    double poseTime = 0, poseWasTime = 0, jobTime = 0;
+    bool paced = false, drawnOn = false, fineGone = false;
+    std::vector<std::uint8_t> drawnPose, extraWas, extraDrawn;
     std::uint32_t aheadResets = 0, aheadRepeated = 0;
     std::uint32_t aheadArm = 0;
     std::uint32_t aheadFrames = 0;
@@ -162,7 +166,17 @@ struct Instance {
     RE::NiColor tintWritten{};
     float lookWet = 0.0f;
     const void* matSeen = nullptr;
+
+    struct ShadeKeep {
+        const void* prop = nullptr;
+        RE::NiColor color{};
+        float mult = 1.0f;
+        bool own = false;
+    };
+    ShadeKeep shade;
     struct ExtraLook {
+        ShadeKeep shade;
+        float lightApplied = 0.0f;
         RE::NiPointer<RE::BSGeometry> shape;
         RE::BSLightingShaderMaterialBase* mat = nullptr;
         RE::BSLightingShaderMaterialHairTint* tintMat = nullptr;
@@ -241,6 +255,18 @@ struct Instance {
     std::uint32_t earLogged = 0;
     std::uint32_t earWaitFrom = 0;
 
+    hsp::ext::SetPtr fine;
+    bool fineOff = false;
+    std::uint32_t fineNextTry = 0;
+
+    std::unique_ptr<hs::split::SplitHair> split;
+    hsp::ext::SetPtr splitShapes;
+    bool splitOff = false;
+    bool splitFull = false;
+    std::uint32_t splitNextTry = 0;
+    std::chrono::steady_clock::time_point splitAt{};
+    double splitMs = 0;
+    std::uint32_t splitFrames = 0;
     hsp::ext::SetPtr ext;
     std::uint32_t extTrimSig = 0;
     std::shared_ptr<const std::vector<std::uint8_t>> layerTrim;
@@ -267,6 +293,7 @@ void PushCoatSettings() {
     c.intensity = Cfg().coatIntensity;
     c.gloss = Cfg().coatGloss;
     c.sky = Cfg().coatSky;
+    c.darkenVanilla = Cfg().wetDarkenVanilla;
     hsp::render::SetCoat(c);
     hsp::render::SetNpcCoat(Cfg().coatPass && Cfg().npcWetLook);
 }
@@ -318,6 +345,7 @@ hs::SolverPool* g_pool = nullptr;
 std::vector<Instance*> g_poolList;
 std::vector<double> g_batchMs;
 std::uint32_t g_lateSinceLog = 0;
+hs::PoseClock g_poseClock;
 float g_pendingDt = 0;
 
 float g_frameDt = 0;
@@ -333,11 +361,13 @@ void RunJob(Instance* in) {
     const auto c0 = std::chrono::steady_clock::now();
     in->jobIn.colliders = &in->jobCols;
     in->jobIn.planes = &in->jobPlanes;
-    in->sim.step(in->jobMats, in->jobDt, in->jobP, in->jobIn);
+    if (in->split) in->split->stepMain(in->sim, in->jobMats, in->jobDt, in->jobP, in->jobIn);
+    else in->sim.step(in->jobMats, in->jobDt, in->jobP, in->jobIn);
     in->jobIn.tiePose = nullptr;
     in->workerMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
 
-    if (in->ext) hsp::ext::Run(*in->ext, in->sim, in->jobMats, in->jobDt, in->jobP, in->jobIn);
+    if (in->ext) hsp::ext::Run(*in->ext, in->sim, in->jobMats, in->jobDt, in->jobP, in->jobIn, in->split.get());
+    if (in->split) in->split->finish(in->sim, in->jobDt);
 
     if (in->layers) {
         LayerTails(*in);
@@ -790,6 +820,8 @@ void CaptureExtraLooks(Instance& in, RE::Actor* actor) {
 void ApplyExtraLooks(Instance& in, float w) {
     const float vanillaGloss = hsp::render::CommunityShadersLoaded() ? 0.0f : 3.0f;
     const bool coatDark = Cfg().coatPass && (in.actorID == 0x14 || Cfg().npcWetLook) && w > 0.01f;
+    const bool cs = hsp::render::CommunityShadersLoaded();
+    const float light = coatDark && !cs ? hsp::render::SceneLight(Cfg().shadeLight) : 0.0f;
     for (auto& el : in.extraLooks) {
         if (!el.shape) continue;
         auto* lp = netimmerse_cast<RE::BSLightingShaderProperty*>(el.shape->GetGeometryRuntimeData().shaderProperty.get());
@@ -820,8 +852,9 @@ void ApplyExtraLooks(Instance& in, float w) {
                 el.lookApplied = -1.0f;
             }
         }
-        if (std::fabs(w - el.lookApplied) < 0.005f) continue;
+        if (std::fabs(w - el.lookApplied) < 0.005f && std::fabs(light - el.lightApplied) < 0.03f) continue;
         el.lookApplied = w;
+        el.lightApplied = light;
         el.mat->specularPower = el.specPower0 * (1.0f + (Cfg().wetGloss + vanillaGloss) * w);
         el.mat->specularColorScale = el.specScale0 * (1.0f + Cfg().wetShine * w);
         {
@@ -844,7 +877,12 @@ void ApplyExtraLooks(Instance& in, float w) {
                 const float ck = 1.0f - std::clamp(Cfg().coatSky, 0.0f, 0.9f) * w;
                 auto& tc = el.tintMat->tintColor;
                 const float mx = std::max({tc.red, tc.green, tc.blue, 1e-3f});
-                auto cf = [&](float c) { return c * ck * std::pow(std::max(c / mx, 0.05f), 0.6f * w); };
+                const float k = cs ? 1.0f : hs::wet::TintScaleVanilla(w, Cfg().wetDarkenVanilla);
+                const float dry = hs::wet::PartLight(tc.red / k, tc.green / k, tc.blue / k, light);
+                auto cf = [&](float c) {
+                    const float pass = ck * std::pow(std::max(c / mx, 0.05f), 0.6f * w);
+                    return c * (cs ? pass : hs::wet::WetFade(k, pass, dry));
+                };
                 tc = {cf(tc.red), cf(tc.green), cf(tc.blue)};
             }
             el.tintWritten = el.tintMat->tintColor;
@@ -867,7 +905,50 @@ void RestoreExtraLooks(Instance& in) {
     in.extraLooks.clear();
 }
 
+constexpr float kShadeMult = 0.9990234375f;
+void ApplyShade(RE::BSGeometry* shape, Instance::ShadeKeep& k, float amount) {
+    auto* lp = shape ? netimmerse_cast<RE::BSLightingShaderProperty*>(shape->GetGeometryRuntimeData().shaderProperty.get()) : nullptr;
+    using F = RE::BSShaderProperty::EShaderPropertyFlag;
+    using F8 = RE::BSShaderProperty::EShaderPropertyFlag8;
+    if (!lp || !lp->emissiveColor || lp->flags.all(F::kExternalEmittance)) { k.prop = nullptr; return; }
+    if (!(amount > 0.0f)) {
+        if (k.prop == lp) {
+            *lp->emissiveColor = k.color;
+            lp->emissiveMult = k.mult;
+            if (!k.own) lp->SetFlags(F8::kOwnEmit, false);
+        }
+        k.prop = nullptr;
+        return;
+    }
+    if (k.prop != lp) {
+        const bool copy = lp->emissiveMult == kShadeMult;
+        k.prop = lp;
+        k.own = !copy && lp->flags.all(F::kOwnEmit);
+        k.color = copy ? RE::NiColor{0.0f, 0.0f, 0.0f} : *lp->emissiveColor;
+        k.mult = copy ? 1.0f : lp->emissiveMult;
+        static bool logged = false;
+        if (!std::exchange(logged, true)) {
+            const auto a = hsp::render::ShadeAmbient();
+            spdlog::info("hair shade: {:.0f}% of the ambient light ({:.3f} {:.3f} {:.3f}) added to the hair's (own emissive {}, {:.2f} {:.2f} {:.2f} x {:.2f})",
+                         amount * 100.0f, a.red, a.green, a.blue, k.own, k.color.red, k.color.green, k.color.blue, k.mult);
+        }
+    }
+    const auto a = hsp::render::ShadeAmbient();
+    const float m = k.own ? k.mult : 0.0f;
+    *lp->emissiveColor = {(k.color.red * m + a.red * amount) / kShadeMult, (k.color.green * m + a.green * amount) / kShadeMult,
+                          (k.color.blue * m + a.blue * amount) / kShadeMult};
+    lp->emissiveMult = kShadeMult;
+    if (!lp->flags.all(F::kOwnEmit)) lp->SetFlags(F8::kOwnEmit, true);
+}
+void ApplyShade(Instance& in, float amount) {
+    if (amount <= 0.0f && !in.shade.prop) return;
+    ApplyShade(in.shape.get(), in.shade, amount);
+    for (auto& el : in.extraLooks) ApplyShade(el.shape.get(), el.shade, amount);
+}
+
 void ApplyLook(Instance& in, float wet) {
+    ApplyShade(in, hsp::render::CommunityShadersLoaded() ? 0.0f : Cfg().shadeLight);
+
     if (CurrentMaterial(in) != in.matSeen || (in.mat && !MatLive(in))) {
         CaptureLook(in);
         spdlog::info("'{}': the hair got a new material; wet look follows it", in.name);
@@ -935,6 +1016,7 @@ void ApplyShadows(Instance& in) {
 }
 
 void RestoreLook(Instance& in) {
+    ApplyShade(in, 0.0f);
     if (MatLive(in)) {
         in.mat->specularPower = in.specPower0;
         in.mat->specularColorScale = in.specScale0;
@@ -1826,6 +1908,15 @@ void ReleaseRigidGrave() {
 
 std::unordered_map<RE::FormID, std::chrono::steady_clock::time_point> g_layersLastShown;
 
+void DropSplit(Instance& in, const char* why) {
+    if (in.split) in.split->leave(in.sim);
+    if (in.splitShapes) hsp::ext::Detach(std::move(in.splitShapes), why, !g_fallbackActive);
+    if (in.split) spdlog::info("'{}': split ends off ({})", in.name, why);
+    in.split.reset();
+    in.splitFull = false;
+}
+bool SplitOpen(const Instance& in) { return in.split && in.split->strips() > 0; }
+
 void Detach(Instance& inst, bool restore, RE::Actor* actor = nullptr, bool mayRehide = false) {
     SetRigidBones(inst, false);
 
@@ -1836,6 +1927,8 @@ void Detach(Instance& inst, bool restore, RE::Actor* actor = nullptr, bool mayRe
     inst.layersState = 0;
     const bool preserveWarm = !restore && inst.actorID == 0x14 && !inst.wispMode && !inst.model.empty();
     if (preserveWarm) g_lastDetach[inst.actorID] = {inst.model, std::chrono::steady_clock::now()};
+    DropSplit(inst, "the hair was detached");
+    if (inst.fine) hsp::ext::Detach(std::move(inst.fine), "the hair was detached", !g_fallbackActive);
     if (inst.ext) hsp::ext::Detach(std::move(inst.ext), "the hair was detached", !g_fallbackActive, preserveWarm);
     if (!inst.wispMode && inst.shape)
         hsp::helmet::RestoreActor(inst.actorID, actor, inst.shape.get(), &inst.sim, mayRehide);
@@ -1947,6 +2040,7 @@ hs::HangParams HangParamsFor(float len, RE::FormID actor) {
 
     hp.shell = Cfg().collisionsOn && Cfg().bodyShell;
     hp.shellMargin = Cfg().bodyShellMargin;
+    if (Cfg().hairLengthLively) hs::makeLively(hp);
     return hp;
 }
 
@@ -2016,9 +2110,263 @@ void SyncExtTrim(Instance& in) {
         in.layers->lengthOn = in.ext && hsp::ext::LengthNow(*in.ext) > 0.02f;
     }
 }
+
+int ReadHairUv(Instance& in) {
+    const std::uint32_t nv = in.sim.vertexCount();
+    if (in.extUv.size() != std::size_t(nv) * 2) {
+        if (auto cit = g_extUvCache.find(in.actorID);
+            cit != g_extUvCache.end() && cit->second.model == in.model && cit->second.nv == nv &&
+            cit->second.uv.size() == std::size_t(nv) * 2) {
+            in.extUv = cit->second.uv;
+            in.extCol = cit->second.col;
+        }
+    }
+    if (in.extUv.size() != std::size_t(nv) * 2) {
+        const std::uint8_t* src = nullptr;
+        std::uint32_t stride = 0, uvOff = 0;
+        if (in.partSetupPending.load()) {
+            if (++in.extUvWait < 120) return 1;
+        } else if (!in.vcBufs.empty() && in.vcBufs[0] && in.vcBufs[0]->map.empty() && in.vcBufs[0]->count >= nv &&
+                   in.vcBufs[0]->uvOff + 4 <= in.vcBufs[0]->stride && in.vcBufs[0]->data.size() >= std::size_t(nv) * in.vcBufs[0]->stride) {
+            src = in.vcBufs[0]->data.data();
+            stride = in.vcBufs[0]->stride;
+            uvOff = in.vcBufs[0]->uvOff;
+        }
+
+        if (!src) if (auto* skin = in.shape->GetGeometryRuntimeData().skinInstance.get(); skin && skin->skinPartition) {
+            auto* part = skin->skinPartition.get();
+            auto* bd = part->numPartitions ? part->partitions[0].buffData : nullptr;
+            if (bd && bd->rawVertexData && part->vertexCount >= nv) {
+                auto vd = bd->vertexDesc;
+                if (vd.HasFlag(RE::BSGraphics::Vertex::VF_UV) && vd.GetAttributeOffset(RE::BSGraphics::Vertex::VA_TEXCOORD0) + 4 <= vd.GetSize()) {
+                    src = bd->rawVertexData;
+                    stride = vd.GetSize();
+                    uvOff = vd.GetAttributeOffset(RE::BSGraphics::Vertex::VA_TEXCOORD0);
+                }
+            }
+        }
+        if (!src) return -1;
+
+        in.extCol.clear();
+        {
+            auto vd = in.shape->GetGeometryRuntimeData().vertexDesc;
+            const std::uint32_t cOff = vd.GetAttributeOffset(RE::BSGraphics::Vertex::VA_COLOR);
+            if (vd.HasFlag(RE::BSGraphics::Vertex::VF_COLORS) && vd.GetSize() == stride && cOff + 4 <= stride) {
+                in.extCol.resize(nv);
+                for (std::uint32_t v = 0; v < nv; ++v) std::memcpy(&in.extCol[v], src + std::size_t(v) * stride + cOff, 4);
+            }
+        }
+        spdlog::info("hair length: '{}': vertex colours of the hair {}", in.name, in.extCol.empty() ? "not readable: the added hair is white-coloured" : "read: the added hair takes its strand's");
+        in.extUv.resize(std::size_t(nv) * 2);
+        for (std::uint32_t v = 0; v < nv; ++v) {
+            std::uint16_t h[2];
+            std::memcpy(h, src + std::size_t(v) * stride + uvOff, 4);
+            in.extUv[std::size_t(v) * 2] = HalfToFloat(h[0]);
+            in.extUv[std::size_t(v) * 2 + 1] = HalfToFloat(h[1]);
+        }
+        if (g_extUvCache.size() >= 8) g_extUvCache.clear();
+        g_extUvCache[in.actorID] = {in.model, nv, in.extUv, in.extCol};
+    }
+    return 0;
+}
+
+void FineMaintain(Instance& in, RE::Actor* actor, bool player, bool inTask) {
+    if (in.wispMode || !in.shape) return;
+    const auto& c = Cfg();
+    const bool wanted = player && c.enabled && c.liveTangents && c.p.helmetSmooth >= 2 && c.fineStrands > 0;
+    const bool safe = inTask || !g_fallbackActive;
+    if (in.fine) {
+        const char* why = !wanted ? "switched off" : (!hsp::ext::MaintainFine(*in.fine, actor) ? "the hair or its face node was rebuilt" : nullptr);
+
+        if (why && !wanted && c.enabled && c.async && !in.resultReady && hsp::ext::MaintainFine(*in.fine, actor)) return;
+        if (why) {
+            hsp::ext::Detach(std::move(in.fine), why, safe);
+            in.fineGone = true;
+            in.fineNextTry = g_frame + 1;
+        }
+        return;
+    }
+    if (!wanted || !actor || in.fineOff || g_frame < in.fineNextTry || in.sim.fineFrom().empty()) return;
+    if (!safe) { QueueLayersAttach(); return; }
+    std::uint32_t head = 0;
+    RE::NiAVObject* headNode = nullptr;
+    for (std::size_t b = 0; b < in.bones.size(); ++b)
+        if (in.bones[b] && in.bones[b]->name == "NPC Head [Head]") { head = std::uint32_t(b); headNode = in.bones[b].get(); break; }
+    const int uv = headNode ? ReadHairUv(in) : -1;
+    if (uv > 0) { in.fineNextTry = g_frame + 1; return; }
+    auto* root = actor->Get3D(false);
+    if (uv < 0 || !root || root != in.root3d || !InTree(in.shape.get(), root) || !InTree(headNode, root)) { in.fineNextTry = g_frame + 60; return; }
+    std::string why;
+    bool final = false;
+    in.fine = hsp::ext::TryAttachFine(ExtAttachInFor(in, actor, player, headNode, head, 0.0f), why, &final);
+    if (in.fine) return;
+    in.fineOff = final;
+    in.fineNextTry = g_frame + 600;
+    spdlog::info("bent strands: no extra shape for '{}' ({:08X}): {}: drawn with their own points", in.name, in.actorID, why);
+}
+
+void FineAfterWrite(Instance& in, void* dyn, float* copy, const hs::TangentOut* tan, float dt) {
+    if (!in.fine) return;
+    const auto& c = Cfg();
+    hsp::ext::FineFrame f;
+    f.sim = &in.sim;
+    f.dyn = static_cast<float*>(dyn);
+    f.copy = copy;
+    f.was = copy && in.paced && in.aheadPrev.size() == in.heldPose.size() ? reinterpret_cast<float*>(in.aheadPrev.data()) : nullptr;
+    f.tan = tan;
+    f.uv = in.extUv.size() == std::size_t(in.sim.vertexCount()) * 2 ? in.extUv.data() : nullptr;
+    f.col = in.extCol.size() == std::size_t(in.sim.vertexCount()) ? in.extCol.data() : nullptr;
+    f.mats = &in.mats;
+    f.dt = dt;
+    f.wet = in.jobIn.wetness;
+    f.most = std::uint32_t(std::max(c.fineStrands, 0));
+    f.parallel = c.p.parallel;
+    f.on = !in.sim.fineFrom().empty();
+    if (in.split && in.split->centres()) {
+        f.split = &in.split->split();
+        f.centre = in.split->centres();
+    }
+    hsp::ext::SetSafePoint(!g_fallbackActive);
+    hsp::ext::PresentFine(*in.fine, RE::PlayerCharacter::GetSingleton(), f, LayersD3D());
+}
+
+float g_splitShare = 1.0f;
+std::uint32_t g_splitQuiet = 0;
+std::uint32_t g_splitWaits = 1200;
+
+void SplitSync(Instance& in) {
+    if (!in.split) return;
+    if (in.ext) in.split->added(hsp::ext::Serial(*in.ext), hsp::ext::Settled(*in.ext), hsp::ext::Hangs(*in.ext));
+    else in.split->added(0, true, {});
+}
+void SplitMaintain(Instance& in, RE::Actor* actor, bool player, bool inTask) {
+    const auto& c = Cfg();
+    const bool wanted = player && !in.wispMode && in.shape && c.enabled && c.liveTangents && c.splitEnds && !in.splitOff;
+    if (!wanted && !in.split) return;
+    SplitSync(in);
+    const bool safe = inTask || !g_fallbackActive;
+    if (in.split && !wanted && (!c.liveTangents || in.split->done())) { DropSplit(in, "switched off"); return; }
+    if (in.splitShapes && !hsp::ext::Alive(*in.splitShapes)) {
+        in.split->setPages({});
+        hsp::ext::Detach(std::move(in.splitShapes), "the hair or its face node was rebuilt", safe);
+        in.splitNextTry = g_frame + 1;
+        in.splitFull = false;
+    }
+    if (in.splitShapes) {
+        hsp::ext::HideStrips(*in.splitShapes, actor);
+        if (hsp::ext::StripsDead(*in.splitShapes)) {
+            spdlog::info("split ends: '{}': a shape has no usable vertex buffer: the hair stays whole", in.name);
+            in.splitOff = true;
+            DropSplit(in, "no vertex buffer");
+            return;
+        }
+    }
+    if (!wanted || !actor || g_frame < in.splitNextTry) return;
+    if (in.split && in.splitShapes && (in.splitFull || in.split->pages() >= in.split->pagesWanted())) return;
+    if (!safe) { QueueLayersAttach(); return; }
+    std::uint32_t head = 0;
+    RE::NiAVObject* headNode = nullptr;
+    for (std::size_t b = 0; b < in.bones.size(); ++b)
+        if (in.bones[b] && in.bones[b]->name == "NPC Head [Head]") { head = std::uint32_t(b); headNode = in.bones[b].get(); break; }
+    const int uv = headNode ? ReadHairUv(in) : -1;
+    if (uv > 0) { in.splitNextTry = g_frame + 1; return; }
+    auto* root = actor->Get3D(false);
+    if (uv < 0 || !root || root != in.root3d || !InTree(in.shape.get(), root) || !InTree(headNode, root)) { in.splitNextTry = g_frame + 60; return; }
+    auto ai = ExtAttachInFor(in, actor, player, headNode, head, 0.0f);
+    ai.page = std::make_shared<hs::split::Page>();
+    std::string why;
+    bool final = false, ok = false;
+    if (in.splitShapes) ok = hsp::ext::AddStrips(*in.splitShapes, ai, why, &final);
+    else {
+        in.splitShapes = hsp::ext::TryAttachStrips(ai, why, &final);
+        ok = bool(in.splitShapes);
+    }
+    if (!ok) {
+        if (in.splitShapes) {
+            in.splitFull = true;
+            spdlog::info("split ends: '{}': {} shape(s), no further one ({})", in.name, in.split->pages(), why);
+            return;
+        }
+        spdlog::info("split ends: no extra shape for '{}' ({:08X}): {}: the hair stays whole", in.name, in.actorID, why);
+        in.splitOff = final;
+        in.splitNextTry = g_frame + 600;
+        if (final && in.split) DropSplit(in, "no extra shape");
+        return;
+    }
+    if (!in.split) {
+        in.split = std::make_unique<hs::split::SplitHair>();
+        in.split->init(in.sim, ai.skinToHead, ai.marks, false);
+        in.splitAt = {};
+        SplitSync(in);
+    }
+    in.split->setPages(hsp::ext::Pages(*in.splitShapes));
+    in.splitNextTry = g_frame + 2;
+}
+hs::V3* LayersCentres(Instance& in);
+
+void WriteStrands(Instance& in, float* dyn, const hs::WriteGuard* guard, const hs::TangentOut* tan, float* copy = nullptr) {
+    if (!in.split) {
+        in.sim.write(dyn, guard, tan, ViewFor(in), LayersCentres(in), copy);
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto& c = Cfg();
+    SplitSync(in);
+    auto* player = RE::PlayerCharacter::GetSingleton();
+    const hs::ViewInput* view = ViewFor(in);
+    hs::split::SplitHair::See see;
+    see.parts = c.splitEnds ? std::clamp(c.splitParts, 2, int(hs::split::kMaxParts)) : 1;
+    const hs::HangParams hp = HangParamsFor(0.0f, in.actorID);
+    see.sliders = {hp.variation, hp.taper};
+    see.sight.limit = c.splitDistance;
+    see.sight.time = std::clamp(c.splitShare, 0.0f, 1.0f) * (c.splitAuto ? g_splitShare : 1.0f);
+    see.sight.distance = 1e9f;
+    if (view && in.splitShapes) {
+        const hs::M34 at = hsp::ext::StripBone(*in.splitShapes);
+        see.sight.distance = hs::len(view->cam - hs::V3{at.m[0][3], at.m[1][3], at.m[2][3]});
+        see.sight.focal = view->focalPx;
+        if (auto* cam = RE::Main::WorldRootCamera())
+            if (const float top = cam->GetRuntimeData2().viewFrustum.fTop; top > 0.02f && top < 2.0f) see.sight.zoom = std::clamp(0.44f / top, 1.0f, 6.0f);
+    }
+    if (auto* ui = RE::UI::GetSingleton()) see.sight.raceMenu = ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME);
+    see.shown = in.splitShapes && hsp::ext::PrepareStrips(*in.splitShapes, player, in.jobIn.wetness, LayersD3D()) && tan && view;
+    see.cuts = in.extTrim.get();
+    static std::vector<std::uint8_t> whole;
+    whole.assign(in.sim.layout().strands, 0);
+    if (in.fine) hsp::ext::FineWhole(*in.fine, whole);
+    see.whole = &whole;
+    const float passed = in.splitAt.time_since_epoch().count() ? std::chrono::duration<float>(t0 - in.splitAt).count() : 0.0f;
+    in.splitAt = t0;
+    in.split->frame(in.sim, see, passed);
+    in.splitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    in.split->write(in.sim, in.mats, dyn, guard, tan, view, LayersCentres(in), copy);
+}
+
+void SplitShow(Instance& in) {
+    if (!in.split || !in.splitShapes) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    static std::vector<hs::M34> bones;
+    static std::vector<hs::split::SplitHair::Look2> looks;
+    bones.clear();
+    looks.clear();
+    if (in.ext) {
+        const std::size_t n = hsp::ext::Hangs(*in.ext).size();
+        for (std::size_t p = 0; p < n; ++p) {
+            in.split->showAdded(p, hsp::ext::AddedShown(*in.ext, p));
+            bones.push_back(hsp::ext::AddedBone(*in.ext, p));
+            looks.push_back(hsp::ext::AddedLook(*in.ext, p));
+        }
+    }
+    in.split->fill(in.sim, in.mats, hsp::ext::StripBone(*in.splitShapes), bones, {&in.extUv, &in.extCol, nullptr}, looks, Cfg().p.parallel);
+    hsp::ext::PresentStrips(*in.splitShapes, in.split->pages() > 0, LayersD3D());
+    in.splitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    ++in.splitFrames;
+}
 void ExtMaintain(Instance& in, RE::Actor* actor, bool player, bool inTask = false) {
     ExtMaintainBody(in, actor, player, inTask);
     SyncExtTrim(in);
+    FineMaintain(in, actor, player, inTask);
+    SplitMaintain(in, actor, player, inTask);
 }
 void ExtMaintainBody(Instance& in, RE::Actor* actor, bool player, bool inTask) {
     if (in.wispMode || !in.shape) return;
@@ -2032,6 +2380,7 @@ void ExtMaintainBody(Instance& in, RE::Actor* actor, bool player, bool inTask) {
 
         if (!why && player && hsp::ext::PartsAsked(*in.ext) != std::uint32_t(std::clamp(c.hairLengthSlots, 1, 4)))
             why = "the number of strands made longer was changed";
+        if (!why && hsp::ext::LivelyAsked(*in.ext) != c.hairLengthLively) why = "livelier movement was switched";
         if (!why) {
             hsp::ext::Maintain(*in.ext, actor, in.sim, HangParamsFor(len, in.actorID));
             if (len <= 0.0f && hsp::ext::LengthNow(*in.ext) <= 1e-3f) why = "the length is 0";
@@ -2072,65 +2421,11 @@ void ExtMaintainBody(Instance& in, RE::Actor* actor, bool player, bool inTask) {
                               "; THE USER'S MARKS ARE FOR ANOTHER STRAND COUNT AND ARE IGNORED: run apply_marks.py again") : "");
         if (!in.extSupported) return;
     }
-
-    const std::uint32_t nv = in.sim.vertexCount();
-    if (in.extUv.size() != std::size_t(nv) * 2) {
-        if (auto cit = g_extUvCache.find(in.actorID);
-            cit != g_extUvCache.end() && cit->second.model == in.model && cit->second.nv == nv &&
-            cit->second.uv.size() == std::size_t(nv) * 2) {
-            in.extUv = cit->second.uv;
-            in.extCol = cit->second.col;
-        }
-    }
-    if (in.extUv.size() != std::size_t(nv) * 2) {
-        const std::uint8_t* src = nullptr;
-        std::uint32_t stride = 0, uvOff = 0;
-        if (in.partSetupPending.load()) {
-            if (++in.extUvWait < 120) { in.extNextTry = g_frame + 1; return; }
-        } else if (!in.vcBufs.empty() && in.vcBufs[0] && in.vcBufs[0]->map.empty() && in.vcBufs[0]->count >= nv &&
-                   in.vcBufs[0]->uvOff + 4 <= in.vcBufs[0]->stride && in.vcBufs[0]->data.size() >= std::size_t(nv) * in.vcBufs[0]->stride) {
-            src = in.vcBufs[0]->data.data();
-            stride = in.vcBufs[0]->stride;
-            uvOff = in.vcBufs[0]->uvOff;
-        }
-
-        if (!src) if (auto* skin = in.shape->GetGeometryRuntimeData().skinInstance.get(); skin && skin->skinPartition) {
-            auto* part = skin->skinPartition.get();
-            auto* bd = part->numPartitions ? part->partitions[0].buffData : nullptr;
-            if (bd && bd->rawVertexData && part->vertexCount >= nv) {
-                auto vd = bd->vertexDesc;
-                if (vd.HasFlag(RE::BSGraphics::Vertex::VF_UV) && vd.GetAttributeOffset(RE::BSGraphics::Vertex::VA_TEXCOORD0) + 4 <= vd.GetSize()) {
-                    src = bd->rawVertexData;
-                    stride = vd.GetSize();
-                    uvOff = vd.GetAttributeOffset(RE::BSGraphics::Vertex::VA_TEXCOORD0);
-                }
-            }
-        }
-        if (!src) {
-            spdlog::info("hair length: '{}' ({:08X}): the hair's texture coordinates cannot be read: no added length for this hair", in.name, in.actorID);
-            in.extSupported = 0;
-            return;
-        }
-
-        in.extCol.clear();
-        {
-            auto vd = in.shape->GetGeometryRuntimeData().vertexDesc;
-            const std::uint32_t cOff = vd.GetAttributeOffset(RE::BSGraphics::Vertex::VA_COLOR);
-            if (vd.HasFlag(RE::BSGraphics::Vertex::VF_COLORS) && vd.GetSize() == stride && cOff + 4 <= stride) {
-                in.extCol.resize(nv);
-                for (std::uint32_t v = 0; v < nv; ++v) std::memcpy(&in.extCol[v], src + std::size_t(v) * stride + cOff, 4);
-            }
-        }
-        spdlog::info("hair length: '{}': vertex colours of the hair {}", in.name, in.extCol.empty() ? "not readable: the added hair is white-coloured" : "read: the added hair takes its strand's");
-        in.extUv.resize(std::size_t(nv) * 2);
-        for (std::uint32_t v = 0; v < nv; ++v) {
-            std::uint16_t h[2];
-            std::memcpy(h, src + std::size_t(v) * stride + uvOff, 4);
-            in.extUv[std::size_t(v) * 2] = HalfToFloat(h[0]);
-            in.extUv[std::size_t(v) * 2 + 1] = HalfToFloat(h[1]);
-        }
-        if (g_extUvCache.size() >= 8) g_extUvCache.clear();
-        g_extUvCache[in.actorID] = {in.model, nv, in.extUv, in.extCol};
+    if (const int uv = ReadHairUv(in); uv != 0) {
+        if (uv > 0) { in.extNextTry = g_frame + 1; return; }
+        spdlog::info("hair length: '{}' ({:08X}): the hair's texture coordinates cannot be read: no added length for this hair", in.name, in.actorID);
+        in.extSupported = 0;
+        return;
     }
     hsp::ext::AttachIn ai = ExtAttachInFor(in, actor, player, headNode, head, len);
 
@@ -2159,7 +2454,8 @@ void ExtMaintainBody(Instance& in, RE::Actor* actor, bool player, bool inTask) {
 void PresentExtensions(Instance& in) {
     if (!in.ext) return;
     hsp::ext::SetSafePoint(!g_fallbackActive);
-    hsp::ext::Present(*in.ext, LayersD3D());
+    SplitSync(in);
+    hsp::ext::Present(*in.ext, LayersD3D(), in.split.get());
     SyncExtTrim(in);
 }
 void ExtQueue(Instance& in) {
@@ -2169,8 +2465,8 @@ void ExtSync(Instance& in, float dt, const hs::Params& p, const hs::FrameInput& 
     if (!in.ext) return;
     hsp::ext::SetSafePoint(!g_fallbackActive);
     if (!fi.tailBundle) hsp::ext::Prepare(*in.ext, LayersD3D());
-    hsp::ext::Run(*in.ext, in.sim, in.mats, dt, p, fi);
-    hsp::ext::Present(*in.ext, LayersD3D());
+    hsp::ext::Run(*in.ext, in.sim, in.mats, dt, p, fi, in.split.get());
+    hsp::ext::Present(*in.ext, LayersD3D(), in.split.get());
     SyncExtTrim(in);
 }
 
@@ -4054,6 +4350,8 @@ void QueueLayersAttach(bool attach) {
                     for (int i = 0; i < 3 && hsp::ext::PartsPending(*ip->ext); ++i)
                         ExtAttachMore(*ip, player, true);
                 }
+                if (!ip->fine) FineMaintain(*ip, player, true, true);
+                SplitMaintain(*ip, player, true, true);
             }
         }
         for (auto& sp : g_npcs) {
@@ -4267,8 +4565,8 @@ void SendNpcCoat(NpcSlot& s, Instance& in) {
 bool SendExtCoat(Instance& in, float wetness) {
     if (!in.coatMeshSet) return false;
     const bool hidden = in.shape && hsp::helmet::HairShapeHidden(in.shape.get());
-    const bool want = !hidden && in.ext && !in.wispMode && Cfg().coatPass && wetness > 0.01f;
-    if (!in.ext) return false;
+    const bool want = !hidden && (in.ext || in.fine || in.splitShapes) && !in.wispMode && Cfg().coatPass && wetness > 0.01f;
+    if (!in.ext && !in.fine && !in.splitShapes) return false;
     float tint[3] = {1, 1, 1}, hue[3] = {1, 1, 1}, head[3] = {0, 0, 0};
     if (want) {
         const auto& L = in.sim.layout();
@@ -4284,7 +4582,9 @@ bool SendExtCoat(Instance& in, float wetness) {
         }
         if (in.tintMat && (in.tint0.red + in.tint0.green + in.tint0.blue) > 0.01f) { hue[0] = in.tint0.red; hue[1] = in.tint0.green; hue[2] = in.tint0.blue; }
     }
-    const std::uint32_t sent = hsp::ext::SubmitCoat(*in.ext, in.sim, want ? wetness : 0.0f, tint, hue, head);
+    std::uint32_t sent = in.ext ? hsp::ext::SubmitCoat(*in.ext, in.sim, want ? wetness : 0.0f, tint, hue, head) : 0u;
+    if (in.fine) sent += hsp::ext::SubmitCoat(*in.fine, in.sim, want ? wetness : 0.0f, tint, hue, head);
+    if (in.splitShapes) sent += hsp::ext::SubmitCoat(*in.splitShapes, in.sim, want ? wetness : 0.0f, tint, hue, head);
     return want && sent > 0;
 }
 
@@ -4531,7 +4831,19 @@ float* StartDrawnPose(Instance& in, const void* data, std::uint32_t dataSize, fl
     const std::size_t bytes = std::size_t(in.sim.vertexCount()) * 16u;
     if (bytes > dataSize) { in.heldPose.clear(); in.heldExtra.clear(); in.aheadPrev.clear(); return nullptr; }
     const std::uint32_t resets = in.sim.stats().resets, repeated = in.sim.stats().repeatedPoses;
-    if (in.heldPose.size() == bytes && in.heldFrom == data && in.heldSize == dataSize && resets == in.aheadResets &&
+    in.drawnOn = false;
+    if (in.paced) {
+        const bool same = in.heldPose.size() == bytes && in.heldFrom == data && in.heldSize == dataSize && resets == in.aheadResets;
+        if (!same || in.fineGone) {
+            in.aheadPrev.clear();
+        } else if (std::fabs(in.jobTime - in.poseTime) > 1e-6) {
+            in.aheadPrev.swap(in.heldPose);
+            in.extraWas.swap(in.heldExtra);
+            in.poseWasTime = in.poseTime;
+        }
+        in.poseTime = in.jobTime;
+        in.fineGone = false;
+    } else if (in.heldPose.size() == bytes && in.heldFrom == data && in.heldSize == dataSize && resets == in.aheadResets &&
         repeated == in.aheadRepeated && std::isfinite(stepDt) && stepDt > 1e-4f) {
         in.aheadPrev.swap(in.heldPose);
         in.aheadGap = stepDt;
@@ -4566,22 +4878,35 @@ void KeepDrawnPose(Instance& in, const void* data, std::uint32_t dataSize, float
     }
 }
 
+const std::vector<std::uint8_t>& ShownPose(const Instance& in) {
+    return in.drawnOn && in.drawnPose.size() == in.heldPose.size() ? in.drawnPose : in.heldPose;
+}
+
 int HoldDrawnPose(Instance& in, bool count = true, bool verifyOnly = false) {
     if (in.wispMode || !in.shape || in.heldPose.empty()) return 0;
     auto& dyn = in.shape->GetDynamicTrishapeRuntimeData();
     RE::BSSpinLockGuard guard(dyn.lock);
     if (!dyn.dynamicData || dyn.dynamicData != in.heldFrom || dyn.dataSize != in.heldSize || dyn.dataSize < in.heldPose.size()) return 0;
-    bool changed = std::memcmp(dyn.dynamicData, in.heldPose.data(), in.heldPose.size()) != 0;
-    if (changed && !verifyOnly) std::memcpy(dyn.dynamicData, in.heldPose.data(), in.heldPose.size());
+    const auto& pose = ShownPose(in);
+    bool changed = std::memcmp(dyn.dynamicData, pose.data(), pose.size()) != 0;
+    if (changed && !verifyOnly) std::memcpy(dyn.dynamicData, pose.data(), pose.size());
     if (!in.heldExtra.empty() && in.heldExtraOffset + in.heldExtra.size() <= dyn.dataSize) {
         auto* exDst = static_cast<std::uint8_t*>(dyn.dynamicData) + in.heldExtraOffset;
-        if (std::memcmp(exDst, in.heldExtra.data(), in.heldExtra.size()) != 0) {
-            if (!verifyOnly) std::memcpy(exDst, in.heldExtra.data(), in.heldExtra.size());
+        const auto& extra = in.drawnOn && in.extraDrawn.size() == in.heldExtra.size() ? in.extraDrawn : in.heldExtra;
+        if (std::memcmp(exDst, extra.data(), extra.size()) != 0) {
+            if (!verifyOnly) std::memcpy(exDst, extra.data(), extra.size());
             changed = true;
         }
     }
     if (count) ++in.heldFrames;
     return changed ? 2 : 1;
+}
+
+bool FinePoseHeld(Instance& in) {
+    auto& dyn = in.shape->GetDynamicTrishapeRuntimeData();
+    RE::BSSpinLockGuard guard(dyn.lock);
+    return in.fine && dyn.dynamicData && dyn.dynamicData == in.heldFrom && dyn.dataSize == in.heldSize && dyn.dataSize >= in.heldPose.size() &&
+           hsp::ext::FineSame(*in.fine, static_cast<const float*>(dyn.dynamicData), reinterpret_cast<const float*>(ShownPose(in).data()), in.sim.layout().points);
 }
 
 std::uint64_t LengthShapeBit(const RE::NiAVObject* shape) {
@@ -4593,9 +4918,9 @@ void RestoreLengthPose(RE::NiAVObject* object, bool visible) {
     if (!lk || !Cfg().enabled) return;
     for (const auto& ip : g_instances) {
         auto& in = *ip;
-        if (!in.shape || !in.extTrim || !in.ext || in.heldPose.empty()) continue;
+        if (!in.shape || !((in.extTrim && in.ext) || in.fine || SplitOpen(in)) || in.heldPose.empty()) continue;
         if (visible ? in.shape.get() != object : in.shape->parent != object) continue;
-        const int result = HoldDrawnPose(in, false);
+        const int result = !(in.extTrim && in.ext) && !SplitOpen(in) && FinePoseHeld(in) ? 1 : HoldDrawnPose(in, false);
         if (!visible) {
             if (result == 2) ++in.faceRestores;
             continue;
@@ -4641,7 +4966,7 @@ void LogLengthGuard(Instance& in) {
 int DrawAheadPose(Instance& in, float dt, bool count) {
     if (in.wispMode || !in.shape || in.heldPose.empty()) return 0;
 
-    if (in.layers || in.ext) return HoldDrawnPose(in, count);
+    if (in.layers || in.ext || SplitOpen(in) || (in.fine && hsp::ext::FineShown(*in.fine))) return HoldDrawnPose(in, count);
     if (std::isfinite(dt) && dt > 0) in.aheadAge = std::min(in.aheadAge + dt, 0.25f);
     if (in.aheadPrev.size() != in.heldPose.size()) return HoldDrawnPose(in, count);
     auto& dyn = in.shape->GetDynamicTrishapeRuntimeData();
@@ -4662,6 +4987,66 @@ int DrawAheadPose(Instance& in, float dt, bool count) {
             std::memcpy(exDst, in.heldExtra.data(), in.heldExtra.size());
     }
     return res;
+}
+
+void PlaceStrands(Instance& in, void* data, std::uint32_t dataSize, bool late) {
+    if (!in.paced || in.heldPose.empty() || data != in.heldFrom || dataSize != in.heldSize || dataSize < in.heldPose.size()) return;
+    const float k = in.aheadPrev.size() == in.heldPose.size() ? hs::poseShare(g_poseClock.want(), in.poseTime, in.poseWasTime) : 0.0f;
+    const double gap = in.poseTime - in.poseWasTime;
+    in.drawnOn = k != 0.0f;
+    const bool extra = !in.heldExtra.empty() && in.heldExtraOffset + in.heldExtra.size() <= dataSize;
+    if (in.drawnOn) {
+        in.drawnPose.resize(in.heldPose.size());
+        const std::size_t per = std::size_t(in.sim.layout().points) * 2;
+        hs::drawBetween(reinterpret_cast<float*>(in.drawnPose.data()), reinterpret_cast<const float*>(in.heldPose.data()),
+                        reinterpret_cast<const float*>(in.aheadPrev.data()), in.heldPose.size() / 16u / per, per, k, gap, Cfg().p.parallel);
+        in.extraDrawn = in.heldExtra;
+        if (extra && in.extraWas.size() == in.heldExtra.size())
+            hs::drawBetween(reinterpret_cast<float*>(in.extraDrawn.data()), reinterpret_cast<const float*>(in.heldExtra.data()),
+                            reinterpret_cast<const float*>(in.extraWas.data()), in.heldExtra.size() / 16u, 1, k, gap, false);
+    } else if (!late) {
+        return;
+    }
+    const auto& pose = ShownPose(in);
+    std::memcpy(data, pose.data(), pose.size());
+    if (extra) {
+        const auto& ex = in.drawnOn ? in.extraDrawn : in.heldExtra;
+        std::memcpy(static_cast<std::uint8_t*>(data) + in.heldExtraOffset, ex.data(), ex.size());
+    }
+}
+void KeepCoatVerts(Instance& in, const void* data) {
+    if (!in.coatMeshSet || !Cfg().coatPass || in.lookWet <= 0.01f) return;
+    g_coatVerts.resize(std::size_t(in.sim.vertexCount()) * 4);
+    std::memcpy(g_coatVerts.data(), data, g_coatVerts.size() * 4);
+}
+
+void PaceHair(Instance& in, bool cut) {
+    in.paced = Cfg().evenFrames && Cfg().async && !in.wispMode;
+    const double want = g_poseClock.want();
+    const bool par = Cfg().p.parallel;
+    if (in.ext) hsp::ext::Pace(*in.ext, in.paced, in.jobTime, want, cut, par);
+    if (in.fine) hsp::ext::Pace(*in.fine, in.paced, in.jobTime, want, cut, par);
+    if (in.splitShapes) hsp::ext::Pace(*in.splitShapes, in.paced, in.jobTime, want, cut, par);
+    if (in.layers) hsp::layers::Pace(*in.layers, in.paced, in.jobTime, want, cut, par);
+}
+
+void PlacePose(Instance& in, float dt) {
+    if (!in.paced) { DrawAheadPose(in, dt); return; }
+    if (in.wispMode || !in.shape || in.heldPose.empty()) return;
+    const double want = g_poseClock.want();
+    {
+        auto& dyn = in.shape->GetDynamicTrishapeRuntimeData();
+        RE::BSSpinLockGuard guard(dyn.lock);
+        if (!dyn.dynamicData || dyn.dynamicData != in.heldFrom || dyn.dataSize != in.heldSize) return;
+        PlaceStrands(in, dyn.dynamicData, dyn.dataSize, true);
+        KeepCoatVerts(in, dyn.dynamicData);
+    }
+    ++in.heldFrames;
+    if (in.drawnOn) ++in.aheadFrames;
+    if (in.ext) hsp::ext::Place(*in.ext, want);
+    if (in.fine) hsp::ext::Place(*in.fine, want);
+    if (in.splitShapes) hsp::ext::Place(*in.splitShapes, want);
+    if (in.layers) hsp::layers::Place(*in.layers, want);
 }
 
 int NpcFullRateNow() {
@@ -4687,8 +5072,9 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
         if (std::isfinite(dt) && dt > 0) g_pendingDt = std::min(g_pendingDt + dt, 0.25f);
         ++g_lateFrames;
         ++g_lateSinceLog;
+        g_poseClock.tick(dt, true, Cfg().evenFrames);
         if (Cfg().enabled) {
-            for (auto& ip : g_instances) DrawAheadPose(*ip, dt);
+            for (auto& ip : g_instances) PlacePose(*ip, dt);
             for (auto& sp : g_npcs)
                 if (sp->inst && sp->onScreen && NpcAlive(*sp)) {
                     sp->inst->aheadArm = kAheadArm;
@@ -4698,6 +5084,7 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
         return;
     }
     g_frameDt = (std::isfinite(dt) && dt > 0) ? dt : 0.0f;
+    g_poseClock.tick(g_frameDt, false, Cfg().evenFrames);
     ++g_onTimeFrames;
 
     if (const std::uint32_t n = g_lateFrames + g_onTimeFrames; n >= 60) {
@@ -4713,6 +5100,25 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
             g_quietFrames = 0;
         }
         if (g_npcs.empty()) g_npcFullCut = 0;
+
+        bool split = false;
+        for (const auto& ip : g_instances) split |= ip->split && ip->split->opened() > 0;
+        if (split && Cfg().splitAuto && g_lateFrames * 100u > n * 8u) {
+            if (g_splitQuiet < 600 && g_splitShare < 1.0f) g_splitWaits = std::min(g_splitWaits * 2u, 40000u);
+            g_splitQuiet = 0;
+            if (g_splitShare > 0.25f) {
+                g_splitShare = std::max(g_splitShare - 0.15f, 0.25f);
+                spdlog::info("split ends: the solver was late in {} of the last {} frames: {:.0f}% of the strands split now", g_lateFrames, n, g_splitShare * 100.0f);
+            }
+        } else if (g_lateFrames == 0) {
+            g_splitQuiet += n;
+            if (g_splitQuiet >= g_splitWaits && g_splitShare < 1.0f) {
+                g_splitShare = std::min(g_splitShare + 0.15f, 1.0f);
+                g_splitQuiet = 0;
+            }
+        } else {
+            g_splitQuiet = 0;
+        }
         if (g_npcFullCut != was && g_cutLogs++ < 20)
             spdlog::info("NPC strands: the solver worker was late in {} of the last {} frames: {} NPC hair(s) solve every strand now (iNPCFullRate {}){}",
                          g_lateFrames, n, NpcFullRateNow(), full, g_cutLogs == 20 ? " (no more of these lines)" : "");
@@ -4877,6 +5283,8 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
                 hsp::ext::SetSafePoint(!g_fallbackActive);
                 ExtQueue(in);
                 hsp::ext::Run(*in.ext, in.sim, in.mats, 1.0f / 60.0f, Cfg().p, fin);
+                in.jobTime = g_poseClock.now;
+                PaceHair(in, true);
                 PresentExtensions(in);
                 extSeeded = true;
             }
@@ -4894,6 +5302,9 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
         } else if (Cfg().async) {
             haveResult = in.resultReady;
             if (in.resultReady) {
+                if (previewFit || doWarmSeed) in.jobTime = g_poseClock.now;
+                PaceHair(in, previewFit || extSeeded || in.sim.stats().resets != in.aheadResets);
+
                 if (!previewFit && !extSeeded) PresentExtensions(in);
                 {
                     auto& dyn = in.shape->GetDynamicTrishapeRuntimeData();
@@ -4902,18 +5313,18 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
                         hs::TangentOut to;
                         const bool tan = TangentTarget(in, to);
                         float* copy = StartDrawnPose(in, dyn.dynamicData, dyn.dataSize, in.jobDt);
-                        in.sim.write(static_cast<float*>(dyn.dynamicData), useWg ? &wg : nullptr, tan ? &to : nullptr, ViewFor(in), LayersCentres(in), copy);
+                        WriteStrands(in, static_cast<float*>(dyn.dynamicData), useWg ? &wg : nullptr, tan ? &to : nullptr, copy);
                         if (in.ext) hsp::ext::WriteDrape(*in.ext, in.sim, static_cast<float*>(dyn.dynamicData));
                         in.sim.committedKept();
                         NoteDrawnStats(in, static_cast<const float*>(dyn.dynamicData));
+                        FineAfterWrite(in, dyn.dynamicData, copy, tan ? &to : nullptr, in.jobDt);
                         if (copy) FinishDrawnPose(in, dyn.dynamicData, dyn.dataSize);
-                        if (in.coatMeshSet && Cfg().coatPass && look > 0.01f) {
-                            g_coatVerts.resize(std::size_t(in.sim.vertexCount()) * 4);
-                            std::memcpy(g_coatVerts.data(), dyn.dynamicData, g_coatVerts.size() * 4);
-                        }
+                        if (copy) PlaceStrands(in, dyn.dynamicData, dyn.dataSize, false);
+                        KeepCoatVerts(in, dyn.dynamicData);
                     }
                 }
                 UploadTangents(in);
+                SplitShow(in);
                 if (previewFit) {
                     spdlog::info("RaceMenu: first helmet pose for '{}' written={}, shell={}", in.name,
                                  !in.heldPose.empty(), in.sim.hasHelmetShell());
@@ -4923,7 +5334,7 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
                 in.resultReady = false;
                 in.workerMsSum += in.workerMs;
             } else {
-                DrawAheadPose(in, g_frameDt);
+                PlacePose(in, g_frameDt);
             }
             in.jobMats = in.mats;
             in.jobCols = g_world.colliders;
@@ -4931,10 +5342,12 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
             in.jobIn = fin;
             in.jobP = Cfg().p;
             in.jobDt = g_frozen ? FrozenDt(in.sim) : dt;
+            in.jobTime = g_poseClock.now;
             in.jobQueued = true;
             LayersQueue(in);
             ExtQueue(in);
             if (in.jobIn.tailBundle && in.ext) in.jobIn.tiePose = hsp::ext::TiePose(*in.ext);
+            if (in.split) in.split->queue(in.sim);
             g_jobList.push_back(&in);
         } else {
             if (fin.tailBundle && in.ext) {
@@ -4943,9 +5356,17 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
                 fin.tiePose = hsp::ext::TiePose(*in.ext);
             }
             const float syncDt = g_frozen ? FrozenDt(in.sim) : dt;
-            in.sim.step(in.mats, syncDt, Cfg().p, fin);
+            SplitSync(in);
+            if (in.split) {
+                in.split->queue(in.sim);
+                in.split->stepMain(in.sim, in.mats, syncDt, Cfg().p, fin);
+            } else {
+                in.sim.step(in.mats, syncDt, Cfg().p, fin);
+            }
             fin.tiePose = nullptr;
+            PaceHair(in, true);
             ExtSync(in, syncDt, Cfg().p, fin);
+            if (in.split) in.split->finish(in.sim, syncDt);
             in.workerMsSum += 0;
             in.heldPose.clear();
             in.heldExtra.clear();
@@ -4956,14 +5377,16 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
                 if (dyn.dynamicData && dyn.dataSize >= std::size_t(in.sim.vertexCount() + (in.sim.writesKeptCards() ? in.sim.layout().extra : 0u)) * 16u) {
                     hs::TangentOut to;
                     const bool tan = TangentTarget(in, to);
-                    in.sim.write(static_cast<float*>(dyn.dynamicData), useWg ? &wg : nullptr, tan ? &to : nullptr, ViewFor(in), LayersCentres(in));
+                    WriteStrands(in, static_cast<float*>(dyn.dynamicData), useWg ? &wg : nullptr, tan ? &to : nullptr);
                     if (in.ext) hsp::ext::WriteDrape(*in.ext, in.sim, static_cast<float*>(dyn.dynamicData));
                     in.sim.committedKept();
-                    if (in.extTrim) KeepDrawnPose(in, dyn.dynamicData, dyn.dataSize, syncDt);
+                    FineAfterWrite(in, dyn.dynamicData, nullptr, tan ? &to : nullptr, syncDt);
+                    if (in.extTrim || in.fine || SplitOpen(in)) KeepDrawnPose(in, dyn.dynamicData, dyn.dataSize, syncDt);
                     NoteDrawnStats(in, static_cast<const float*>(dyn.dynamicData));
                 }
             }
             UploadTangents(in);
+            SplitShow(in);
             LayersSync(in, Cfg().p);
         }
         if (!in.wispMode) {
@@ -4995,7 +5418,7 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
     }
     std::uint64_t lengthShapes = 0;
     for (const auto& ip : g_instances) {
-        if (!ip->extTrim || !ip->shape || ip->heldPose.empty()) continue;
+        if (!(ip->extTrim || ip->fine || SplitOpen(*ip)) || !ip->shape || ip->heldPose.empty()) continue;
         lengthShapes |= LengthShapeBit(ip->shape.get());
         if (ip->shape->parent) lengthShapes |= LengthShapeBit(ip->shape->parent);
     }
@@ -5048,6 +5471,12 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
                          st.repeatedPoses - in.lastRepeated, st.targetClamped, in.sim.headFixStrands(), in.sim.headFixPoints(), in.sim.headFixMax(), in.sim.headFixMs());
             in.lastRepeated = st.repeatedPoses;
             if (!in.wispMode) spdlog::info("'{}': {}", in.name, DrawnStatsText(in));
+            if (in.split)
+                spdlog::info("'{}': {}; {:.0f}% of the strands allowed, {:.3f} ms/frame on the main thread", in.name, in.split->stats(),
+                             100.0f * std::clamp(Cfg().splitShare, 0.0f, 1.0f) * (Cfg().splitAuto ? g_splitShare : 1.0f),
+                             in.splitMs / std::max<std::uint32_t>(in.splitFrames, 1));
+            in.splitMs = 0;
+            in.splitFrames = 0;
             in.msSum = 0; in.steps = 0; in.peakTip = 0;
             if (in.tanUploads && !in.tanQueued)
                 spdlog::info("'{}': live tangents: {:.0f} KB uploaded per frame in {:.1f} boxes ({} uploads since the last line)", in.name,
@@ -5250,16 +5679,22 @@ void SubmitMotionFrames() {
 
     if (!motion && hsp::render::HairFramesForPlayerCoat()) {
         const bool busyNow = WorkerBusy();
-        for (auto& ip : g_instances)
-            if (ip->ext) hsp::ext::SubmitMotion(*ip->ext, busyNow);
+        for (auto& ip : g_instances) {
+                if (ip->ext) hsp::ext::SubmitMotion(*ip->ext, busyNow);
+                if (ip->fine) hsp::ext::SubmitMotion(*ip->fine, busyNow);
+                if (ip->splitShapes) hsp::ext::SubmitMotion(*ip->splitShapes, busyNow);
+            }
     }
     if (!motion) return;
 
     const bool busy = WorkerBusy();
     for (auto& ip : g_instances)
         if (ip->layers) hsp::layers::SubmitMotion(*ip->layers, busy);
-    for (auto& ip : g_instances)
-        if (ip->ext) hsp::ext::SubmitMotion(*ip->ext, busy);
+    for (auto& ip : g_instances) {
+            if (ip->ext) hsp::ext::SubmitMotion(*ip->ext, busy);
+            if (ip->fine) hsp::ext::SubmitMotion(*ip->fine, busy);
+            if (ip->splitShapes) hsp::ext::SubmitMotion(*ip->splitShapes, busy);
+        }
     for (auto& sp : g_npcs)
         if (sp->inst && sp->inst->layers && sp->onScreen && (sp->priority || sp->dist < kNpcMotionRange) && NpcAlive(*sp)) hsp::layers::SubmitMotion(*sp->inst->layers, busy);
 }
@@ -5818,7 +6253,7 @@ void hsp::report::SaveNow(const char* source) {
 }
 
 SKSEPluginInfo(
-    .Version = { 0, 13, 57, 0 },
+    .Version = { 0, 14, 1, 0 },
     .Name = "HairStrands",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,

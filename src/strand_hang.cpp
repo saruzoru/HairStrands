@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Saruzoru
 
 #include "strand_hang.h"
+#include "trace.h"
 
 #include "head_sdf.h"
 #include "helmet_shell.h"
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <functional>
 #include <bit>
 #include <chrono>
@@ -32,6 +34,7 @@ constexpr size_t kMaxCols = 128;
 constexpr size_t kChainCols = 64;
 static_assert(kChainCols <= std::numeric_limits<uint64_t>::digits && kChainCols <= kMaxCols);
 constexpr float kChainRatio = 1.12f;
+constexpr int kLivelyRounds = 2;
 constexpr float kDrawRatio = 1.04f;
 
 constexpr float kJoinSteps[4] = {0.40f, 0.55f, 0.75f, 0.90f};
@@ -64,7 +67,17 @@ constexpr uint16_t kQuietSteps = 30;
 constexpr float kStillBody = 12.0f, kStillHead = 40.0f, kStillJump = 15.0f, kStillMove = 1.2f;
 constexpr float kStillShort = 0.15f, kStillFrom = 0.3f, kStillLong = 0.9f;
 constexpr float kStillHair = 2.0f;
+
+constexpr float kPressTime = 0.3f;
+constexpr float kPressSpeed = 24.0f;
 constexpr int kStillTurn = 8, kStillLet = 3, kStillHeld = 24, kStillMost = 80;
+constexpr float kQuietStrand = 0.35f;
+
+constexpr float kPartCalm = 0.012f;
+constexpr float kPartWind = 0.06f;
+constexpr float kPartHome = 4.0f;
+constexpr float kPartFastest = 20.0f;
+constexpr float kPartSettles = 0.15f;
 constexpr float kQuietTouch = 0.25f;
 
 constexpr float kFadeIn = 0.05f;
@@ -81,6 +94,7 @@ constexpr float kScalpGap = 2.0f;
 constexpr float kBelowR = 3.0f;
 constexpr float kFreeHang = 4.0f, kFreeSteep = 0.7f;
 constexpr float kFreeDrop = 0.25f;
+constexpr float kWaySpeed = 2.5f, kWayShare = 1.0f, kWayEase = 0.15f, kWayMost = 3.0f;
 constexpr float kTanKeep = 0.8f, kTanBlend = 2.0f;
 constexpr float kJoinDown = 0.5f;
 constexpr float kTiedShare = 0.4f;
@@ -896,6 +910,19 @@ struct PartnerFrame {
 };
 
 struct Hang::Impl {
+    std::shared_ptr<const ForkTable> fork;
+
+    uint64_t version = 0, calls = 0;
+    void changed() {
+        static std::atomic<uint64_t> last{0};
+        version = ++last;
+    }
+    struct Split {
+        std::vector<uint8_t> open;
+        std::vector<uint8_t> node;
+        std::vector<V3> off;
+    };
+    std::shared_ptr<Split> split;
     struct Rib {
         int32_t parent = -1;
         uint8_t ja = 0, jb = 0, nO = 0;
@@ -946,6 +973,10 @@ struct Hang::Impl {
         float L = 0.0f, clear = 0.0f, rGroup = 0.0f;
         float rV = 0.0f;
         float wavePh[4] = {0, 0, 0, 0}, waveF[4] = {1, 1, 1, 1};
+        bool strandAsleep = false;
+        uint16_t beside = 0;
+        bool part = false;
+        float strandPh[4] = {0, 0, 0, 0};
         uint32_t nb[3] = {0, 0, 0};
         float nbD[3] = {0, 0, 0};
         uint8_t nNb = 0, layer = 0;
@@ -958,6 +989,7 @@ struct Hang::Impl {
         bool shClose = false;
         float maxPush = 0.0f;
         float handTime = 0.0f;
+        float press = 0.0f;
         float partnerPush = 0.0f;
         bool capped = false;
         bool touched = false;
@@ -977,6 +1009,8 @@ struct Hang::Impl {
         uint32_t bad = 0;
     };
     struct Ctx {
+        bool lively = false;
+        float fastDrag = 0.055f, whip = 0.0f, steady = 0.0f, fricRest = 0.0f, slideStep = 0.0f, toFroStep = 0.0f, calmStep = 0.0f, calmKeep = 1.0f;
         float h = 1.0f / 60.0f;
         int iters = 2;
         float dampDry = 1.0f, dampRise = 1.0f, verticalShare = 0.0f, waterDamp = 1.0f;
@@ -1101,6 +1135,7 @@ struct Hang::Impl {
 
     std::vector<uint8_t> coverAlways;
     std::vector<int32_t> ownRib;
+    std::vector<V3> went;
     std::vector<V3> x, xp, xs, nrm, cd;
 
     std::vector<V3> drawnNodes;
@@ -1143,6 +1178,8 @@ struct Hang::Impl {
     Col cols[kMaxCols];
     PartnerFrame evPartner;
     M34 evHead{};
+    M34 evWayIn{};
+    bool evWayOn = false;
     M34 evHeadIn{};
     bool evGuard = false;
     float evGuardAirX = 0.0f;
@@ -1186,7 +1223,16 @@ struct Hang::Impl {
     M34 evCarry{};
     bool evReplay = false;
     float evHandDt = 0.0f;
+    float evPress = 0.0f;
+    float evPressDt = 0.0f;
+    float evTop = 0.0f;
+    mutable std::vector<float> rPress;
+    mutable std::vector<V3> rBy;
+    mutable std::vector<uint8_t> rTurn;
     mutable std::vector<V3> rLast;
+
+    mutable std::vector<V3> rFree, rWay, rLate;
+    mutable std::vector<uint8_t> rWayOk;
     mutable std::vector<uint8_t> rHasLast;
     M34 evBody{};
     float evHold = 0.0f;
@@ -1236,7 +1282,8 @@ struct Hang::Impl {
     void wetChain(uint32_t c, const Ctx& q, float dt, float wetGlobal);
     void stepChain(uint32_t c, const Ctx& q, bool firstSub);
     void drape(Ctx q, float wetGlobal);
-    bool evalRibbon(uint32_t r, V3* out, bool store = false) const;
+
+    bool evalRibbon(uint32_t r, V3* out, bool store = false, V3* curl = nullptr) const;
 };
 
 Hang::Hang() : d_(std::make_unique<Impl>()) {}
@@ -1624,6 +1671,7 @@ bool Hang::evaluate(const HangInit& in, const HangParams& p, HangEval& out) {
     HangClassify cl;
     classifyForHang(in, p, false, cl);
     out.tied = cl.stats.tied;
+    out.tailBundle = cl.stats.tailBundle;
     out.hanging = cl.stats.hanging;
     out.kept = cl.stats.kept;
     out.stubs = cl.stats.stubs;
@@ -2202,7 +2250,14 @@ bool Hang::init(const HangInit& in, const HangParams& p, std::string& why) {
     d.halfW.assign(size_t(K) * Q, 0.0f);
     d.arcQ.assign(size_t(K) * Q, 0.0f);
     d.rLast.assign(size_t(K) * Q, V3{});
+    d.rPress.assign(K, 0.0f);
+    d.rBy.assign(size_t(K) * Q, V3{});
+    d.rTurn.assign(size_t(K) * Q, uint8_t(0));
     d.rHasLast.assign(K, 0);
+    d.rFree.assign(size_t(K) * Q, V3{});
+    d.rWay.assign(size_t(K) * Q, V3{});
+    d.rLate.assign(size_t(K) * Q, V3{});
+    d.rWayOk.assign(K, 0);
     d.rimLoad.assign(size_t(K) * Q, 0);
     d.rPush.assign(size_t(K) * Q, V3{});
     d.rPushed.assign(K, 0);
@@ -2234,10 +2289,12 @@ bool Hang::init(const HangInit& in, const HangParams& p, std::string& why) {
     std::iota(d.chainOrder.begin(), d.chainOrder.end(), 0u);
     d.nrm.assign(size_t(G) * N, V3{0, -1, 0});
     d.wet.assign(size_t(G) * N, 0.0f);
+    d.went.assign(size_t(G) * N, V3{});
     d.segL.assign(size_t(G) * N, 0.0f);
     d.lengthNow = clamp01(p.length);
     d.variationNow = clamp01(std::isfinite(p.variation) ? p.variation : 0.0f);
     d.rebuild(p);
+    d.changed();
     d.ok = true;
     return true;
 }
@@ -2383,6 +2440,50 @@ void Hang::Impl::rebuild(const HangParams& p) {
     built = true;
 }
 
+static void solveLengths(V3* X, const float* Ls, uint32_t N, float steady) {
+    for (int r = 0; r < kLivelyRounds; ++r) {
+        V3 d[kMaxNodes];
+        float up[kMaxNodes], lam[kMaxNodes];
+        for (uint32_t k = 1; k < N; ++k) {
+            const V3 dv = X[k] - X[k - 1];
+            const float l = len(dv);
+            d[k] = l > 1e-6f ? dv * (1.0f / l) : V3{0.0f, 0.0f, -1.0f};
+            lam[k] = l - Ls[k];
+        }
+        for (uint32_t k = 1; k < N; ++k) {
+            const float lo = k > 1 ? -dot(d[k], d[k - 1]) : 0.0f;
+            const float m = (k == 1 ? 1.0f : 2.0f) - (k > 1 ? lo * up[k - 1] : 0.0f);
+            up[k] = (k + 1 < N ? -dot(d[k], d[k + 1]) : 0.0f) / m;
+            lam[k] = (lam[k] - (k > 1 ? lo * lam[k - 1] : 0.0f)) / m;
+        }
+        for (uint32_t k = N - 2; k >= 1; --k) lam[k] -= up[k] * lam[k + 1];
+
+        if (r == 0 && steady > 0.0f) {
+            V3 y[kMaxNodes];
+            float c[kMaxNodes], t[kMaxNodes + 1];
+            for (uint32_t k = 1; k < N; ++k) t[k] = std::max(lam[k], 0.0f) / Ls[k];
+            t[N] = 0.0f;
+            for (uint32_t k = 1; k < N; ++k) {
+                const float m = 1.0f + t[k] + t[k + 1] - (k > 1 ? t[k] * c[k - 1] : 0.0f);
+                c[k] = t[k + 1] / m;
+                y[k] = (X[k] + (k > 1 ? y[k - 1] : X[0]) * t[k]) * (1.0f / m);
+            }
+            for (uint32_t k = N - 2; k >= 1; --k) y[k] += y[k + 1] * c[k];
+            for (uint32_t k = 1; k < N; ++k) {
+                V3 to = X[k] - d[k] * lam[k];
+                if (k + 1 < N) to += d[k + 1] * lam[k + 1];
+                y[k] = to + (y[k] - to) * steady;
+            }
+            for (uint32_t k = 1; k < N; ++k) X[k] = y[k];
+            continue;
+        }
+        for (uint32_t k = 1; k < N; ++k) {
+            X[k] -= d[k] * lam[k];
+            if (k + 1 < N) X[k] += d[k + 1] * lam[k + 1];
+        }
+    }
+}
+
 void Hang::Impl::wetChain(uint32_t c, const Ctx& q, float dt, float wetGlobal) {
     Chain& C = ch[c];
     const V3* X = &x[size_t(c) * N];
@@ -2428,7 +2529,12 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
         float w[4];
         for (int a = 0; a < 4; ++a) {
             const double cyc = double(C.waveF[a]) * q.gustHz[a] * time;
-            w[a] = 0.5f * std::sin(6.2831853f * float(cyc - std::floor(cyc)) + C.wavePh[a]) + 0.5f * q.gw[a];
+            const float at = 6.2831853f * float(cyc - std::floor(cyc)), its = std::sin(at + C.wavePh[a]);
+            if (C.part) {
+                const float strand = std::sin(at + C.strandPh[a]);
+                w[a] = its - 0.5f * strand + 0.5f * q.gw[a];
+            } else
+                w[a] = 0.5f * its + 0.5f * q.gw[a];
         }
         const float gust = 1.0f + q.turb * (0.6f * w[0] + 0.4f * w[1]);
         windAcc = (q.air * gust + q.side * (q.turb * 0.6f * w[2] * q.wl) + V3{0.0f, 0.0f, q.turb * 0.3f * w[3] * q.wl}) * q.windK;
@@ -2443,7 +2549,24 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
         }
     }
 
-    V3 vPre[kMaxNodes]{};
+    V3 before[kMaxNodes];
+
+    const bool calm = C.part && C.strandAsleep && !(len(C.root - C.rootPrev) > 0.01f);
+    C.beside = calm ? uint16_t(std::min<uint32_t>(C.beside + 1u, 60000u)) : uint16_t(0);
+    const float calmStep = std::max(0.5f * std::exp(-float(C.beside) * q.h / kPartSettles), 0.02f);
+    if (C.part && split && split->off.size() == x.size())
+        for (uint32_t k = 1; k < N; ++k) {
+            const V3& off = split->off[size_t(c) * N + k];
+            const float far = len(off), over = far - (kPartCalm + kPartWind * std::min(q.wl * 0.01f, 1.0f)) * C.L * gK[k];
+            if (!(over > 0.0f) || !finite(off)) continue;
+            const V3 by = off * (std::min(kPartHome * over, kPartFastest) * q.h / far);
+            X[k] -= by;
+            Xp[k] -= by;
+        }
+    if (calm) std::copy_n(X, N, before);
+
+    V3 vPre[kMaxNodes]{}, xWas[kMaxNodes]{};
+    V3 tipGiven{};
     for (uint32_t k = 1; k < N; ++k) {
         V3 xk = X[k], xpk = Xp[k];
         const float deep = clamp01((q.waterZ - xk.z) * 0.5f);
@@ -2453,7 +2576,9 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
             const V3 mv = q.given(xk, C.L * gK[k], deep, Cd[k], turnRest);
             xk += mv;
             xpk += mv;
+            if (calm) before[k] += mv;
             vb = Cd[k] - turnRest * (1.0f - kTurnDrag);
+            if (k + 1 == N) tipGiven = mv;
         } else {
             Cd[k] = V3{};
         }
@@ -2474,9 +2599,12 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
         const V3 slip = v - vb;
         const float speed2 = dot(slip, slip);
         if (speed2 > (80.0f * q.h) * (80.0f * q.h) && deep < 1.0f) {
-            const float drag = (std::sqrt(speed2) - 80.0f * q.h) * 0.055f * (1.0f - deep);
+            const float drag = (std::sqrt(speed2) - 80.0f * q.h) * q.fastDrag * (1.0f - deep);
             v -= slip * (drag / (1.0f + drag));
         }
+
+        if (q.lively && speed2 < q.calmStep * q.calmStep)
+            v -= slip * ((1.0f - q.calmKeep) * (1.0f - smooth01(std::sqrt(speed2) / q.calmStep)));
 
         if (q.flow > 0.0f && deep < 1.0f) {
             const float response = q.flow * (1.0f - deep) * (1.0f - 0.65f * w) * (0.55f + 0.45f * a);
@@ -2509,7 +2637,7 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
         if (firstSub) v += q.kick * (q.h * (0.5f + 0.5f * a));
         const float vl2 = dot(v, v);
         if (vl2 > q.maxStep * q.maxStep) v *= q.maxStep / std::sqrt(vl2);
-        Xp[k] = xk;
+        Xp[k] = xWas[k] = xk;
         X[k] = xk + v;
         vPre[k] = v - Cd[k];
         if (lift.active && deep <= 0.f)
@@ -2816,8 +2944,10 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
     uint8_t handMask[kMaxNodes]{};
     constexpr float handRelease = 0.16f;
     C.handTime = q.carry ? std::max(0.0f, C.handTime - q.h) : 0.0f;
+    C.press = q.carry ? std::max(0.0f, C.press - q.h) : 0.0f;
     auto markContact = [&](uint32_t k, uint8_t flags) {
         chainHandHit = true;
+        if ((flags & kColExternal) && q.carry) C.press = kPressTime;
         handMask[k] = 1;
         if (flags & kColHand) {
             sHit[k] |= hitHand;
@@ -2901,7 +3031,8 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
     for (uint32_t k = 0; k < N; ++k) { pen[k] = 0.0f; hitN[k] = V3{}; }
     V3 hairMove[kMaxNodes];
     for (int it = 0; it < q.iters; ++it) {
-        for (uint32_t k = 1; k < N; ++k) {
+        if (q.lively) solveLengths(X, Ls, N, q.steady);
+        else for (uint32_t k = 1; k < N; ++k) {
             const V3 dv = X[k] - X[k - 1];
             const float l = len(dv);
             if (!(l > 1e-6f)) { X[k] = X[k - 1] + V3{0.0f, 0.0f, -Ls[k]}; continue; }
@@ -2975,7 +3106,8 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
                 const float vl = len(vt);
                 if (!(vl > 1e-7f)) continue;
 
-                const float fKin = q.fric * (1.0f + 2.0f * q.wetStick * W[k]) * pen[k];
+                const float fric = vl < q.slideStep ? q.fricRest + (q.fric - q.fricRest) * smooth01(vl / q.slideStep) : q.fric;
+                const float fKin = fric * (1.0f + 2.0f * q.wetStick * W[k]) * pen[k];
                 const float fStick = (q.fric > 0.0f && it + 1 == q.iters) ? 0.02f : 0.0f;
                 const float f = std::min(vl, std::max(fStick, fKin));
                 X[k] -= vt * (f / vl);
@@ -3076,6 +3208,58 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
             if (vn > 0.0f) Xp[k] += hitN[k] * vn;
         }
     }
+
+    if (q.lively && dot(q.kick, q.kick) == 0.0f) {
+        const V3 drive = (C.root - C.rootPrev) * q.invN - tipGiven - Cd[N - 1];
+        const float free = q.whip * q.h;
+        float before = float(N - 1) * (dot(drive, drive) + free * free), after = 0.0f, most = dot(drive, drive);
+        for (uint32_t k = 1; k < N; ++k) {
+            const V3 rel = X[k] - Xp[k] - Cd[k];
+            before += dot(vPre[k], vPre[k]);
+            most = std::max(most, dot(vPre[k], vPre[k]));
+            after += dot(rel, rel);
+        }
+        if (after > before) {
+            const float cut = 1.0f - std::sqrt(before / after);
+            for (uint32_t k = 1; k < N; ++k) Xp[k] += (X[k] - Xp[k] - Cd[k]) * cut;
+        }
+        const float cap = 1.15f * std::sqrt(most) + free;
+        for (uint32_t k = 1; k < N; ++k) {
+            const V3 rel = X[k] - Xp[k] - Cd[k];
+            const float l = len(rel);
+            if (l > cap) Xp[k] += rel * (1.0f - cap / l);
+        }
+
+        bool lies = false;
+        for (uint32_t k = 1; k < N; ++k) lies |= pen[k] > 0.0f;
+        for (uint32_t k = 1; k < N; ++k) lies &= X[k].z >= q.waterZ;
+        lies &= !shell && !nb && !helmOn;
+        V3* Went = &went[size_t(c) * N];
+        V3 half[kMaxNodes];
+        half[0] = X[0];
+        bool turns = false;
+        for (uint32_t k = 1; k < N; ++k) {
+            const V3 now = X[k] - xWas[k] - Cd[k], last = Went[k];
+            Went[k] = now;
+            half[k] = X[k];
+            const float a = dot(now, now), b = dot(last, last), ab = -dot(now, last);
+            if (!lies || !(ab > 0.0f) || ab * ab < 0.25f * a * b || a > q.toFroStep * q.toFroStep) continue;
+            half[k] -= now * 0.5f;
+            turns = true;
+        }
+
+        for (uint32_t k = 1; k < N && turns; ++k) {
+            const float l = len(half[k] - half[k - 1]);
+            turns = l > Ls[k] * 0.9f && l < Ls[k] * (1.0f + q.stretch);
+        }
+        for (uint32_t k = 1; k < N && turns; ++k) {
+            const V3 d = X[k] - half[k];
+            if (!(dot(d, d) > 0.0f)) continue;
+            X[k] = half[k];
+            Xp[k] = X[k] - Cd[k];
+            Went[k] = d;
+        }
+    }
     if (chainHandHit) {
         const float maxPushV = 35.0f * q.h;
         const float maxCarryV = 55.0f * q.h;
@@ -3143,6 +3327,8 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
             C.capped = true;
         }
     }
+    if (calm)
+        for (uint32_t k = 1; k < N; ++k) X[k] = before[k] + (X[k] - before[k]) * calmStep;
 
     bool bad = false;
     float rest = 0.0f;
@@ -3165,7 +3351,8 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
         return;
     }
 
-    if (rest < kQuietBand * kQuietBand) {
+    const float band = C.strandAsleep ? kQuietStrand : kQuietBand;
+    if (rest < band * band) {
         C.quiet = uint16_t(std::min<uint32_t>(uint32_t(C.quiet) + 4u, 60000u));
     } else if (touch && rest < kQuietTouch * kQuietTouch) {
         if (C.quiet < 60000) ++C.quiet;
@@ -3288,7 +3475,8 @@ static void roundCorners(V3* p, uint32_t Q, const V3* prev) {
     }
 }
 
-bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store) const {
+bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store, V3* curl) const {
+    if (curl) std::fill_n(curl, Q, V3{});
     const Rib& R = rib[r];
     if (R.parent < 0 || !(rOK[r] & 1)) return false;
     if (evReplay && rHasLast[r]) {
@@ -3442,6 +3630,7 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store) const {
             const float ar = std::sqrt(t3[0] * t3[0] + t3[1] * t3[1]);
             const float kr = ar > 1e-6f ? std::min(kc, t3[3] / ar) : kc;
             V3 off = e1 * (t3[0] * kr - jx) + e2 * (t3[1] * kr - jy);
+            if (curl) curl[i] = e1 * (t3[0] * kr) + e2 * (t3[1] * kr);
             const uint8_t* tci = tcw + size_t(i) * 4;
             const float* twi = tww + size_t(i) * 4;
             auto nAt = [&](uint8_t idx) -> V3 {
@@ -3463,6 +3652,8 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store) const {
 
     const float recent = std::max(ch[R.c0].handTime, ch[R.c1].handTime);
     const bool followHand = fin && evHandDt > 0.0f && rHasLast[r];
+    const float press = std::max(ch[R.c0].press, ch[R.c1].press);
+    const bool pressed = fin && !helm && evPress > 0.0f && rHasLast[r];
     if (followHand && store) {
         const float* arc = &arcQ[size_t(r) * Q];
         const V3* was = &rLast[size_t(r) * Q];
@@ -3611,13 +3802,15 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store) const {
             rCut[r] = uint8_t(std::min<uint32_t>(cut, 255u));
         }
     };
-    if (!store && (followHand || limit || (evHold > 0.0f && rPushed[r] && rHasLast[r]))) {
+    if (!store && (followHand || pressed || limit || (evHold > 0.0f && rPushed[r] && rHasLast[r]))) {
         if (fin) {
             for (uint32_t i = nO; i < Q; ++i) out[i] = last[i];
             hard(false);
         }
         return fin;
     }
+    V3 freeLine[kMaxQ];
+    if (helm && fin) std::copy_n(out, Q, freeLine);
 
     uint8_t hst[kMaxQ], hbx[kMaxQ];
     const Helm* const hm = (helm && fin) ? &helmF : nullptr;
@@ -4199,6 +4392,69 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store) const {
         if (store && rPushed[r])
             for (uint32_t i = nO; i < Q; ++i) rPush[size_t(r) * Q + i] = out[i] - pre[i];
     }
+
+    if (pressed && store && !held && rHasLast[r] == 1) {
+        const float* arc = &arcQ[size_t(r) * Q];
+        rPress[r] = press > 0.0f ? kPressTime : std::max(0.0f, rPress[r] - evPressDt);
+        const float most = rPress[r] > 0.0f ? evPress / std::max(smooth01(rPress[r] / kPressTime), 0.4f) : 1e9f;
+        bool late = false;
+        for (uint32_t i = nO; i < Q; ++i) {
+            const size_t at = size_t(r) * Q + i;
+            const float along = arc[i] - arc[nO - 1];
+            const V3 head = evCarry.point(last[i]);
+            const V3 from = head + (evBody.point(last[i]) - head) * smooth01(along / 14.0f);
+            V3 go = stillMove(out[i] - from, rBy[at], rTurn[at], false, most);
+            const float l = len(go);
+            if (l > most) { go = go * (most / l); late = true; }
+            if (finite(go)) out[i] += (from + go - out[i]) * smooth01(along / 3.0f);
+        }
+        if (late) rPress[r] = std::max(rPress[r], 1e-3f);
+    } else if (store) {
+        rPress[r] = 0.0f;
+        std::fill_n(&rTurn[size_t(r) * Q], Q, uint8_t(0));
+    }
+
+    if (evTop > 0.0f && !pressed && store && !held && rHasLast[r] == 1) {
+        const float* arc = &arcQ[size_t(r) * Q];
+        for (uint32_t i = nO; i < Q; ++i) {
+            const float along = arc[i] - arc[nO - 1];
+            const V3 head = evCarry.point(last[i]);
+            const V3 from = head + (evBody.point(last[i]) - head) * smooth01(along / 14.0f);
+            const V3 go = out[i] - from;
+            const float l2 = dot(go, go);
+            if (l2 > evTop * evTop && finite(from)) out[i] = from + go * (evTop / std::sqrt(l2));
+        }
+    }
+
+    if (!helm && store && !rWayOk.empty()) rWayOk[r] = 0;
+    if (helm && fin && !rWayOk.empty()) {
+        V3* free0 = &rFree[size_t(r) * Q];
+        V3* way = &rWay[size_t(r) * Q];
+        V3* late = &rLate[size_t(r) * Q];
+        const bool go = rWayOk[r] && rHasLast[r] == 1 && !held && evWayOn && evPressDt > 0.0f;
+        if (store) {
+            const float keep = go ? std::exp(-evPressDt / kWayEase) : 0.0f;
+            for (uint32_t i = 1; i < Q; ++i) {
+                const V3 f = evWayIn.point(freeLine[i]), w = evWayIn.point(out[i]) - f;
+                if (go && finite(w)) {
+                    const V3 by = w - way[i];
+                    const float l = len(by);
+                    const float free1 = kWaySpeed * evPressDt + kWayShare * (len(f - free0[i]) + len(evBody.point(last[i]) - evCarry.point(last[i])));
+                    if (l > free1) late[i] -= by * ((l - free1) / l);
+                    late[i] *= keep;
+                    const float ll = len(late[i]);
+                    if (ll > kWayMost) late[i] *= kWayMost / ll;
+                } else {
+                    late[i] = {};
+                }
+                free0[i] = f;
+                way[i] = w;
+            }
+            rWayOk[r] = 1;
+        }
+        for (uint32_t i = 1; i < Q; ++i)
+            if (dot(late[i], late[i]) > 1e-8f) out[i] += lin(evHead, late[i]);
+    }
     if (fin && store) {
         hard(true);
         hAfter = hAfter || held || rCut[r] != 0;
@@ -4229,6 +4485,8 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store) const {
 void Hang::step(const StrandSim& sim, const std::vector<M34>& mats, float dt, const Params& sp, const HangParams& p,
                 const FrameInput& in, const HangPose& pose) {
     Impl& d = *d_;
+    const trace::AtExit traced([&d] { if (!d.split) trace::Line("hang", trace::Sum(d.x), trace::Sum(d.xp), trace::Sum(d.wet)); });
+    ++d.calls;
     const StepPlan& plan = sim.stepPlan();
     d.evReplay = plan.mode == StepPlan::kNone;
     if (d.evReplay) {
@@ -4455,6 +4713,7 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
         d.pendDt += dtIn;
         ++d.staleRun;
         d.evBody = M34{};
+        d.evTop = 0.0f;
         d.evCarry = M34{};
         done();
         return;
@@ -4579,7 +4838,7 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
                 C.dir = unitOr(was + (nd - was) * aDir, nd);
             }
             C.maxPush = 0.0f;
-            if (fresh || teleport || C.asleep) C.handTime = 0.0f;
+            if (fresh || teleport || C.asleep) C.handTime = C.press = 0.0f;
             C.partnerPush = 0.0f;
         }
     }
@@ -4661,6 +4920,7 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
 
     d.evArm = d.nSleeves == d.armN ? 0.0f : 1e9f;
     const Capsule* earlier[kMaxCols]{};
+    float pressTravel = 0.0f;
     for (size_t i = 0; i < nCols; ++i) {
         Col& col = d.colsNow[i];
         const Capsule* old = carryOk && !fresh && !teleport ? priorCapsule(col.cap, d.colAt, d.colN, i) : nullptr;
@@ -4669,6 +4929,7 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
             travel = std::max(len(col.cap.a - dTorso.point(old->a)), len(col.cap.b - dTorso.point(old->b)));
             if (col.cap.part && (col.cap.flags & (kColHand | kColExternal))) earlier[i] = old;
         }
+        if (old && (col.cap.flags & kColExternal)) pressTravel = std::max(pressTravel, travel);
         col.moving = !old || travel > kStillMove * dtAll;
         if (i < d.nSleeves) d.evArm = std::max(d.evArm, travel);
     }
@@ -4982,6 +5243,17 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
         q.dampDry = std::exp(-(std::max(p.damping, 0.0f) + (bundle ? 3.5f : 0.0f)) * dampMul * hh);
         q.dampRise = bundle ? std::exp(-std::max(p.damping, 0.0f) * dampMul * hh) : q.dampDry;
         q.waterDamp = std::exp(-std::max(sp.waterDrag, 0.0f) * hh);
+        q.lively = p.lively;
+        if (p.lively) {
+            q.fastDrag = p.fastDrag;
+            q.whip = p.whip;
+            q.steady = clamp01(p.steady);
+            q.fricRest = std::clamp(p.restFriction, 0.0f, 4.0f);
+            q.slideStep = p.slideSpeed * hh;
+            q.toFroStep = p.toFro * hh;
+            q.calmStep = p.calmSpeed * hh;
+            q.calmKeep = std::exp(-std::max(p.calm, 0.0f) * dampMul * hh);
+        }
         const float e = 60.0f * hh / float(q.iters);
         for (uint32_t k = 0; k < N; ++k) q.beta[k] = 1.0f - std::pow(1.0f - clamp01(p.stiffness) * (1.0f - 0.6f * d.gK[k]), e);
         q.beta0 = 1.0f - std::pow(0.9f, e);
@@ -5266,6 +5538,14 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
         dtAll > 0.0f && dtAll < 0.065f && q.flow < 0.05f && dot(q.kick, q.kick) == 0.0f &&
         std::any_of(d.ch.begin(), d.ch.end(), [](const Impl::Chain& c) { return c.handTime > 0.0f; });
     d.evHandDt = handDraw ? dtAll : 0.0f;
+    d.evPressDt = dtAll;
+    const bool touched = std::any_of(d.ch.begin(), d.ch.end(), [](const Impl::Chain& c) { return c.press > 0.0f && !c.asleep; }) ||
+        (d.evPress > 0.0f && std::any_of(d.rPress.begin(), d.rPress.end(), [](float t) { return t > 0.0f; }));
+    const bool scene = sh && sh->turned();
+    d.evPress = (touched || scene) && running && carryOk && !fresh && !teleport && !tablesMoved && !easing && dot(kick, kick) == 0.0f && dtAll < 0.25f
+        ? kPressSpeed * dtAll + pressTravel + stir : 0.0f;
+    d.evTop = p.lively && running && carryOk && !fresh && !teleport && !tablesMoved && !easing && dot(kick, kick) == 0.0f && dtAll < 0.25f
+        ? p.topSpeed * dtAll : 0.0f;
     if (handDraw) {
         const float mix = 0.042f / (0.042f + dtAll);
         for (uint32_t c = 0; c < G; ++c) {
@@ -5366,6 +5646,7 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
     d.evGuard = q.guard;
     d.evGuardAirX = q.guardAirX;
     d.evHeadIn = q.gIn;
+    d.evWayOn = invertAffine(pose.head, d.evWayIn);
     d.evAir = wl;
 
     if (!bundle || fresh || teleport || !(p.wind > 0.0f))
@@ -5475,10 +5756,16 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
     done();
 }
 
-void Hang::followTorso(const HangPose& solvedIn, const M34& shapeNow, const M34& torsoNow, float* dyn4) const {
+void Hang::followTorso(const HangPose& solvedIn, const M34& shapeNow, const M34& torsoNow, float* dyn4, const V3* centre,
+                       V3* move) const {
     const HangPose solved = drawnPose(solvedIn);
     const Impl& d = *d_;
+    if (move) std::fill_n(move, size_t(d.K) * d.Q, V3{});
     if (!dyn4 || !d.ok || !d.stepped || !solved.hasTorso || d.helm) return;
+    const trace::AtExit traced([&] {
+        trace::Line("torso", trace::Sum(dyn4, size_t(d.K) * d.Q * 2 * 16));
+        if (move) trace::Line("torsohand", trace::Sum(move, size_t(d.K) * d.Q * sizeof(V3)));
+    });
     M34 invShape, invSpine, invHead;
     if (!invertAffine(shapeNow, invShape) || !invertAffine(solved.torso, invSpine) || !invertAffine(solved.head, invHead)) return;
     const M34 toHead = invHead * solved.shapeBone;
@@ -5502,30 +5789,191 @@ void Hang::followTorso(const HangPose& solvedIn, const M34& shapeNow, const M34&
     const __m128 xyz = _mm_castsi128_ps(_mm_set_epi32(0, -1, -1, -1));
     const __m128 half = _mm_set1_ps(0.5f);
     const uint32_t Q = d.Q;
+
+    auto moveOf = [&](const __m128 c, bool atJoin, __m128& by) {
+        const __m128 xy = _mm_add_ps(_mm_mul_ps(x, _mm_shuffle_ps(c,c,0x00)), _mm_mul_ps(y, _mm_shuffle_ps(c,c,0x55)));
+        const __m128 v = _mm_add_ps(xy, _mm_add_ps(t, _mm_mul_ps(z, _mm_shuffle_ps(c,c,0xaa))));
+        const float below = _mm_cvtss_f32(_mm_shuffle_ps(v,v,0xff));
+        if (below <= 3.0f) return false;
+        float w = smooth01((below - 3.0f) / 10.0f) * (atJoin ? 0.5f : 1.0f);
+        const __m128 q = _mm_mul_ps(v, v);
+        const float sq = _mm_cvtss_f32(q) + _mm_cvtss_f32(_mm_shuffle_ps(q,q,0x55)) + _mm_cvtss_f32(_mm_shuffle_ps(q,q,0xaa));
+        if (sq > maxShift * maxShift) w *= maxShift / std::sqrt(sq);
+        by = _mm_and_ps(_mm_mul_ps(v, _mm_set1_ps(w)), xyz);
+        return true;
+    };
     for (uint32_t r = 0; r < d.K; ++r) {
         if (!d.rShown[r]) continue;
         const uint32_t join = d.rib[r].nO;
+        __m128 by;
+        for (uint32_t i = join; centre && move && i < Q; ++i) {
+            const V3& c = centre[size_t(r) * Q + i];
+            if (moveOf(_mm_set_ps(0.0f, c.z, c.y, c.x), i == join, by))
+                move[size_t(r) * Q + i] = {_mm_cvtss_f32(by), _mm_cvtss_f32(_mm_shuffle_ps(by,by,0x55)), _mm_cvtss_f32(_mm_shuffle_ps(by,by,0xaa))};
+        }
         float* p = dyn4 + (size_t(r) * Q + join) * 8;
         for (uint32_t i = join; i < Q; ++i, p += 8) {
             const __m128 a = _mm_loadu_ps(p), b = _mm_loadu_ps(p + 4);
             const __m128 ax = _mm_and_ps(a, xyz), bx = _mm_and_ps(b, xyz);
-            const __m128 c = _mm_mul_ps(_mm_add_ps(ax, bx), half);
-            const __m128 xy = _mm_add_ps(_mm_mul_ps(x, _mm_shuffle_ps(c,c,0x00)), _mm_mul_ps(y, _mm_shuffle_ps(c,c,0x55)));
-            const __m128 v = _mm_add_ps(xy, _mm_add_ps(t, _mm_mul_ps(z, _mm_shuffle_ps(c,c,0xaa))));
-            const float below = _mm_cvtss_f32(_mm_shuffle_ps(v,v,0xff));
-            if (below <= 3.0f) continue;
-            float w = smooth01((below - 3.0f) / 10.0f) * (i == join ? 0.5f : 1.0f);
-            const __m128 q = _mm_mul_ps(v, v);
-            const float sq = _mm_cvtss_f32(q) + _mm_cvtss_f32(_mm_shuffle_ps(q,q,0x55)) + _mm_cvtss_f32(_mm_shuffle_ps(q,q,0xaa));
-            if (sq > maxShift * maxShift) w *= maxShift / std::sqrt(sq);
-            const __m128 move = _mm_and_ps(_mm_mul_ps(v, _mm_set1_ps(w)), xyz);
-            _mm_storeu_ps(p,     _mm_or_ps(_mm_andnot_ps(xyz, a), _mm_add_ps(ax, move)));
-            _mm_storeu_ps(p + 4, _mm_or_ps(_mm_andnot_ps(xyz, b), _mm_add_ps(bx, move)));
+            if (!moveOf(_mm_mul_ps(_mm_add_ps(ax, bx), half), i == join, by)) continue;
+            _mm_storeu_ps(p,     _mm_or_ps(_mm_andnot_ps(xyz, a), _mm_add_ps(ax, by)));
+            _mm_storeu_ps(p + 4, _mm_or_ps(_mm_andnot_ps(xyz, b), _mm_add_ps(bx, by)));
         }
     }
 }
 
-void Hang::write(const HangPose& poseNow, const layers::ShapeOut& out) {
+void Hang::setFork(std::shared_ptr<const ForkTable> fork) { std::atomic_store(&d_->fork, std::move(fork)); }
+
+void Hang::follow(const Hang& from, const SplitPart& part) {
+    const Impl& m = *from.d_;
+    const size_t K = m.K, G = m.G, N = m.N, Q = m.Q;
+    std::shared_ptr<Impl::Split> split = d_->split;
+    const bool missed = !split || split->open.size() != K || split->node.size() != G || d_->N != N || d_->Q != Q || d_->calls != m.calls;
+    const bool whole = missed || d_->version != m.version;
+    if (!split) split = std::make_shared<Impl::Split>();
+    if (missed) {
+        split->open.assign(K, 0);
+        split->node.assign(G, 255);
+    }
+    std::unique_ptr<Impl> was;
+    if (whole) {
+        was = std::move(d_);
+        d_ = std::make_unique<Impl>(m);
+        d_->split = split;
+    }
+    Impl& d = *d_;
+    Impl& old = was ? *was : d;
+    d.needDrape = m.needDrape;
+
+    std::vector<uint8_t> node(G, 255);
+    for (size_t r = 0; r < K; ++r) {
+        const Impl::Rib& R = d.rib[r];
+        if (part.fork[r] == 255 || R.parent < 0) continue;
+        const float arc = d.arcQ[r * Q + part.fork[r]] - R.lenOver;
+        auto mark = [&](uint32_t c) {
+            uint8_t k = 0;
+            while (size_t(k) + 1 < N && d.gK[k + 1] * d.ch[c].L <= arc) ++k;
+            node[c] = std::min(node[c], k);
+        };
+        uint32_t on[4];
+        for (uint32_t i = 0, n = chainsOf(uint32_t(r), on); i < n; ++i) mark(on[i]);
+    }
+    auto rows = [&](auto Impl::* a, size_t first, size_t last, size_t each) {
+        const auto& src = whole ? old.*a : m.*a;
+        if ((d.*a).size() == src.size() && last * each <= src.size()) std::copy(src.begin() + first * each, src.begin() + last * each, (d.*a).begin() + first * each);
+    };
+    split->off.assign(G * N, V3{});
+    for (size_t c = 0; c < G; ++c) {
+        const bool stays = node[c] != 255 && split->node[c] != 255;
+        const size_t b = c * N, e = b + N, below = stays ? b + node[c] + 1 : e;
+        const V3 by = stays ? old.x[below - 1] - m.x[below - 1] : V3{};
+        const size_t i0 = whole ? below : b, i1 = whole ? e : below;
+        for (auto a : {&Impl::x, &Impl::xp, &Impl::nrm, &Impl::cd, &Impl::drawnNodes, &Impl::xq, &Impl::stAt, &Impl::stBy}) rows(a, i0, i1, 1);
+        for (auto a : {&Impl::stN, &Impl::stHit, &Impl::shHint, &Impl::nClose, &Impl::hSide}) rows(a, i0, i1, 1);
+        for (auto a : {&Impl::wet, &Impl::shHold}) rows(a, i0, i1, 1);
+        rows(&Impl::gFace, i0, i1, kMaxGearBoxes);
+        if (by.x != 0.0f || by.y != 0.0f || by.z != 0.0f)
+            for (auto a : {&Impl::x, &Impl::xp, &Impl::xq, &Impl::stAt, &Impl::drawnNodes})
+                for (size_t i = below; i < e; ++i) (d.*a)[i] -= by;
+        for (size_t i = b; i < e; ++i) split->off[i] = d.x[i] - m.x[i];
+        const Impl::Chain o = stays ? old.ch[c] : Impl::Chain{};
+        Impl::Chain& C = d.ch[c];
+        C = m.ch[c];
+        if (stays) {
+            C.quiet = o.quiet;
+            C.beside = o.beside;
+            C.asleep = o.asleep;
+            C.sleepRoot = o.sleepRoot;
+            C.bodyMask = o.bodyMask;
+            C.shClose = o.shClose;
+            C.maxPush = o.maxPush;
+            C.handTime = o.handTime;
+            C.partnerPush = o.partnerPush;
+            C.capped = o.capped;
+            C.touched = o.touched;
+            C.ease = o.ease;
+            C.helmWas = o.helmWas;
+            C.wetMean = o.wetMean;
+            C.clump = o.clump;
+            C.bad = o.bad;
+        }
+    }
+    std::vector<uint8_t> named(G, 0);
+    for (size_t r = 0; r < K; ++r) {
+        const bool open = part.fork[r] != 255, stays = open && split->open[r];
+        split->open[r] = open;
+        if (whole ? stays : open && !stays) {
+            rows(&Impl::rLast, r, r + 1, Q);
+            rows(&Impl::rPush, r, r + 1, Q);
+            rows(&Impl::rimLoad, r, r + 1, Q);
+            for (auto a : {&Impl::rHasLast, &Impl::rPushed, &Impl::rCut}) rows(a, r, r + 1, 1);
+            for (auto a : {&Impl::rSeg, &Impl::rSegU}) rows(a, r, r + 1, 1);
+            rows(&Impl::rHelm, r, r + 1, 3);
+        }
+        Impl::Rib& R = d.rib[r];
+        R.wPh = m.rib[r].wPh;
+        R.wF = m.rib[r].wF;
+        if (!part.phase || R.parent < 0) continue;
+        const float* ph = &part.phase[r * part.stride * 4];
+        for (const uint32_t c : {R.c0, R.c1}) {
+            if (named[c]) continue;
+            named[c] = 1;
+            if (node[c] == 255) continue;
+            d.ch[c].part = true;
+            d.ch[c].strandAsleep = m.ch[c].asleep;
+            for (int a = 0; a < 4; ++a) {
+                d.ch[c].strandPh[a] = m.ch[c].wavePh[a];
+                d.ch[c].wavePh[a] = 6.2831853f * ph[a];
+            }
+        }
+        if (!open) continue;
+        R.wPh = 6.2831853f * ph[0];
+        R.wF = 0.7f + 0.6f * part.iScale[r * part.stride];
+    }
+    split->node = std::move(node);
+}
+
+uint32_t Hang::chainsOf(uint32_t k, uint32_t* four) const {
+    uint32_t n = 0;
+    if (k >= d_->rib.size() || d_->rib[k].parent < 0) return n;
+    const Impl::Rib& R = d_->rib[k];
+    auto add = [&](uint32_t c) { if (std::find(four, four + n, c) == four + n) four[n++] = c; };
+    add(R.c0);
+    add(R.c1);
+    if (R.wetOk) { add(R.wc0); add(R.wc1); }
+    return n;
+}
+V3 Hang::chainEnd(uint32_t c) const { return chainNode(c, d_->N - 1); }
+bool Hang::chainAsleep(uint32_t c) const { return c < d_->G && d_->ch[c].asleep; }
+float Hang::partFree(uint32_t c) const { return c < d_->G ? kPartCalm * d_->ch[c].L : 0.0f; }
+
+void Hang::drawnLines(const HangPose& poseNow, const uint8_t* fork, V3* centre, uint8_t* drawn) const {
+    const Impl& d = *d_;
+    std::fill_n(drawn, d.K, uint8_t(0));
+    M34 inv;
+    if (!d.ok || !d.stepped || !invertAffine(drawnPose(poseNow).shapeBone, inv)) return;
+    auto one = [&](uint32_t r) {
+        if (fork[r] == 255) return;
+        V3 W[kMaxQ];
+        bool fin = d.rib[r].parent >= 0 && (d.rOK[r] & 1) && d.rWf[r] > 0.0f && d.evalRibbon(r, W, true);
+        for (uint32_t i = 0; i < d.Q && fin; ++i) {
+            W[i] = inv.point(W[i]);
+            fin = std::fabs(W[i].x) < 1e30f && std::fabs(W[i].y) < 1e30f && std::fabs(W[i].z) < 1e30f;
+        }
+        if (!fin) {
+            d.rHasLast[r] = 0;
+            d.rSeg[r] = d.rSegU[r] = 0.0f;
+            d.rCut[r] = 0;
+            return;
+        }
+        std::copy_n(W, d.Q, centre + size_t(r) * d.Q);
+        drawn[r] = 1;
+    };
+    if (d.parallel && d.K >= 128) std::for_each(std::execution::par, d.order.begin(), d.order.end(), one);
+    else for (uint32_t r = 0; r < d.K; ++r) one(r);
+}
+
+void Hang::write(const HangPose& poseNow, const layers::ShapeOut& out, const RibbonHand* hand) {
     const HangPose pose = drawnPose(poseNow);
     using clk = std::chrono::steady_clock;
     const auto t0 = clk::now();
@@ -5533,9 +5981,26 @@ void Hang::write(const HangPose& poseNow, const layers::ShapeOut& out) {
     d.stats.shown = 0;
     if (!d.ok || !out.dyn4) return;
     const uint32_t K = d.K, Q = d.Q;
+    const trace::AtExit traced([&] {
+        const size_t n = size_t(K) * Q * 2;
+        trace::Line("ribbons", trace::Sum(out.dyn4, n * 16), trace::SumTangents(out.tan.bytes, out.tan.stride, n));
+        if (hand) {
+            const size_t rows = size_t(K) * Q * sizeof(V3);
+            trace::Line("ribhand", trace::Sum(hand->own, rows), trace::Sum(hand->side, rows), trace::Sum(hand->centre, rows),
+                        trace::Sum(hand->line, rows), trace::Sum(hand->curl, rows), trace::Sum(hand->turn, K * sizeof(RibbonTurn)));
+        }
+    });
+    const std::shared_ptr<const ForkTable> forks = std::atomic_load(&d.fork);
+    const uint8_t* const forkRow = forks && forks->row.size() == K ? forks->row.data() : nullptr;
+    const float* const forkWidth = forks ? forks->factors(K, Q) : nullptr;
     M34 inv;
     if (!d.stepped || !finiteM(pose.shapeBone) || !finiteM(pose.head) || !invertAffine(pose.shapeBone, inv)) {
         for (size_t v = 0; v < size_t(K) * Q * 2; ++v) out.dyn4[v * 4] = out.dyn4[v * 4 + 1] = out.dyn4[v * 4 + 2] = 0.0f;
+        if (hand) {
+            for (V3* rows : {hand->own, hand->side, hand->centre, hand->line, hand->curl})
+                if (rows) std::fill_n(rows, size_t(K) * Q, V3{});
+            if (hand->turn) std::fill_n(hand->turn, K, RibbonTurn{});
+        }
         std::fill(d.rHasLast.begin(), d.rHasLast.end(), uint8_t(0));
         d.stats.segMax = d.stats.segLong = 0.0f;
         d.stats.segCut = 0;
@@ -5568,22 +6033,37 @@ void Hang::write(const HangPose& poseNow, const layers::ShapeOut& out) {
         V3 eyeDir[kMaxQ];
         bool haveEye = false;
         float wf = (R.parent >= 0 && (d.rOK[r] & 1)) ? d.rWf[r] : 0.0f;
-        bool fin = wf > 0.0f && d.evalRibbon(r, W, true);
+        V3* const curl = hand && hand->curl ? hand->curl + size_t(r) * Q : nullptr;
+        bool fin = wf > 0.0f && d.evalRibbon(r, W, true, curl);
         for (uint32_t i = 0; i < Q && fin; ++i) {
             C[i] = inv.point(W[i]);
             fin = std::fabs(C[i].x) < 1e30f && std::fabs(C[i].y) < 1e30f && std::fabs(C[i].z) < 1e30f;
         }
         if (!fin) {
             d.rHasLast[r] = 0;
+            if (r < d.rWayOk.size()) d.rWayOk[r] = 0;
             d.rSeg[r] = d.rSegU[r] = 0.0f;
             d.rCut[r] = 0;
-            V3 at = park;
+            V3 at = park, atW = d.ch[0].root;
             if (R.parent >= 0 && (d.rOK[r] & 1)) {
                 const V3 a0 = inv.point(d.anc[size_t(r) * kMaxOver]);
-                if (std::fabs(a0.x) < 1e30f && std::fabs(a0.y) < 1e30f && std::fabs(a0.z) < 1e30f) at = a0;
+                if (std::fabs(a0.x) < 1e30f && std::fabs(a0.y) < 1e30f && std::fabs(a0.z) < 1e30f) {
+                    at = a0;
+                    atW = d.anc[size_t(r) * kMaxOver];
+                }
             }
-            for (uint32_t i = 0; i < Q; ++i) C[i] = at;
+            for (uint32_t i = 0; i < Q; ++i) { C[i] = at; W[i] = atW; }
+            if (curl) std::fill_n(curl, Q, V3{});
             wf = 0.0f;
+        }
+
+        const uint32_t fork = forkRow && forkRow[r] < Q ? forkRow[r] : Q;
+        RibbonTurn* const turn = hand && hand->turn ? hand->turn + r : nullptr;
+        if (turn) {
+            *turn = RibbonTurn{};
+            turn->share = wf;
+            turn->row = fork < Q ? fork : 255u;
+            turn->close = R.wetOk ? d.evCollapse * hs::wet::LookWet(d.ch[R.c0].clump, d.evGrease) : 0.0f;
         }
         if (wf > 0.0f) {
             const V3 sd = unitOr(lin(inv, lin(pose.head, R.side0)), V3{1.0f, 0.0f, 0.0f});
@@ -5616,13 +6096,17 @@ void Hang::write(const HangPose& poseNow, const layers::ShapeOut& out) {
                 }
                 H[i] = hd * (hw[i] * ws);
             }
+            if (forkWidth)
+                for (uint32_t i = 0; i < Q; ++i) H[i] *= forkWidth[size_t(r) * Q + i];
+            if (hand && hand->own)
+                for (uint32_t i = 0; i < Q; ++i) hand->own[size_t(r) * Q + i] = H[i] * wf;
             if (viewOn && faceK > 0.0f && tanOn && out.tan.ownSide) {
                 std::copy(H, H + Q, Hown);
                 haveOwn = true;
             }
 
             haveEye = viewOn && tanOn && out.tan.ownSide;
-            if (viewOn) viewRibbon(Q, C, H, &boneRel, &boneInv, &okBone, 0, camRel, faceK, minHalfK, haveEye ? eyeDir : nullptr);
+            if (viewOn) viewRibbon(Q, C, H, &boneRel, &boneInv, &okBone, 0, camRel, faceK, minHalfK, haveEye ? eyeDir : nullptr, turn);
 
             for (uint32_t i = 0; i < R.nO; ++i) H[i] *= 1.0f + R.crown[i];
             if (R.nO > 0 && R.nO < Q) H[R.nO] *= 1.0f + 0.35f * R.crown[R.nO - 1];
@@ -5630,11 +6114,17 @@ void Hang::write(const HangPose& poseNow, const layers::ShapeOut& out) {
             d.rShown[r] = 1;
         } else {
             for (uint32_t i = 0; i < Q; ++i) H[i] = {};
+            if (hand && hand->own) std::fill_n(hand->own + size_t(r) * Q, Q, V3{});
             d.rShown[r] = 0;
         }
+        if (hand && hand->side) std::copy_n(H, Q, hand->side + size_t(r) * Q);
+        for (uint32_t i = fork + 1; i < Q; ++i) H[i] = {};
+        if (hand && hand->centre) std::copy_n(C, Q, hand->centre + size_t(r) * Q);
+        if (hand && hand->line) std::copy_n(W, Q, hand->line + size_t(r) * Q);
         float* dst = out.dyn4 + size_t(r) * Q * 2 * 4;
         for (uint32_t i = 0; i < Q; ++i) {
-            const V3 v0 = C[i] - H[i], v1 = C[i] + H[i];
+            const V3& c = i == fork + 1 ? C[fork] : C[i];
+            const V3 v0 = c - H[i], v1 = c + H[i];
             float* o = dst + size_t(i) * 8;
             o[0] = v0.x; o[1] = v0.y; o[2] = v0.z;
             o[4] = v1.x; o[5] = v1.y; o[6] = v1.z;
@@ -5774,6 +6264,7 @@ bool Hang::restoreWarmState(const WarmState& in) {
         d.drawHistory = in.drawHistory;
     }
     if (lvChanged && d.pPrevSet) d.rebuild(d.pPrev);
+    d.changed();
     d.stepped = true;
     d.needDrape = false;
     return true;
@@ -5814,5 +6305,18 @@ int32_t Hang::coverCutOf(uint32_t s) const {
     if (k >= 0 && size_t(k) < d.rOK.size() && (d.rOK[size_t(k)] & 4) && d.stepped) return int32_t(d.rib[size_t(k)].ja);
     return -1;
 }
+
+bool Hang::ribbonRest(uint32_t k, RibbonRest& out) const {
+    const Impl& d = *d_;
+    if (!d.built || k >= d.rib.size() || d.rib[k].parent < 0) return false;
+    out.arc = &d.arcQ[size_t(k) * d.Q];
+    out.half = &d.halfW[size_t(k) * d.Q];
+    out.own = d.rib[k].nO;
+    out.joinArc = d.rib[k].lenOver;
+    out.joinU = d.rib[k].uJ;
+    out.free = d.rib[k].L;
+    return true;
+}
+float Hang::ribbonShare(uint32_t k) const { return d_->ok && k < d_->rib.size() && k < d_->rWf.size() && d_->rib[k].parent >= 0 ? d_->rWf[k] : 0.0f; }
 
 }

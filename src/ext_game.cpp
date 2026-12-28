@@ -12,6 +12,8 @@
 #include "park.h"
 #include "cape_link.h"
 #include "wet_rules.h"
+#include "trace.h"
+#include "draw_ahead.h"
 
 #include <atomic>
 #include <cctype>
@@ -31,6 +33,8 @@ bool g_safePoint = true;
 using hsp::Cfg;
 
 constexpr const char* kTemplate = "HairStrands\\hairext.nif";
+constexpr const char* kFineTemplate = "HairStrands\\hairfine.nif";
+constexpr const char* kSplitTemplate = "HairStrands\\hairsplit.nif";
 constexpr const char* kTagName = "HairStrandsExt";
 constexpr const char* kSpineName = "NPC Spine2 [Spn2]";
 constexpr std::uint32_t kBufTries = 20;
@@ -166,13 +170,15 @@ struct Pool {
     std::uint32_t strands = 0, points = 0, verts = 0;
     double loadMs = 0;
 };
-Pool& ThePool() {
-    static auto* p = new Pool();
-    return *p;
+
+Pool& ThePool(int which = 0) {
+    static auto* p = new Pool[3];
+    return p[which];
 }
 
-bool LoadPool(std::string& why) {
-    Pool& pl = ThePool();
+bool LoadPool(std::string& why, int which = 0) {
+    Pool& pl = ThePool(which);
+    const char* file = which == 2 ? kSplitTemplate : which ? kFineTemplate : kTemplate;
     if (pl.tried) {
         if (pl.slots.empty()) why = pl.why;
         return !pl.slots.empty();
@@ -188,8 +194,8 @@ bool LoadPool(std::string& why) {
     };
     const auto c0 = std::chrono::steady_clock::now();
     int rc = 0;
-    auto root = Demand(kTemplate, rc);
-    if (!root) return bad(std::format("could not load 'meshes\\{}' (error {})", kTemplate, rc));
+    auto root = Demand(file, rc);
+    if (!root) return bad(std::format("could not load 'meshes\\{}' (error {})", file, rc));
     std::uint32_t points = 0, strands = 0, slots = 0;
     bool tagOk = false;
     for (std::uint16_t i = 0; i < root->GetExtraDataSize(); ++i) {
@@ -202,10 +208,10 @@ bool LoadPool(std::string& why) {
         break;
     }
     if (!tagOk) {
-        points = 16;
-        strands = 640;
-        slots = 4;
-        spdlog::info("hair length: '{}' has no readable {} data on its root: taking {} slots of {} x {} points", kTemplate, kTagName, slots, strands, points);
+        points = which ? 24 : 16;
+        strands = which ? 1365 : 640;
+        slots = which == 1 ? 2 : 4;
+        spdlog::info("hair length: '{}' has no readable {} data on its root: taking {} slots of {} x {} points", file, kTagName, slots, strands, points);
     }
     const std::uint32_t verts = strands * points * 2;
     std::vector<RE::BSDynamicTriShape*> shapes;
@@ -218,7 +224,7 @@ bool LoadPool(std::string& why) {
             const char* nm = c->name.c_str();
             if (nm && want == nm) { sh = c; break; }
         }
-        if (!sh) return bad(std::format("'{}' has no shape {}", kTemplate, want));
+        if (!sh) return bad(std::format("'{}' has no shape {}", file, want));
         if (sh->GetTrishapeRuntimeData().vertexCount != verts)
             return bad(std::format("{} has {} vertices, its layout {} x {} x 2", want, sh->GetTrishapeRuntimeData().vertexCount, strands, points));
         auto* skin = sh->GetGeometryRuntimeData().skinInstance.get();
@@ -241,7 +247,7 @@ bool LoadPool(std::string& why) {
     pl.points = points;
     pl.verts = verts;
     pl.loadMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
-    spdlog::info("hair length: template '{}' loaded in {:.1f} ms: {} slots, {} ribbons x {} points = {} vertices each", kTemplate, pl.loadMs,
+    spdlog::info("hair length: template '{}' loaded in {:.1f} ms: {} slots, {} ribbons x {} points = {} vertices each", file, pl.loadMs,
                  slots, strands, points, verts);
     return true;
 }
@@ -253,10 +259,14 @@ struct Part {
     Part(const Part&) = delete;
     Part& operator=(const Part&) = delete;
     ~Part() {
-        Pool& pl = ThePool();
+        Pool& pl = ThePool(pool);
         for (auto& sl : pl.slots)
             if (sl.user == this) sl.user = nullptr;
     }
+    int pool = 0;
+    bool fine = false;
+    std::shared_ptr<hs::split::Page> page;
+    hs::FineRibbons ribs;
     Set* group = nullptr;
     std::uint32_t part = 0;
     std::string name, model;
@@ -280,6 +290,8 @@ struct Part {
     std::uint32_t verts = 0, strands = 0, points = 0;
     std::vector<float> restDyn;
     std::vector<float> out;
+    hs::PoseTrack track;
+    std::vector<std::int32_t> fineId, fineIdWas;
 
     std::shared_ptr<const hs::TorsoShell> shellUse, shellOld;
     bool ran = false;
@@ -352,6 +364,8 @@ struct Set {
     Set() = default;
     Set(const Set&) = delete;
     Set& operator=(const Set&) = delete;
+    static inline std::uint32_t made = 0;
+    const std::uint32_t serial = ++made;
     std::string name;
     RE::FormID actorID = 0;
     bool player = false;
@@ -360,6 +374,7 @@ struct Set {
     hsp::cape::State cape;
     std::vector<std::unique_ptr<Part>> parts;
     std::uint32_t asked = 1;
+    bool lively = false;
     std::uint32_t useParts = 1;
     std::uint32_t skinBoneIdx = 0;
     bool skinBoneChosen = false;
@@ -368,6 +383,8 @@ struct Set {
     bool moreDone = true;
     std::uint32_t moreTick = 0, moreTries = 0;
     std::uint32_t tick = 0;
+    bool paced = false, cut = false, paceParallel = false;
+    double poseTime = 0.0, poseWant = 0.0;
 
     double msWorker = 0, msMain = 0;
     std::uint32_t runs = 0, frames = 0;
@@ -390,7 +407,7 @@ void SetCulled(Part& s, bool cull) {
 }
 
 void ReleaseSlot(Part& s) {
-    Pool& pl = ThePool();
+    Pool& pl = ThePool(s.pool);
     if (s.slot >= 0 && std::size_t(s.slot) < pl.slots.size() && pl.slots[s.slot].user == &s) pl.slots[s.slot].user = nullptr;
     s.slot = -1;
     s.buf.reset();
@@ -432,7 +449,7 @@ void PurgeWarmCache() {
 }
 
 int TakeSlot(Part* s, bool player, RE::FormID preferActor = 0, const std::string& preferModel = {}, std::uint32_t preferPart = ~0u) {
-    Pool& pl = ThePool();
+    Pool& pl = ThePool(s->pool);
     if (preferActor && !preferModel.empty()) {
         for (std::size_t i = 0; i < pl.slots.size(); ++i) {
             auto& sl = pl.slots[i];
@@ -472,15 +489,13 @@ void DropBuf(Slot& slot) {
     if (b->game) { b->game->Release(); b->game = nullptr; }
 }
 
-void UploadDirty(Part& s) {
-    if (!s.buf || !s.buf->target || s.dirty.empty()) return;
+void UploadNow(Part& s, const std::vector<std::uint8_t>& now) {
+    if (!s.buf || !s.buf->target) return;
     auto* ctx = D3DContext();
     if (!ctx) return;
     auto& b = *s.buf;
     if (auto* q = b.qp.load(std::memory_order_acquire)) hsp::tangpu::Drain(*q);
     static std::vector<std::pair<std::uint32_t, std::uint32_t>> runs;
-    static std::vector<std::uint8_t> now;
-    hs::takeDirty(s.dirty, s.turn++, 3, now);
     hs::dirtyRuns(now.data(), std::uint32_t(now.size()), 16, runs);
     const std::uint32_t per = s.points * 2;
     for (const auto& [a, e] : runs) {
@@ -490,6 +505,12 @@ void UploadDirty(Part& s) {
         ctx->UpdateSubresource(b.target, 0, &box, b.data.data() + std::size_t(v0) * b.stride, 0, 0);
         s.upKB += double(v1 - v0) * b.stride / 1024.0;
     }
+}
+void UploadDirty(Part& s) {
+    if (!s.buf || !s.buf->target || s.dirty.empty()) return;
+    static std::vector<std::uint8_t> now;
+    hs::takeDirty(s.dirty, s.turn++, 3, now);
+    UploadNow(s, now);
 }
 
 void QueueDirty(Part& s, std::uint8_t* dirty, std::uint32_t units, std::uint32_t per) {
@@ -520,7 +541,7 @@ bool UploadAll(Part& s, D3D d3d) {
     }
     std::fill(s.dirty.begin(), s.dirty.end(), std::uint8_t(0));
     ++s.fullUploads;
-    if (s.uvHave) {
+    if (s.uvHave && !s.fine) {
         b.uvActor = s.actorID;
         b.uvModel = s.model;
         b.uvPart = s.part;
@@ -540,6 +561,7 @@ void StopTangents(Part& s, const char* why) {
     if (!s.tanWriting) return;
     s.tanWriting = false;
     s.tanOn = false;
+    s.track.clear();
     if (s.buf && s.buf->nbtOk && s.buf->rest8.size() >= std::size_t(s.verts) * 8 && s.buf->data.size() >= std::size_t(s.verts) * s.buf->stride) {
         auto& b = *s.buf;
         for (std::uint32_t v = 0; v < s.verts; ++v) std::memcpy(&b.data[std::size_t(v) * b.stride + b.nbtOff], &b.rest8[std::size_t(v) * 8], 8);
@@ -566,7 +588,7 @@ void SetupBuffer(Part& s, D3D d3d) {
         spdlog::info("hair length: '{}': no copy of slot {}'s vertex buffer{}: {}", s.name, s.slot,
                      s.bufTried ? " (the added hair has no texture coordinates of its own: it is not drawn)" : " yet", why);
     };
-    Pool& pl = ThePool();
+    Pool& pl = ThePool(s.pool);
     if (s.slot < 0 || std::size_t(s.slot) >= pl.slots.size() || pl.slots[s.slot].user != &s) return fail("no slot");
     Slot& slot = pl.slots[s.slot];
     auto* skin = s.shape ? s.shape->GetGeometryRuntimeData().skinInstance.get() : nullptr;
@@ -753,6 +775,7 @@ void MirrorLook(Part& s) {
         if (s.matSeen) spdlog::info("hair length: '{}': the hair got a new material: {}", s.name, ok ? "copied" : "NOT copied");
         s.matSeen = hm;
     }
+    if (!hsp::render::CommunityShadersLoaded()) hsp::render::MirrorShade(s.layer0.get(), s.shape.get());
     if (auto* lm = MaterialOf(s.shape.get())) {
         lm->specularPower = hm->specularPower;
         lm->specularColorScale = hm->specularColorScale;
@@ -764,7 +787,13 @@ void MirrorLook(Part& s) {
             auto& t = static_cast<RE::BSLightingShaderMaterialHairTint*>(lm)->tintColor;
             const float w = s.wetSeen, k = 1.0f - std::clamp(Cfg().coatSky, 0.0f, 0.9f) * w;
             const float mx = std::max({t.red, t.green, t.blue, 1e-3f});
-            auto f = [&](float c) { return c * k * std::pow(std::max(c / mx, 0.05f), 0.6f * w); };
+            const bool cs = hsp::render::CommunityShadersLoaded();
+            const float tk = cs ? 1.0f : hs::wet::TintScaleVanilla(w, Cfg().wetDarkenVanilla);
+            const float dry = cs ? 1.0f : hs::wet::PartLight(t.red / tk, t.green / tk, t.blue / tk, hsp::render::SceneLight(Cfg().shadeLight));
+            auto f = [&](float c) {
+                const float pass = k * std::pow(std::max(c / mx, 0.05f), 0.6f * w);
+                return c * (cs ? pass : hs::wet::WetFade(tk, pass, dry));
+            };
             t = {f(t.red), f(t.green), f(t.blue)};
         }
 
@@ -796,9 +825,11 @@ void FinishDetach(Part& s) {
 static std::unique_ptr<Part> AttachPart(Set& grp, const AttachIn& in, std::uint32_t partIdx, std::string& why, bool* final) {
     if (final) *final = false;
     if (!in.actor || !in.layer0 || !in.headNode || !in.layer0->parent || !in.sim) { why = "no hair shape, head bone, face node or solver"; return nullptr; }
-    if (!LoadPool(why)) { if (final) *final = true; return nullptr; }
-    Pool& pl = ThePool();
+    if (!LoadPool(why, in.page ? 2 : in.fine ? 1 : 0)) { if (final) *final = true; return nullptr; }
+    Pool& pl = ThePool(in.page ? 2 : in.fine ? 1 : 0);
     std::unique_ptr<Part> set(new Part());
+    set->fine = in.fine;
+    set->pool = in.page ? 2 : in.fine ? 1 : 0;
     set->group = &grp;
     set->part = partIdx;
     set->name = in.name;
@@ -811,7 +842,14 @@ static std::unique_ptr<Part> AttachPart(Set& grp, const AttachIn& in, std::uint3
     set->params = in.params;
 
     const auto c0 = std::chrono::steady_clock::now();
-    {
+    if (in.page) {
+        in.page->init(pl.strands, pl.points);
+        set->page = in.page;
+        set->name = std::format("{} [split ends {}]", in.name, partIdx + 1);
+    } else if (in.fine) {
+        if (!set->ribs.init(pl.strands, pl.points)) { why = "the template has too few points"; if (final) *final = true; return nullptr; }
+        set->name = in.name + " [bent strands]";
+    } else {
         hs::HangInit hi;
         hi.sim = in.sim;
         hi.skinToHead = in.skinToHead;
@@ -974,7 +1012,7 @@ static std::unique_ptr<Part> AttachPart(Set& grp, const AttachIn& in, std::uint3
         set->restDyn.assign(src, src + std::size_t(nv) * 4);
     }
     set->out = set->restDyn;
-    set->uvF.reserve(std::size_t(nv) * 2);
+    if (!in.fine) set->uvF.reserve(std::size_t(nv) * 2);
     auto* part = skin->skinPartition.get();
     auto* rd = part && part->numPartitions ? part->partitions[0].buffData : nullptr;
     auto* vb = rd ? reinterpret_cast<ID3D11Buffer*>(rd->vertexBuffer) : nullptr;
@@ -1029,7 +1067,7 @@ static std::unique_ptr<Part> AttachPart(Set& grp, const AttachIn& in, std::uint3
     const auto& hp = head->world.translate;
     const char* pn = set->parent->name.c_str();
     bool uvCacheHit = false;
-    if (slot.buf && slot.buf->target && slot.buf->target == vb && slot.buf->count == nv &&
+    if (!in.fine && slot.buf && slot.buf->target && slot.buf->target == vb && slot.buf->count == nv &&
         slot.buf->data.size() >= std::size_t(nv) * slot.buf->stride) {
         auto& b = *slot.buf;
         set->buf = slot.buf;
@@ -1504,12 +1542,14 @@ void Prepare(Set& g, D3D d3d) {
         if (pp->jobWant && pp->jobPose.shell == first->jobPose.shell) pp->jobPose.cape = ov;
 }
 
-static void PartRun(Part& s, const hs::StrandSim& sim, const std::vector<hs::M34>& mats, float dt, const hs::Params& p, const hs::FrameInput& in) {
+static void PartRun(Part& s, const hs::StrandSim& sim, const std::vector<hs::M34>& mats, float dt, const hs::Params& p, const hs::FrameInput& in,
+                    hs::split::SplitHair* split, std::size_t part) {
     if (!s.jobWant || !s.hangOk) return;
     if (dt == 0.0f && !s.ran) return;
     const auto t0 = std::chrono::steady_clock::now();
     s.wetSeen = hs::wet::LookWet(in.wetness, in.grease);
-    s.hang.step(sim, mats, dt, p, s.jobParams, in, s.jobPose);
+    if (split) split->stepAdded(part, s.hang, sim, mats, dt, p, s.jobParams, in, s.jobPose);
+    else s.hang.step(sim, mats, dt, p, s.jobParams, in, s.jobPose);
     if (dt > 0.0f && sim.stepPlan().mode != hs::StepPlan::kNone) s.ran = true;
     const auto t1 = std::chrono::steady_clock::now();
     if (s.jobUv && s.buf) {
@@ -1531,7 +1571,9 @@ static void PartRun(Part& s, const hs::StrandSim& sim, const std::vector<hs::M34
         so.tan = hs::TangentOut{s.buf->data.data() + s.buf->nbtOff, s.buf->stride, s.dirty.data()};
         so.tan.ownSide = hsp::render::OwnSideNormals(Cfg().shadingNormals);
     }
-    s.hang.write(s.jobPose, so);
+    const hs::RibbonHand* hand = split ? split->hand(part) : nullptr;
+    s.hang.write(s.jobPose, so, hand);
+    if (hand) split->written(part, s.hang, s.jobPose, so);
     const auto t3 = std::chrono::steady_clock::now();
     s.anyShown = s.hang.anythingShown();
     s.st = s.hang.stats();
@@ -1550,13 +1592,15 @@ static void PartRun(Part& s, const hs::StrandSim& sim, const std::vector<hs::M34
     s.resultReady = true;
 }
 
-void Run(Set& g, const hs::StrandSim& sim, const std::vector<hs::M34>& mats, float dt, const hs::Params& p, const hs::FrameInput& in) {
+void Run(Set& g, const hs::StrandSim& sim, const std::vector<hs::M34>& mats, float dt, const hs::Params& p, const hs::FrameInput& in,
+         hs::split::SplitHair* split) {
     const auto t0 = std::chrono::steady_clock::now();
     hsp::cape::Finish(g.cape);
     bool any = false;
-    for (auto& pp : g.parts) {
-        any = any || (pp->jobWant && pp->hangOk);
-        PartRun(*pp, sim, mats, dt, p, in);
+    for (std::size_t k = 0; k < g.parts.size(); ++k) {
+        Part& s = *g.parts[k];
+        any = any || (s.jobWant && s.hangOk);
+        PartRun(s, sim, mats, dt, p, in, split, k);
     }
     if (g.drape) {
         if (!any || !sim.keptFollow() || sim.helmetActive()) g.drape->reset();
@@ -1579,7 +1623,7 @@ void Run(Set& g, const hs::StrandSim& sim, const std::vector<hs::M34>& mats, flo
     ++g.runs;
 }
 
-static void PartPresent(Part& s, D3D d3d) {
+static void PartPresent(Part& s, D3D d3d, const hs::V3* centre = nullptr, hs::V3* move = nullptr) {
     const auto t0 = std::chrono::steady_clock::now();
     ++s.serial;
     MirrorLook(s);
@@ -1605,13 +1649,19 @@ static void PartPresent(Part& s, D3D d3d) {
         if (s.wantNow && s.jobWant && s.shape) {
             if (s.anyShown && s.skinBoneIdx == s.headIdx && s.skinBone && s.spine &&
                 s.out.size() >= std::size_t(s.hang.vertexCount()) * 4) {
-                s.hang.followTorso(s.jobPose, ToM34(s.skinBone->world * s.skinToBone), ToM34(s.spine->world), s.out.data());
+                s.hang.followTorso(s.jobPose, ToM34(s.skinBone->world * s.skinToBone), ToM34(s.spine->world), s.out.data(), centre, move);
             }
             {
                 auto& dyn = s.shape->GetDynamicTrishapeRuntimeData();
                 RE::BSSpinLockGuard guard(dyn.lock);
-                if (dyn.dynamicData && dyn.dataSize >= s.verts * 16u && s.out.size() >= std::size_t(s.verts) * 4)
+                const Set& g = *s.group;
+                if (dyn.dynamicData && dyn.dataSize >= s.verts * 16u && s.out.size() == std::size_t(s.verts) * 4 && g.paced) {
+                    s.track.take(s.out, g.poseTime, g.cut || !s.readyToShow, true);
+                    s.track.place(static_cast<float*>(dyn.dynamicData), g.poseWant, std::size_t(s.points) * 2, g.paceParallel);
+                } else if (dyn.dynamicData && dyn.dataSize >= s.verts * 16u && s.out.size() >= std::size_t(s.verts) * 4) {
+                    s.track.clear();
                     std::memcpy(dyn.dynamicData, s.out.data(), std::size_t(s.verts) * 16);
+                }
             }
             if (s.tanOn) {
                 s.tanWriting = true;
@@ -1634,9 +1684,29 @@ static void PartPresent(Part& s, D3D d3d) {
     s.msMain += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-void Present(Set& g, D3D d3d) {
+void Pace(Set& g, bool paced, double time, double want, bool cut, bool parallel) {
+    g.paced = paced;
+    g.poseTime = time;
+    g.poseWant = want;
+    g.cut = cut;
+    g.paceParallel = parallel;
+}
+
+void Place(Set& g, double want) {
+    if (!g.paced) return;
+    for (auto& pp : g.parts) {
+        if (!pp || !pp->shape || pp->culled || pp->dead || pp->slot < 0 || pp->track.now.size() != std::size_t(pp->verts) * 4) continue;
+        auto& dyn = pp->shape->GetDynamicTrishapeRuntimeData();
+        RE::BSSpinLockGuard guard(dyn.lock);
+        if (dyn.dynamicData && dyn.dataSize >= pp->verts * 16u)
+            pp->track.place(static_cast<float*>(dyn.dynamicData), want, std::size_t(pp->points) * 2, g.paceParallel);
+    }
+}
+
+void Present(Set& g, D3D d3d, hs::split::SplitHair* split) {
     const auto t0 = std::chrono::steady_clock::now();
-    for (auto& pp : g.parts) PartPresent(*pp, d3d);
+    for (std::size_t k = 0; k < g.parts.size(); ++k)
+        PartPresent(*g.parts[k], d3d, split ? split->centreOf(k) : nullptr, split ? split->moveOf(k) : nullptr);
     bool allReady = true;
     if (g.useParts > 1) {
         if (g.parts.size() < g.useParts) {
@@ -1657,14 +1727,314 @@ void Present(Set& g, D3D d3d) {
     g.msMain += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
+SetPtr TryAttachFine(AttachIn in, std::string& why, bool* final) {
+    in.fine = true;
+    in.parts = 1;
+    SetPtr g(new Set());
+    g->name = in.name;
+    g->actorID = in.actor ? in.actor->GetFormID() : 0;
+    g->player = in.player;
+    auto p = AttachPart(*g, in, 0, why, final);
+    if (!p) return nullptr;
+    p->group = g.get();
+    g->parts.push_back(std::move(p));
+    return g;
+}
+
+static bool FineHidden(const Part& s, RE::Actor* actor) {
+    if (!actor || !PartAlive(s) || s.dead || s.slot < 0 || !Cfg().enabled || !Cfg().liveTangents || s.layer0->GetAppCulled()) return true;
+    if (s.player)
+        if (auto* pc = RE::PlayerCamera::GetSingleton(); pc && pc->IsInFirstPerson()) {
+            auto* ui = RE::UI::GetSingleton();
+            if (!(ui && ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME))) return true;
+        }
+    return hsp::helmet::HairShapeHidden(s.layer0.get(), s.player && s.parent.get() == s.layer0Parent.get());
+}
+
+bool MaintainFine(Set& g, RE::Actor* actor) {
+    if (g.parts.empty() || !PartAlive(*g.parts[0])) return false;
+    Part& s = *g.parts[0];
+    const bool hide = FineHidden(s, actor);
+    if (!s.culled && hide) SetCulled(s, true);
+    else if (s.culled && !hide && s.ribs.shown()) SetCulled(s, false);
+    return true;
+}
+
+bool FineSame(const Set& g, const float* dyn, const float* held, std::uint32_t points) {
+    if (g.parts.empty()) return true;
+    const auto& r = g.parts[0]->ribs;
+    for (std::uint32_t k = 0; k < r.ribbons(); k += 4)
+        if (r.drawn(k)) {
+            const std::size_t v = ((std::size_t(r.strandOf(k)) + 1) * points - 1) * 8;
+            if (std::memcmp(dyn + v, held + v, 32) != 0) return false;
+        }
+    return true;
+}
+
+std::uint32_t FineShown(const Set& g) { return g.parts.empty() || g.parts[0]->culled ? 0u : g.parts[0]->ribs.shown(); }
+
+void PresentFine(Set& g, RE::Actor* actor, const FineFrame& f, D3D d3d) {
+    if (g.parts.empty() || !g.parts[0]->fine) return;
+    Part& s = *g.parts[0];
+    const auto t0 = std::chrono::steady_clock::now();
+    ++s.serial;
+    ++s.frames;
+    auto giveBack = [&](std::int32_t strand) {
+        if (strand < 0 || !f.was || !f.copy || !f.sim || std::uint32_t(strand) >= f.sim->layout().strands) return;
+        const std::size_t n = std::size_t(f.sim->layout().points) * 8;
+        std::memcpy(f.was + std::size_t(strand) * n, f.copy + std::size_t(strand) * n, n * 4);
+    };
+    auto off = [&] {
+        SetCulled(s, true);
+        s.ribs.reset();
+        s.track.clear();
+        for (const std::int32_t id : s.fineId) giveBack(id);
+        s.fineId.clear();
+    };
+    s.wetSeen = f.wet;
+    if (!f.sim || !f.dyn || !f.tan || !f.tan->bytes || !f.uv || !f.mats || FineHidden(s, actor)) return off();
+    MirrorLook(s);
+    if (d3d != D3D::kNone && !s.bufTried && s.serial >= s.bufNext) SetupBuffer(s, d3d);
+    if (!s.buf || !s.buf->nbtOk || s.buf->data.size() < std::size_t(s.verts) * s.buf->stride || d3d == D3D::kNone) return off();
+    hs::FineIn in;
+    in.strands = f.sim->layout().strands;
+    in.points = f.sim->layout().points;
+    in.dyn = f.dyn;
+    in.bytes = f.tan->bytes;
+    in.stride = f.tan->stride;
+    in.uv = f.uv;
+    in.col = f.col;
+    in.skin = &f.sim->pointSkin();
+    in.from = &f.sim->fineFrom();
+    in.reversed = &f.sim->reversedStrands();
+    in.split = f.split;
+    in.centre = f.centre;
+    in.mats = f.mats;
+    in.bone = ToM34(s.skinBone->world * s.skinToBone);
+    in.dt = f.dt;
+    in.parallel = f.parallel;
+    in.on = f.on;
+
+    auto& b = *s.buf;
+    auto& dirty = s.ribs.dirty();
+    static std::vector<std::uint8_t> now;
+    now.assign(s.strands, 0);
+    const std::uint32_t per = s.points * 2;
+    const auto& nbt = s.ribs.tangents();
+    const auto& uv = s.ribs.uv();
+    const auto& col = s.ribs.colours();
+    ++s.turn;
+    auto each = [&](std::uint32_t k) {
+        s.ribs.collapse(k, f.dyn);
+        if (f.copy) s.ribs.collapse(k, f.copy);
+        if (!dirty[k] || (dirty[k] < 2 && !hs::FineRibbons::bytesNow(k, s.turn, 3))) return;
+        for (std::size_t v = std::size_t(k) * per, e = v + per; v < e; ++v) {
+            std::uint8_t* p = &b.data[v * b.stride];
+            std::memcpy(p + b.nbtOff, &nbt[v * 8], 8);
+            if (dirty[k] >= 2) {
+                const std::uint16_t h[2] = {FloatToHalf(uv[v * 2]), FloatToHalf(uv[v * 2 + 1])};
+                std::memcpy(p + b.uvOff, h, 4);
+                if (b.colOk) std::memcpy(p + b.colOff, &col[v], 4);
+            }
+        }
+        dirty[k] = 0;
+        now[k] = 1;
+    };
+    in.each = [](void* u, std::uint32_t k) { (*static_cast<decltype(each)*>(u))(k); };
+    in.user = &each;
+    in.turn = s.turn;
+    in.turns = 3;
+    {
+        auto& dyn = s.shape->GetDynamicTrishapeRuntimeData();
+        RE::BSSpinLockGuard guard(dyn.lock);
+        const auto& out = s.ribs.verts();
+        if (!dyn.dynamicData || dyn.dataSize < s.verts * 16u || out.size() < std::size_t(s.verts) * 4) return off();
+        s.ribs.update(in, f.most);
+        if (g.paced && out.size() == std::size_t(s.verts) * 4) {
+            static std::vector<float> copy;
+            copy.assign(out.begin(), out.end());
+            const bool sameTime = std::fabs(g.poseTime - s.track.tNow) < 1e-6;
+            s.track.take(copy, g.poseTime, g.cut, true);
+            if (!sameTime) s.fineIdWas = s.fineId;
+            s.fineId.resize(s.strands, -1);
+            for (std::uint32_t k = 0; k < s.strands; ++k) {
+                const std::int32_t id = s.ribs.strandOf(k);
+                if (id != s.fineId[k]) giveBack(s.fineId[k]);
+                s.fineId[k] = id;
+            }
+            s.ribs.settle(s.track.now, s.track.was, s.fineId, s.fineIdWas);
+            if (s.ribs.used()) s.track.place(static_cast<float*>(dyn.dynamicData), g.poseWant, std::size_t(s.points) * 2, g.paceParallel);
+        } else {
+            s.track.clear();
+            if (s.ribs.used()) std::memcpy(dyn.dynamicData, out.data(), std::size_t(s.verts) * 16);
+        }
+    }
+    if (!s.ribs.used()) { SetCulled(s, true); return; }
+    if (d3d == D3D::kQueue) QueueDirty(s, now.data(), s.strands, per);
+    else UploadNow(s, now);
+    if (!s.uvUp) s.uvUp = true;
+    s.uvHave = true;
+    s.uvSeen = s.ribs.version();
+    SetCulled(s, s.ribs.shown() == 0);
+    s.msMain += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const auto t1 = std::chrono::steady_clock::now();
+    if (Cfg().logEverySeconds > 0 && t1 - s.logAt > std::chrono::seconds(Cfg().logEverySeconds)) {
+        if (s.logAt.time_since_epoch().count() != 0)
+            spdlog::info("'{}': {} of {} ribbons drawn, {:.3f} ms/frame, uploaded {:.0f} KB/frame", s.name, s.ribs.shown(), s.strands,
+                         s.msMain / std::max<std::uint32_t>(s.frames, 1), s.upKB / std::max<std::uint32_t>(s.frames, 1));
+        s.logAt = t1;
+        s.msMain = s.upKB = 0;
+        s.frames = 0;
+    }
+}
+
+std::uint32_t Serial(const Set& g) { return g.serial; }
+bool Settled(const Set& g) { return g.moreDone; }
+std::vector<hs::Hang*> Hangs(Set& g) {
+    std::vector<hs::Hang*> out;
+    for (auto& pp : g.parts) out.push_back(&pp->hang);
+    return out;
+}
+bool AddedShown(const Set& g, std::size_t part) { return part < g.parts.size() && PartShown(*g.parts[part]); }
+hs::M34 AddedBone(const Set& g, std::size_t part) {
+    if (part >= g.parts.size() || !g.parts[part]->skinBone) return hs::M34{};
+    return ToM34(g.parts[part]->skinBone->world * g.parts[part]->skinToBone);
+}
+hs::split::SplitHair::Look2 AddedLook(const Set& g, std::size_t part) {
+    if (part >= g.parts.size() || !g.parts[part]->uvHave) return {};
+    return {&g.parts[part]->uvF, nullptr, &g.parts[part]->ribCol};
+}
+void FineWhole(const Set& g, std::vector<std::uint8_t>& whole) {
+    if (g.parts.empty() || g.parts[0]->page) return;
+    const auto& r = g.parts[0]->ribs;
+    for (std::uint32_t k = 0; k < r.ribbons(); ++k)
+        if (const std::int32_t s = r.strandOf(k); s >= 0 && std::size_t(s) < whole.size()) whole[std::size_t(s)] = 1;
+    for (const std::uint32_t s : r.asks())
+        if (s < whole.size()) whole[s] = 1;
+}
+
+SetPtr TryAttachStrips(AttachIn in, std::string& why, bool* final) {
+    in.fine = true;
+    in.parts = 1;
+    SetPtr g(new Set());
+    g->name = in.name;
+    g->actorID = in.actor ? in.actor->GetFormID() : 0;
+    g->player = in.player;
+    return AddStrips(*g, std::move(in), why, final) ? std::move(g) : nullptr;
+}
+bool AddStrips(Set& g, AttachIn in, std::string& why, bool* final) {
+    in.fine = true;
+    in.parts = 1;
+    if (!in.page) { why = "no page"; return false; }
+    auto p = AttachPart(g, in, std::uint32_t(g.parts.size()), why, final);
+    if (!p) return false;
+    p->group = &g;
+    g.parts.push_back(std::move(p));
+    return true;
+}
+std::vector<std::shared_ptr<hs::split::Page>> Pages(const Set& g) {
+    std::vector<std::shared_ptr<hs::split::Page>> out;
+    for (auto& pp : g.parts) out.push_back(pp->page);
+    return out;
+}
+hs::M34 StripBone(const Set& g) { return AddedBone(g, 0); }
+
+bool PrepareStrips(Set& g, RE::Actor* actor, float wet, D3D d3d) {
+    bool ok = !g.parts.empty();
+    for (auto& pp : g.parts) {
+        Part& s = *pp;
+        ++s.serial;
+        s.wetSeen = wet;
+        if (FineHidden(s, actor)) { SetCulled(s, true); ok = false; continue; }
+        MirrorLook(s);
+        if (d3d != D3D::kNone && !s.bufTried && s.serial >= s.bufNext) SetupBuffer(s, d3d);
+        if (!s.buf || !s.buf->nbtOk || s.buf->data.size() < std::size_t(s.verts) * s.buf->stride || d3d == D3D::kNone) ok = false;
+    }
+    return ok;
+}
+bool StripsDead(const Set& g) {
+    for (auto& pp : g.parts) if (pp->dead) return true;
+    return false;
+}
+
+void PresentStrips(Set& g, bool shown, D3D d3d) {
+    const auto t0 = std::chrono::steady_clock::now();
+    for (auto& pp : g.parts) {
+        Part& s = *pp;
+        if (!shown || !s.page || !s.shape || !s.buf || !s.buf->nbtOk) { SetCulled(s, true); continue; }
+        hs::split::Page& p = *s.page;
+        const std::size_t nv = s.verts;
+        if (p.verts.size() != nv * 4 || p.nbt.size() != nv * 8 || p.dirty.size() != s.strands || s.buf->data.size() < nv * s.buf->stride) {
+            SetCulled(s, true);
+            continue;
+        }
+        if (p.drawn) {
+            auto& dyn = s.shape->GetDynamicTrishapeRuntimeData();
+            RE::BSSpinLockGuard guard(dyn.lock);
+            if (!dyn.dynamicData || dyn.dataSize < nv * 16u) { SetCulled(s, true); s.track.clear(); continue; }
+            if (g.paced) {
+                s.track.take(p.verts, g.poseTime, g.cut || s.culled, false);
+                if (s.track.was.size() == s.track.now.size())
+                    for (std::uint32_t k = 0; k < s.strands; ++k)
+                        if (p.dirty[k] & 2) std::memcpy(&s.track.was[std::size_t(k) * s.points * 8], &s.track.now[std::size_t(k) * s.points * 8], std::size_t(s.points) * 32);
+                s.track.place(static_cast<float*>(dyn.dynamicData), g.poseWant, std::size_t(s.points) * 2, g.paceParallel);
+            } else {
+                s.track.clear();
+                std::memcpy(dyn.dynamicData, p.verts.data(), nv * 16);
+            }
+        } else {
+            s.track.clear();
+        }
+        auto& b = *s.buf;
+        static std::vector<std::uint8_t> now;
+        now.assign(s.strands, 0);
+        const std::uint32_t per = s.points * 2;
+        bool any = false;
+        for (std::uint32_t k = 0; k < s.strands; ++k) {
+            const std::uint8_t what = p.dirty[k];
+            if (!what) continue;
+            for (std::size_t v = std::size_t(k) * per, e = v + per; v < e; ++v) {
+                std::uint8_t* to = &b.data[v * b.stride];
+                std::memcpy(to + b.nbtOff, &p.nbt[v * 8], 8);
+                if (what & 2) {
+                    const std::uint16_t h[2] = {FloatToHalf(p.uv[v * 2]), FloatToHalf(p.uv[v * 2 + 1])};
+                    std::memcpy(to + b.uvOff, h, 4);
+                    if (b.colOk) std::memcpy(to + b.colOff, &p.col[v], 4);
+                }
+            }
+            p.dirty[k] = 0;
+            now[k] = 1;
+            any = true;
+        }
+        if (any) {
+            if (d3d == D3D::kQueue) QueueDirty(s, now.data(), s.strands, per);
+            else UploadNow(s, now);
+        }
+        s.uvUp = s.uvHave = true;
+        s.uvSeen = p.version;
+        SetCulled(s, p.drawn == 0);
+        if (!p.drawn && s.mvKey) {
+            hsp::render::RemoveHairMesh(s.mvKey);
+            s.mvKey = 0;
+        }
+    }
+    ++g.frames;
+    g.msMain += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+void HideStrips(Set& g, RE::Actor* actor) {
+    for (auto& pp : g.parts)
+        if (!pp->culled && FineHidden(*pp, actor)) SetCulled(*pp, true);
+}
+
 namespace {
 bool RegisterMV(Part& s) {
     const std::uint32_t nv = s.verts;
-    if (!s.uvHave || s.uvF.size() != std::size_t(nv) * 2) return false;
+    const std::vector<float>& uv = s.page ? s.page->uv : s.fine ? s.ribs.uv() : s.uvF;
+    if (!s.uvHave || uv.size() != std::size_t(nv) * 2) return false;
     hsp::render::CoatMesh m;
     m.strands = s.strands;
     m.points = s.points;
-    m.uv = s.uvF;
+    m.uv = uv;
     const std::size_t np = std::size_t(s.strands) * s.points;
     m.boneIdx.assign(np * 4, 0u);
     m.weights.assign(np * 4, 0.0f);
@@ -1686,7 +2056,10 @@ static void PartSubmitMotion(Part& s, bool workerBusy, std::uint32_t tick) {
     if (s.culled || s.shape->GetAppCulled() ||
         hsp::helmet::HairShapeHidden(s.layer0.get()) ||
         hsp::helmet::HairShapeHidden(s.shape.get())) return;
-    if (s.mvKey && !workerBusy && s.uvHave && s.mvUvVersion != s.uvSeen) {
+    if (s.fine && s.mvKey && s.uvHave && s.mvUvVersion != s.uvSeen) {
+        if (hsp::render::SetHairUV(s.mvKey, s.page ? s.page->uv : s.ribs.uv())) s.mvUvVersion = s.mvUvPending = s.uvSeen;
+        else s.mvKey = 0;
+    } else if (s.mvKey && !workerBusy && s.uvHave && s.mvUvVersion != s.uvSeen) {
         if (s.mvUvPending != s.uvSeen) {
             s.mvUvPending = s.uvSeen;
             s.mvUvTick = tick;
@@ -1720,7 +2093,7 @@ std::uint32_t SubmitCoat(Set& g, const hs::StrandSim& sim, float wet, const floa
     std::uint32_t sent = 0;
     for (auto& pp : g.parts) {
         Part& s = *pp;
-        const bool want = wet > 0.01f && s.mvKey && s.hangOk && !s.dead && s.slot >= 0 && !s.culled &&
+        const bool want = wet > 0.01f && s.mvKey && (s.hangOk || s.fine) && !s.dead && s.slot >= 0 && !s.culled &&
                           !hsp::helmet::HairShapeHidden(s.layer0.get()) && !hsp::helmet::HairShapeHidden(s.shape.get());
         if (!want) {
             if (s.coatHanded && s.mvKey) hsp::render::SubmitHairCoat(s.mvKey, nullptr, 0, nullptr, nullptr, nullptr);
@@ -1729,10 +2102,10 @@ std::uint32_t SubmitCoat(Set& g, const hs::StrandSim& sim, float wet, const floa
         }
         coat.assign(s.strands, 0.0f);
         id.assign(s.strands, 0.0f);
-        const std::uint32_t K = std::min<std::uint32_t>(s.hang.strands(), s.strands);
+        const std::uint32_t K = std::min<std::uint32_t>(s.page ? s.page->ribbons : s.fine ? s.ribs.ribbons() : s.hang.strands(), s.strands);
         for (std::uint32_t k = 0; k < K; ++k) {
-            const std::int32_t par = s.hang.parentOf(k);
-            if (par < 0 || !s.hang.ribbonDrawn(k)) continue;
+            const std::int32_t par = s.page ? s.page->strand[k] : s.fine ? s.ribs.strandOf(k) : s.hang.parentOf(k);
+            if (par < 0 || !(s.page ? true : s.fine ? s.ribs.drawn(k) : s.hang.ribbonDrawn(k))) continue;
             coat[k] = wet * sim.strandPatch(std::uint32_t(par));
             id[k] = float(par);
         }
@@ -1778,6 +2151,7 @@ SetPtr TryAttach(const AttachIn& in, std::string& why, bool* final) {
     set->actorID = in.actor ? in.actor->GetFormID() : 0;
     set->player = in.player;
     set->asked = in.parts;
+    set->lively = in.params.lively;
     WarmExt warm;
     bool warmHit = false;
     if (in.player) {
@@ -1852,8 +2226,10 @@ bool HasDrape(const Set& g) { return bool(g.drape); }
 void WriteDrape(const Set& g, const hs::StrandSim& sim, float* mesh) {
     if (!g.drape || !mesh || !sim.keptFollow() || sim.helmetActive() || !sim.writesKeptCards()) return;
     g.drape->write(mesh + size_t(sim.vertexCount()) * 4, sim.layout().extra);
+    if (hs::trace::File()) hs::trace::Line("drape", hs::trace::Sum(mesh + size_t(sim.vertexCount()) * 4, size_t(sim.layout().extra) * 16));
 }
 std::uint32_t PartsAsked(const Set& g) { return g.asked; }
+bool LivelyAsked(const Set& g) { return g.lively; }
 
 void AttachMore(Set& g, const AttachIn& in) {
     if (g.moreDone) return;

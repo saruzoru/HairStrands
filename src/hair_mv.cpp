@@ -52,8 +52,6 @@ VSOut VS_MV(uint vid : SV_VertexID) {
     const uint pt = vid >> 1;
     const float3 wc = SkinP(VertsCur[vid].xyz, pt, 0);
     const float3 wp = SkinP(VertsPrev[vid].xyz, pt, (uint)dbg.z * 3);
-
-
     const float4 c0 = mul(float4(wc, 1), VP);
     const float pull = prm.z + 0.5 * depthLin.z * c0.w * c0.w;
     VSOut o;
@@ -66,7 +64,6 @@ VSOut VS_MV(uint vid : SV_VertexID) {
 }
 float2 PS_MV(VSOut i) : SV_Target {
     if (Diffuse.SampleBias(Samp, i.uv, prm.y).a <= prm.x) discard;
-
     const float d = SceneDepth.Load(int3(int2(i.pos.xy), 0));
     const float sceneW = depthLin.y / (d - depthLin.x);
     const float pull = prm.z + 0.5 * depthLin.z * i.vw * i.vw;
@@ -82,13 +79,13 @@ template <class T> void Rel(T*& p) {
 }
 
 bool MakeBuffer(ID3D11Device* dev, UINT bytes, DXGI_FORMAT fmt, UINT count, const void* init, bool dynamic,
-                ID3D11Buffer*& buf, ID3D11ShaderResourceView*& srv) {
+                ID3D11Buffer*& buf, ID3D11ShaderResourceView*& srv, D3D11_USAGE fixed = D3D11_USAGE_IMMUTABLE) {
     Rel(srv);
     Rel(buf);
     D3D11_BUFFER_DESC bd{};
     bd.ByteWidth = bytes;
     bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    bd.Usage = dynamic ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_IMMUTABLE;
+    bd.Usage = dynamic ? D3D11_USAGE_DYNAMIC : fixed;
     bd.CPUAccessFlags = dynamic ? D3D11_CPU_ACCESS_WRITE : 0;
     D3D11_SUBRESOURCE_DATA sd{init, 0, 0};
     if (FAILED(dev->CreateBuffer(&bd, init ? &sd : nullptr, &buf)) || !buf) return false;
@@ -283,9 +280,27 @@ void Hair::Release() {
     Rel(bUV_); Rel(bIdx_); Rel(bW_); Rel(bBones_); Rel(bIndex_);
     for (int k = 0; k < 2; ++k) { Rel(sVerts_[k]); Rel(bVerts_[k]); }
     Rel(diffuse_);
-    ok_ = false;
+    ok_ = uvOpen_ = false;
     latest_ = -1;
     nv_ = points_ = bones_ = boneCap_ = indexCount_ = 0;
+}
+
+bool Hair::SetUV(ID3D11Device* dev, ID3D11DeviceContext* ctx, const float* uv, std::uint32_t a, std::uint32_t e) {
+    if (!ok_ || !dev || !ctx || !uv || a >= e || e > nv_) return false;
+    if (!uvOpen_) {
+        ID3D11Buffer* buf = nullptr;
+        ID3D11ShaderResourceView* srv = nullptr;
+        if (!MakeBuffer(dev, nv_ * 8, DXGI_FORMAT_R32G32_FLOAT, nv_, uv, false, buf, srv, D3D11_USAGE_DEFAULT)) return false;
+        Rel(sUV_);
+        Rel(bUV_);
+        bUV_ = buf;
+        sUV_ = srv;
+        uvOpen_ = true;
+        return true;
+    }
+    const D3D11_BOX box{a * 8, 0, 0, e * 8, 1, 1};
+    ctx->UpdateSubresource(bUV_, 0, &box, uv + std::size_t(a) * 2, 0, 0);
+    return true;
 }
 
 bool Hair::PushVerts(ID3D11DeviceContext* ctx, const float* verts, std::size_t floats) {

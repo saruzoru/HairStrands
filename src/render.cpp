@@ -3,6 +3,8 @@
 
 #include "pch.h"
 #include "render.h"
+#include "wet_rules.h"
+#include <utility>
 
 #include "hair_mv.h"
 
@@ -59,6 +61,8 @@ struct State {
     ID3D11ShaderResourceView* diffuse = nullptr;
     std::vector<float> frameVerts, frameBones;
     bool frameReady = false;
+    bool coatFresh = false;
+    std::uint32_t drawnFrame = 0;
     ID3D11Buffer *bUV = nullptr, *bIdx = nullptr, *bW = nullptr, *bVerts = nullptr, *bBones = nullptr, *bCoat = nullptr, *bIndex = nullptr;
     ID3D11ShaderResourceView *sUV = nullptr, *sIdx = nullptr, *sW = nullptr, *sVerts = nullptr, *sBones = nullptr, *sCoat = nullptr;
     ID3D11SamplerState* csamp = nullptr;
@@ -402,6 +406,7 @@ cbuffer CB : register(b0) {
     float4 film;
     float4 skyHue;
     float4 tintNow;
+    float4 fade;
 };
 Buffer<float4> Verts : register(t0);
 Buffer<float2> UVs : register(t1);
@@ -438,16 +443,10 @@ VSOut VS(uint vid : SV_VertexID) {
     VSOut o;
     o.pos = mul(float4(wp, 1), VP);
     o.wp = wp; o.T = T; o.uv = UVs[vid]; o.coat = Coat[s]; o.Nr = Nr;
-
     const float sid = prm.z > 0.5 ? Coat[(uint)prm.z + s] : float(s);
     o.seed = frac(sin(sid * 12.9898) * 43758.5453);
     return o;
 }
-
-
-
-
-
 float4 PS(VSOut i) : SV_Target {
     if (i.coat <= 0.002) discard;
     if (Diffuse.Sample(Samp, i.uv).a < prm.y) discard;
@@ -466,18 +465,10 @@ float4 PS(VSOut i) : SV_Target {
     const float band = pow(NoH, prm.x) * NoL * sunDir.w;
     const float glint = 0.35 + 0.65 * i.seed;
     const float3 tint = sunCol.rgb / max(max(sunCol.r, sunCol.g), max(sunCol.b, 1e-3));
-
-
     const float3 darken = (1.0 - skyCol.w * i.coat) * pow(max(skyCol.rgb, 0.05), 0.6 * i.coat);
     const float3 lift = 1.0 + tint * (sunCol.w * i.coat * band * F * glint * 24.0);
     return float4(darken * lift, 1);
 }
-
-
-
-
-
-
 float4 PSFilm(VSOut i) : SV_Target {
     if (i.coat <= 0.002) discard;
     const float4 tex = Diffuse.Sample(Samp, i.uv);
@@ -488,12 +479,10 @@ float4 PSFilm(VSOut i) : SV_Target {
     const float3 T = normalize(i.T);
     float3 Nh = i.wp - head.xyz;
     Nh = normalize(Nh - T * dot(Nh, T) + float3(0, 0, 1e-5));
-
     const float3 lw = float3(0.2126, 0.7152, 0.0722);
     const float lumS = max(dot(sc.rgb, lw), 0.0);
     const float lumA = max(dot(pow(max(tex.rgb * tintNow.rgb, 1e-4), skyHue.w), lw), 0.003);
     const float light = min(lumS / lumA, lumS * 60.0);
-
     const float3 L = sunDir.xyz;
     const float3 Hs = normalize(L + V);
     const float th = dot(T, Hs);
@@ -502,7 +491,6 @@ float4 PSFilm(VSOut i) : SV_Target {
     const float Fs = F0 + (1.0 - F0) * pow(1.0 - saturate(dot(V, Hs)), 5.0);
     const float wrapL = saturate(dot(Nh, L) * 0.7 + 0.3);
     const float sunSpec = (prm.x + 2.0) / 6.2831853 * pow(sinS, prm.x) * wrapL * Fs * sunDir.w;
-
     const float3 Hk = normalize(float3(0, 0, 1) + V);
     const float tk = dot(T, Hk);
     const float sinK = sqrt(saturate(1.0 - tk * tk));
@@ -513,7 +501,11 @@ float4 PSFilm(VSOut i) : SV_Target {
     const float3 sunTint = sunCol.rgb / max(max(sunCol.r, sunCol.g), max(sunCol.b, 1e-3));
     float3 add = light * i.coat * film.z * glint * (sunTint * sunSpec + skyHue.rgb * skySpec);
     add = min(add, light * 1.5);
-    const float3 darken = (1.0 - skyCol.w * i.coat) * pow(max(skyCol.rgb, 0.05), 0.6 * i.coat);
+    float3 darken = (1.0 - skyCol.w * i.coat) * pow(max(skyCol.rgb, 0.05), 0.6 * i.coat);
+    if (fade.y > 0) {
+        const float u = lumS / (fade.x * fade.y);
+        darken = lerp(1.0, min(max(darken * fade.x, fade.z), 1.0), u * u / (1.0 + u * u)) / fade.x;
+    }
     return float4(sc.rgb * darken + add, sc.a);
 }
 )";
@@ -546,7 +538,7 @@ bool CreateCoat(State& g, ID3D11Device* dev) {
         SafeRelease(pfb); SafeRelease(err);
     }
     D3D11_BUFFER_DESC cb{};
-    cb.ByteWidth = 208; cb.Usage = D3D11_USAGE_DYNAMIC; cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER; cb.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    cb.ByteWidth = 224; cb.Usage = D3D11_USAGE_DYNAMIC; cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER; cb.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     ok = ok && SUCCEEDED(dev->CreateBuffer(&cb, nullptr, &g.ccb));
     D3D11_BLEND_DESC bd{};
     bd.RenderTarget[0].BlendEnable = TRUE;
@@ -769,7 +761,7 @@ bool CopySceneUnderHair(State& g, ID3D11Device* dev, ID3D11DeviceContext* ctx, I
 
 bool DrawCoatMesh(State& g, ID3D11Device* dev, ID3D11DeviceContext* ctx, const DirectX::SimpleMath::Matrix& M, const RE::NiPoint3& pa,
                   ID3D11RenderTargetView* rtv, const CoatDraw& d, float& sunOut, float& outdoorsOut) {
-    float cb[52]{};
+    float cb[56]{};
     for (int r = 0; r < 4; ++r)
         for (int k = 0; k < 4; ++k) cb[r * 4 + k] = g.convention == 0 ? M.m[r][k] : M.m[k][r];
     RE::NiPoint3 cam{};
@@ -821,6 +813,12 @@ bool DrawCoatMesh(State& g, ID3D11Device* dev, ID3D11DeviceContext* ctx, const D
         }
         cb[40] = ox; cb[41] = oy; cb[42] = std::max(g.coatCfg.intensity, 0.0f); cb[43] = 0.35f;
         cb[48] = d.tint[0]; cb[49] = d.tint[1]; cb[50] = d.tint[2]; cb[51] = 0.04f;
+        if (!cs) {
+            const float dry = d.hue[0] + d.hue[1] + d.hue[2], now = d.tint[0] + d.tint[1] + d.tint[2];
+            cb[52] = std::clamp(dry > 0.01f ? now / dry : 1.0f, std::max(1.0f - g.coatCfg.darkenVanilla, 0.05f), 1.0f);
+            cb[53] = hs::wet::kDarkFade;
+            cb[54] = 1.0f / 9.0f;
+        }
     }
     if (d.head) {
         cb[36] = d.headW[0] - pa.x; cb[37] = d.headW[1] - pa.y; cb[38] = d.headW[2] - pa.z - 4.0f;
@@ -985,7 +983,12 @@ void Draw() {
     ++g.calls;
     if (!g.testLines && !(g.coatCfg.on && !g.coat.empty())) return;
     std::lock_guard lock(g.m);
-    if (g.pts.empty() || g.serial == g.drawnSerial) { ++g.skipNoData; return; }
+
+    const bool fresh = std::exchange(g.coatFresh, false);
+    auto* frameState = RE::BSGraphics::State::GetSingleton();
+    const std::uint32_t frame = frameState ? frameState->GetFrameCount() : 0u;
+    const bool again = fresh && g.coatCfg.on && frameState && frame != g.drawnFrame;
+    if (g.pts.empty() || (g.serial == g.drawnSerial && !again)) { ++g.skipNoData; return; }
     if (auto* pc = RE::PlayerCamera::GetSingleton(); pc && pc->IsInFirstPerson()) { ++g.skipFirst; return; }
     auto* renderer = RE::BSGraphics::Renderer::GetSingleton();
     auto* rss = RE::BSGraphics::RendererShadowState::GetSingleton();
@@ -1090,11 +1093,12 @@ void Draw() {
     SafeRelease(sceneRTV);
     SafeRelease(sceneDSV);
     g.drawnSerial = g.serial;
+    g.drawnFrame = frame;
     if (n && g.draws++ == 0) spdlog::info("renderer: first test-line draw: {} line vertices", n);
     if (!n) ++g.draws;
 }
 
-constexpr std::size_t kMaxMVHairs = 15;
+constexpr std::size_t kMaxMVHairs = 32;
 constexpr float kMVJump = 256.0f;
 constexpr float kMVPull = 0.05f;
 constexpr float kMVTolerance = 0.15f;
@@ -1968,6 +1972,33 @@ void SubmitCoatFrame(const float* verts, std::size_t vertFloats, const float* bo
     g.frameVerts.assign(verts, verts + vertFloats);
     g.frameBones.assign(bones, bones + boneFloats);
     g.frameReady = vertFloats > 0 && boneFloats > 0;
+    g.coatFresh = g.frameReady;
+}
+
+void MirrorShade(RE::BSGeometry* from, RE::BSGeometry* to) {
+    auto of = [](RE::BSGeometry* g) { return g ? netimmerse_cast<RE::BSLightingShaderProperty*>(g->GetGeometryRuntimeData().shaderProperty.get()) : nullptr; };
+    auto *a = of(from), *b = of(to);
+    if (!a || !b || a == b || !a->emissiveColor || !b->emissiveColor) return;
+    using F = RE::BSShaderProperty::EShaderPropertyFlag;
+    if (a->flags.all(F::kExternalEmittance) || b->flags.all(F::kExternalEmittance)) return;
+    if (a->emissiveColor != b->emissiveColor) *b->emissiveColor = *a->emissiveColor;
+    b->emissiveMult = a->emissiveMult;
+    const bool own = a->flags.all(F::kOwnEmit);
+    if (b->flags.all(F::kOwnEmit) != own) b->SetFlags(RE::BSShaderProperty::EShaderPropertyFlag8::kOwnEmit, own);
+}
+
+RE::NiColor ShadeAmbient() {
+    const auto& t = RE::BSShaderManager::State::GetSingleton().directionalAmbientTransform.translate;
+    auto f = [](float v) { return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.0f; };
+    return {f(t.x), f(t.y), f(t.z)};
+}
+
+float SceneLight(float shade) {
+    auto lum = [](const RE::NiColor& c) { return 0.2126f * c.red + 0.7152f * c.green + 0.0722f * c.blue; };
+    float l = lum(ShadeAmbient()) * (1.0f + std::max(shade, 0.0f));
+    if (auto* sky = RE::Sky::GetSingleton(); sky && sky->mode.get() == RE::Sky::Mode::kFull && sky->sun && sky->sun->light)
+        l += 0.5f * std::max(lum(sky->sun->light->GetLightRuntimeData().diffuse), 0.0f);
+    return std::isfinite(l) ? l : 1.0f;
 }
 
 void SetCoat(const CoatSettings& c) {
@@ -2032,7 +2063,15 @@ bool SetHairMesh(std::uintptr_t key, const CoatMesh& m, bool player) {
     } else {
         if (s.hairs.size() >= kMaxMVHairs) {
             auto npc = std::find_if(s.hairs.begin(), s.hairs.end(), [](const auto& e) { return !e->player; });
-            if (!player || npc == s.hairs.end()) return false;
+            if (!player || npc == s.hairs.end()) {
+                static std::vector<std::uintptr_t> refused;
+                if (refused.size() < 64 && std::find(refused.begin(), refused.end(), key) == refused.end()) {
+                    refused.push_back(key);
+                    spdlog::warn("renderer: hair motion vectors: no room for {} hair {:X}, the list of {} is full", player ? "player" : "NPC", key,
+                                 kMaxMVHairs);
+                }
+                return false;
+            }
             spdlog::info("renderer: hair motion vectors: NPC hair {:X} makes room for the player's", (*npc)->key);
             s.hairs.erase(npc);
         }
@@ -2040,6 +2079,26 @@ bool SetHairMesh(std::uintptr_t key, const CoatMesh& m, bool player) {
     }
     spdlog::info("renderer: hair motion vectors: {} hair {:X} registered ({} strands x {} points, alpha test {:.2f}; {} hair(s))",
                  player ? "player" : "NPC", key, m.strands, m.points, m.alphaRef, s.hairs.size());
+    return true;
+}
+
+bool SetHairUV(std::uintptr_t key, const std::vector<float>& uv) {
+    MVState& s = MV();
+    std::lock_guard lock(s.m);
+    MVHair* h = FindHair(s, key);
+    if (!h || h->mesh.uv.size() != uv.size()) return false;
+    auto* renderer = RE::BSGraphics::Renderer::GetSingleton();
+    auto* dev = renderer ? reinterpret_cast<ID3D11Device*>(renderer->GetRuntimeData().forwarder) : nullptr;
+    auto* ctx = renderer ? reinterpret_cast<ID3D11DeviceContext*>(renderer->GetRuntimeData().context) : nullptr;
+    const std::size_t per = std::size_t(h->mesh.points) * 4, n = h->mesh.strands;
+    auto differs = [&](std::size_t k) { return std::memcmp(&h->mesh.uv[k * per], &uv[k * per], per * 4) != 0; };
+    for (std::size_t k = 0; k < n; ++k) {
+        if (!differs(k)) continue;
+        const std::size_t a = k;
+        while (k < n && differs(k)) ++k;
+        std::memcpy(&h->mesh.uv[a * per], &uv[a * per], (k - a) * per * 4);
+        if (h->built) h->gpu.SetUV(dev, ctx, uv.data(), std::uint32_t(a * per / 2), std::uint32_t(k * per / 2));
+    }
     return true;
 }
 

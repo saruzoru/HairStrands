@@ -880,6 +880,7 @@ bool TorsoShell::build(const TorsoShellInput& in, const TorsoShellOptions& optIn
     info.ms = std::chrono::duration<float, std::milli>(clk::now() - tStart).count();
     if (info.covered == 0) { info.err = "no surface inside the table"; return false; }
     id_ = g_nextId.fetch_add(1);
+    turned_ = in.turned;
     ok_ = true;
     return true;
 }

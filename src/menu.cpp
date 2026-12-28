@@ -3,6 +3,7 @@
 
 #include "pch.h"
 #include "menu.h"
+#include "render.h"
 
 #include "hair_report.h"
 #include "length_ui.h"
@@ -555,6 +556,7 @@ struct Page {
     }
 
     void Hair() {
+        const Config& d = Shipped();
         Status(Top::kFirst);
         Space();
         Check("Hair Strands on", c.enabled, true, "Off: hair moves as it does without this mod, and added length is hidden.");
@@ -575,11 +577,15 @@ struct Page {
                     const Only added(c.hairLength, "Added length is switched off.");
                     Character("Length", length::Kind::kLength, c.hairLengthDefault,
                               "Loose hair gets longer. At 100% it ends just above the buttocks. Tied parts and stubble keep their length.");
-                    const Only longer(Longer(), "Set Length above 0% first.");
+                }
+                {
+                    const bool split = c.splitEnds;
+                    const Only ends(split || (c.hairLength && Longer()), Config::kSplitEndsReady ? "Set Length above 0% or turn Split ends on first." : "Set Length above 0% first.");
                     Character("Uneven ends", length::Kind::kVariation, c.hairLengthVariationDefault,
-                              "Added strands end at different heights.");
+                              split ? "Added strands and split ends end at different heights." : "Added strands end at different heights.");
                     Character("Thin ends", length::Kind::kTaper, c.hairLengthTaperDefault,
-                              "Added strands get thinner towards their ends.");
+                              split ? "Added strands and split ends get thinner towards their ends."
+                                    : "Added strands get thinner towards their ends.");
                 }
                 Character("Curl", length::Kind::kCurl, c.hairCurlDefault, "Strongest at the tips.");
                 Character("Grease", length::Kind::kGrease, c.hairGreaseDefault, "Darker, shinier hair that sticks together and lies flat.");
@@ -594,6 +600,22 @@ struct Page {
             Quiet(HasRaceMenu() ? "These sliders are part of your save game. RaceMenu has them too, on its Hair tab."
                                 : "These sliders are part of your save game.");
 
+            if (Config::kSplitEndsReady) {
+                Heading("Near the camera");
+                Check("Split ends", c.splitEnds, d.splitEnds, "The lower part of a strand opens into thinner ones. Your own hair only.");
+                {
+                    const Indent in;
+                    const Only split(c.splitEnds, "Turn Split ends on first.");
+                    float n = float(c.splitParts);
+                    if (Slide("Parts", n, float(d.splitParts), {"%.0f", 1.0f, 0.0f, 2.0f, 4.0f}, "Parts of a strand. More parts cost more time."))
+                        c.splitParts = std::clamp(int(std::lround(n)), 2, 4);
+                    Slide("Split ends distance", c.splitDistance, d.splitDistance, NearMetres(0.5f, 10),
+                          "Distance from the camera. In RaceMenu strands are split at any distance.");
+                    Slide("Strands that split", c.splitShare, d.splitShare, Percent(1.0f, 0, 100), "Fewer is faster.");
+                    Check("Fewer when slow", c.splitAuto, d.splitAuto, "Fewer strands split while the hair's calculation does not finish in time.");
+                }
+            }
+
             if (HasRaceMenu()) {
                 Heading("RaceMenu");
                 Check("Show these sliders in RaceMenu", c.raceMenuRows, true, "From the next time you open RaceMenu.");
@@ -606,23 +628,23 @@ struct Page {
         if (g.line) g.line();
         Space();
         if (Button("Back to defaults", "Sets every page of this menu back to the defaults. The five sliders of your character stay.")) {
-            Config d = Shipped();
-            d.boneMobility = c.boneMobility;
-            d.boneBend = c.boneBend;
-            d.hairLengthOff = c.hairLengthOff;
-            d.hairLengthDefault = c.hairLengthDefault;
-            d.hairLengthVariationDefault = c.hairLengthVariationDefault;
-            d.hairLengthTaperDefault = c.hairLengthTaperDefault;
-            d.hairCurlDefault = c.hairCurlDefault;
-            d.hairGreaseDefault = c.hairGreaseDefault;
-            d.debugLog = c.debugLog;
-            d.logEverySeconds = c.logEverySeconds;
-            d.hairReportKey = c.hairReportKey;
-            d.headSdfDump = c.headSdfDump;
-            d.helmetDump = c.helmetDump;
-            d.p.fixedStep = c.p.fixedStep;
+            Config all = Shipped();
+            all.boneMobility = c.boneMobility;
+            all.boneBend = c.boneBend;
+            all.hairLengthOff = c.hairLengthOff;
+            all.hairLengthDefault = c.hairLengthDefault;
+            all.hairLengthVariationDefault = c.hairLengthVariationDefault;
+            all.hairLengthTaperDefault = c.hairLengthTaperDefault;
+            all.hairCurlDefault = c.hairCurlDefault;
+            all.hairGreaseDefault = c.hairGreaseDefault;
+            all.debugLog = c.debugLog;
+            all.logEverySeconds = c.logEverySeconds;
+            all.hairReportKey = c.hairReportKey;
+            all.headSdfDump = c.headSdfDump;
+            all.helmetDump = c.helmetDump;
+            all.p.fixedStep = c.p.fixedStep;
             g_undo = c;
-            c = std::move(d);
+            c = std::move(all);
             changed = keepUndo = true;
         }
         if (g_undo && !keepUndo) {
@@ -642,6 +664,10 @@ struct Page {
 
         Heading("How much hair moves");
         ChooseSet("swing", kSwing, "Your own mix, from the sliders below.");
+        {
+            const Only longer(Longer(), kNoLength);
+            Check("Livelier added length", c.hairLengthLively, d.hairLengthLively, "Swings further and longer. Costs more CPU time.");
+        }
 
         if (Fold("Fine tuning##movement")) {
             Slide("How far strands can move", p.freedomTip, d.p.freedomTip, Cm(15),
@@ -756,6 +782,16 @@ struct Page {
                                        "All of it: hair is fitted into the hood. Long hair and buns can stick out.");
                 hit >= 0)
                 c.helmetHoodMode = hit;
+            if (const int hit = Choose("Strands that bend", {"Straight pieces", "Curves", "Fine curves"}, c.p.helmetSmooth, d.p.helmetSmooth,
+                                       "Hair bending out from under a helmet. Fine curves: more points, on your hair only.");
+                hit >= 0)
+                c.p.helmetSmooth = hit;
+            if (c.p.helmetSmooth == 2) {
+                const Indent in;
+                float n = float(c.fineStrands);
+                if (Slide("Strands with fine curves", n, float(d.fineStrands), {"%.0f", 1.0f, 0.0f, 1365.0f, 5.0f}, "Fewer is faster. The most bent ones come first."))
+                    c.fineStrands = int(std::lround(n));
+            }
             Slide("Gap to the helmet", c.helmetMargin, d.helmetMargin, Cm(4), "Raise it if hair goes through helmets.");
         }
 
@@ -830,6 +866,10 @@ struct Page {
             const Only extra(c.hairLayers, Needs(kExtra));
             Slide("Up to", c.layerDistance, d.layerDistance, NearMetres(0.5f, 10), "Distance from the camera.");
         }
+        {
+            const Only vanilla(!render::CommunityShadersLoaded(), "Only without Community Shaders.");
+            Slide("Lighter hair shadows", c.shadeLight, d.shadeLight, Percent(1.0f, 0, 200), "0: as dark as the game makes them.");
+        }
         Check("Shine moves with the strands", c.liveTangents, true, "Off: it stays in place, which saves some CPU time.");
         {
             const Only longer(Longer(), kNoLength);
@@ -873,6 +913,7 @@ struct Page {
                     if (Check("In OStim scenes", scene, false, "Off, because SMP pulls hair apart there.")) c.sceneIgnoreFsmp = !scene;
                 }
                 Check("Use other CPU cores", c.async, true, "Off: the game waits for the hair in every frame.");
+                Check("Even movement at low frame rates", c.evenFrames, true, "When the hair takes longer than a frame, it is drawn one frame later instead of stopping.");
                 Check("Hair casts shadows", c.castShadows, true, "");
                 Check("Shadows fall on hair", c.receiveShadows, true, "");
                 if (!g_vr) {

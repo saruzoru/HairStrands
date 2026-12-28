@@ -45,6 +45,8 @@ public:
     void Release();
     bool Ready() const { return ok_; }
 
+    bool SetUV(ID3D11Device* dev, ID3D11DeviceContext* ctx, const float* uv, std::uint32_t a, std::uint32_t e);
+
     bool PushVerts(ID3D11DeviceContext* ctx, const float* verts, std::size_t floats);
 
     bool SetBones(ID3D11Device* dev, ID3D11DeviceContext* ctx, const float* cur, const float* prev, std::uint32_t boneCount);
@@ -65,6 +67,7 @@ private:
     std::uint32_t nv_ = 0, points_ = 0, bones_ = 0, boneCap_ = 0, indexCount_ = 0;
     float alphaRef_ = 0.3f;
     int latest_ = -1;
+    bool uvOpen_ = false;
     ID3D11Buffer *bUV_ = nullptr, *bIdx_ = nullptr, *bW_ = nullptr, *bIndex_ = nullptr, *bBones_ = nullptr;
     ID3D11ShaderResourceView *sUV_ = nullptr, *sIdx_ = nullptr, *sW_ = nullptr, *sBones_ = nullptr;
     ID3D11Buffer* bVerts_[2]{};

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -176,6 +177,7 @@ struct Params {
     float minDt = 1.0f / 240.0f;
 
     float fixedStep = 1.0f / 60.0f;
+    int helmetSmooth = 2;
     bool parallel = true;
 
     uint32_t strandStride = 1;
@@ -268,8 +270,46 @@ struct ViewInput {
     float minPixelWidth = 0.0f;
 };
 
+struct TableNumber {
+    TableNumber() : number(++made()) {}
+    TableNumber(const TableNumber&) = delete;
+    TableNumber& operator=(const TableNumber&) = delete;
+    const uint32_t number;
+private:
+    static std::atomic<uint32_t>& made() { static std::atomic<uint32_t> n{0}; return n; }
+};
+struct ForkWidths : TableNumber {
+    std::vector<float> of;
+};
+struct ForkTable : TableNumber {
+    std::vector<uint8_t> row;
+    std::shared_ptr<const ForkWidths> widths;
+
+    const float* factors(size_t n, size_t p) const { return widths && widths->of.size() == n * p ? widths->of.data() : nullptr; }
+};
+
+struct RibbonTurn {
+    V3 side{};
+    float sure = 1.0f;
+    float widen = 1.0f;
+    float share = 0.0f;
+    uint32_t row = 255;
+    float close = 0.0f;
+};
+static_assert(sizeof(RibbonTurn) == 32);
+
+struct RibbonHand {
+    V3* own = nullptr;
+    V3* side = nullptr;
+    V3* centre = nullptr;
+    V3* line = nullptr;
+    V3* curl = nullptr;
+    RibbonTurn* turn = nullptr;
+};
+
 void viewRibbon(size_t P, const V3* cen, V3* half, const M34* M, const M3* inv, const bool* okM, size_t mStride,
-                const V3& cam, float faceK, float minHalfK, V3* eyeOut = nullptr);
+                const V3& cam, float faceK, float minHalfK, V3* eyeOut = nullptr, RibbonTurn* to = nullptr,
+                const RibbonTurn* from = nullptr);
 
 struct TangentRest {
     std::vector<uint8_t> orig;
@@ -363,6 +403,16 @@ struct StepPlan {
     float span = 0.0f;
 };
 
+struct SplitPart {
+    const uint8_t* fork = nullptr;
+    uint32_t stride = 1;
+    const float* kScale = nullptr;
+    const float* iScale = nullptr;
+    const uint32_t* freq = nullptr;
+    const float* phase = nullptr;
+    const V3* spread = nullptr;
+};
+
 class StrandSim {
 public:
     bool needsStart() const { return needReset_; }
@@ -379,7 +429,8 @@ public:
     void addImpulse(const V3& velocity) { pendingKick_ += velocity; }
 
     void write(float* dyn4, const WriteGuard* guard = nullptr, const TangentOut* tan = nullptr,
-               const ViewInput* view = nullptr, V3* centresOut = nullptr, float* copyOut = nullptr) const;
+               const ViewInput* view = nullptr, V3* centresOut = nullptr, float* copyOut = nullptr,
+               const RibbonHand* hand = nullptr) const;
 
     bool setTangentRest(const uint8_t* rest8, const float* restW, size_t verts, std::string& err);
     void clearTangentRest();
@@ -504,6 +555,24 @@ public:
         w.ok = true;
         return w;
     }
+
+    float drawnAhead() const { return aheadK_; }
+    static constexpr float drawnAheadMost() { return kAheadCap; }
+    float drawnScale(uint32_t s) const { return strandScale(s); }
+    const TangentRest& tangentRest() const { return tr_; }
+    bool tangentSnap() const { return tSnap_; }
+
+    bool drawsWaves() const { return (wetCurl_ > 0.001f || wetMess_ > 0.001f) && !curlA_.empty(); }
+    V3 drawnWave(uint32_t s, uint32_t j) const {
+        const size_t P = layout_.points, i = size_t(s) * P + j;
+        const float freeK = helmetActive_ ? (1.0f - helmetTuck_[i]) : 1.0f;
+        if (!drawsWaves() || (s < submerged_.size() && submerged_[s]) || !(freeK > 0.01f) || s >= curlWisp_.size() || curlWisp_[s] < 0) return {};
+        const size_t w = size_t(curlWisp_[s]);
+        const float u = float(j) / float(P - 1);
+        const float pt = s < patch_.size() ? patch_[s] : 1.0f;
+        const float ph = 6.2831853f * rootDist_[i] / curlLen_[w] + curlPh_[w];
+        return (curlA_[i] * std::cos(ph) + curlB_[i] * std::sin(ph)) * std::min(wetCurl_ * pt * u, curlRMax_[w]) * freeK;
+    }
     const std::vector<PointSkin>& pointSkin() const { return skin_; }
     float wetness() const { return wet_; }
     float lookWetness() const { return look_; }
@@ -534,6 +603,11 @@ public:
 
     void setTailTrim(std::shared_ptr<const std::vector<uint8_t>> cut) { std::atomic_store(&tailTrim_, std::move(cut)); }
 
+    void setFork(std::shared_ptr<const ForkTable> fork) { std::atomic_store(&fork_, std::move(fork)); }
+
+    void follow(const StrandSim& main, const SplitPart& part);
+    void wayFrom(const StrandSim& main, uint32_t strand, uint32_t fork, V3* now, V3* last) const;
+
     void writeRestRevealed(float* dyn) const;
 
     size_t shortFillRows(uint32_t strand, size_t rows) const;
@@ -546,17 +620,23 @@ public:
         return 0.30f * crownWeight(strand, row);
     }
 
-    bool pointDrawn(uint32_t strand, uint32_t point, bool earRule = true) const;
+    bool pointDrawn(uint32_t strand, uint32_t point, bool earRule = true, bool reveal = true) const;
 
     bool pointWorn(uint32_t strand, uint32_t point) const;
 
     bool strandReversed(uint32_t strand) const { return strand < reversed_.size() && reversed_[strand] != 0; }
+
+    uint8_t braidMember(uint32_t strand) const { return strand < arc_.members.size() ? arc_.members[strand] : uint8_t(0); }
     bool pointFragHidden(uint32_t strand, uint32_t point) const {
         const size_t i = size_t(strand) * layout_.points + point;
         return i < fragHide_.size() && fragHide_[i] != 0;
     }
 
     void drawnCentresWorld(uint32_t strand, uint32_t j0, uint32_t j1, V3* out) const;
+
+    const std::vector<uint8_t>& fineFrom() const { return fineFrom_; }
+    const std::vector<uint8_t>& reversedStrands() const { return reversed_; }
+    bool drawnAsCurve(uint32_t strand) const { return strand < slideOn_.size() && slideOn_[strand] != 0; }
 
     bool wetRootFwd(size_t s, M3& fwd) const;
 
@@ -594,11 +674,32 @@ private:
     void followFrame(size_t s, int n, bool reset, float ease, const Params& p, const Ctx& c);
     void buildLeads(uint32_t stride);
     void stepGuides(int n, float h, bool reset, const Params& p, const Ctx& c);
+    void gripGuides(const std::vector<V3>& Gnew, float dt);
     void computeMobility(const std::vector<float>& mobB, const std::vector<float>& bendB);
     void rebuildGuideHelmetTuck();
     void easeHelmet(float dt);
 
     uint64_t shellPass(size_t s, V3* X, size_t P, const ShellFrame& f, float& maxMove, uint32_t& moved);
+
+    struct Own {
+        SplitPart part;
+        std::vector<uint8_t> was;
+        std::vector<uint8_t> fresh;
+        std::vector<uint8_t> lock;
+        std::vector<uint8_t> run;
+        std::vector<size_t> open;
+        std::vector<size_t> first, after;
+        bool more = false;
+    };
+    std::shared_ptr<Own> own_;
+    uint64_t version_ = 0;
+    uint64_t calls_ = 0;
+    void changed();
+    const SplitPart* ownOf(size_t s) const { return own_ && own_->part.kScale && own_->part.fork[s] != 255 ? &own_->part : nullptr; }
+    void ownWaves(size_t s, double seconds, const Params& p, float* seven) const;
+    void ownSpread(const std::vector<M34>& mats, bool reset, bool parallel);
+    const std::vector<size_t>& ownStrands(bool leads);
+    void ownUnderWater(const Params& p, const Ctx& c, bool leads);
 
     Layout layout_{};
     uint32_t headBone_ = 0;
@@ -673,6 +774,12 @@ private:
     std::vector<V3> gTFrom_;
     std::vector<float> gRestDown_;
     std::vector<float> gHangState_;
+    std::vector<float> gGrip_;
+    std::vector<float> gWant_;
+    std::vector<float> gBack_;
+    V3 headFront_{};
+    std::vector<V3> gCarry_;
+    std::vector<Capsule> bodyNow_, bodyWas_;
     std::vector<V3> gDrape_;
     std::shared_ptr<const std::vector<uint8_t>> tieCuts_;
     float strandScale(size_t s) const {
@@ -827,10 +934,18 @@ private:
     std::vector<int32_t> fillAnchor_;
     V3 fillShift(size_t strand) const;
     bool roundDrawn(size_t strand, V3* world, V3* move) const;
-    void roundStep(bool parallel);
+
+    void roundStep(const Params& p, const Ctx& c, float dt, bool reset, const ShellFrame* shell);
+    bool curveDrawn(size_t strand, const V3* world, V3* move, bool rounded, const Params& p, const Ctx& c, float ease, const ShellFrame* shell, const std::vector<uint8_t>* cutAt);
+    std::vector<float> slide_;
+    std::vector<float> slideTo_;
+    uint32_t slideTurn_ = 0;
+    std::vector<uint8_t> fineFrom_;
+    std::vector<uint8_t> slideOn_;
     std::vector<V3> bendW_;
     std::vector<uint8_t> bendOn_;
     std::shared_ptr<const std::vector<uint8_t>> tailTrim_;
+    std::shared_ptr<const ForkTable> fork_;
     float reveal_ = 1.0f;
     bool earRuleFor_ = true;
     float earOverFor_ = 1.5f;
@@ -839,7 +954,7 @@ private:
     EarStats earStats_{};
     void buildHeadFix(bool earRule, float earOverHide);
 public:
-    void setHideDeep(bool on) { hideDeep_ = on; }
+    void setHideDeep(bool on) { if (hideDeep_ != on) changed(); hideDeep_ = on; }
 
     void setKeptCards(const std::vector<V3>& rest, const std::vector<PointSkin>& skin = {});
     const std::vector<PointSkin>& keptSkin() const { return keptSkin_; }
@@ -857,6 +972,7 @@ public:
     const std::vector<float>& keptMobility() const { return keptMob_; }
     void setKeptFollow(bool on) {
         if (keptFollow_ && !on && !keptRest_.empty()) releaseKept_ = true;
+        if (keptFollow_ != on) changed();
         keptFollow_ = on;
     }
 

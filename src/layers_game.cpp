@@ -6,6 +6,7 @@
 #include "config.h"
 #include "helmet.h"
 #include "render.h"
+#include "wet_rules.h"
 #include "tan_gpu.h"
 #include "park.h"
 #include "hair_report.h"
@@ -393,6 +394,7 @@ void MirrorLook(Set& s) {
     }
     const bool tint = hm->GetFeature() == RE::BSShaderMaterial::Feature::kHairTint;
     for (auto& sl : s.shapes) {
+        if (!hsp::render::CommunityShadersLoaded()) hsp::render::MirrorShade(s.layer0.get(), sl->shape.get());
         auto* lm = MaterialOf(sl->shape.get());
         if (!lm) continue;
         lm->specularPower = hm->specularPower;
@@ -404,7 +406,13 @@ void MirrorLook(Set& s) {
             if (Cfg().coatPass && (s.player || Cfg().npcWetLook) && s.wetSeen > 0.01f) {
                 const float w = s.wetSeen, k = 1.0f - std::clamp(Cfg().coatSky, 0.0f, 0.9f) * w;
                 const float mx = std::max({t.red, t.green, t.blue, 1e-3f});
-                auto f = [&](float c) { return c * k * std::pow(std::max(c / mx, 0.05f), 0.6f * w); };
+                const bool cs = hsp::render::CommunityShadersLoaded();
+                const float tk = cs ? 1.0f : hs::wet::TintScaleVanilla(w, Cfg().wetDarkenVanilla);
+                const float dry = cs ? 1.0f : hs::wet::PartLight(t.red / tk, t.green / tk, t.blue / tk, hsp::render::SceneLight(Cfg().shadeLight));
+                auto f = [&](float c) {
+                    const float pass = k * std::pow(std::max(c / mx, 0.05f), 0.6f * w);
+                    return c * (cs ? pass : hs::wet::WetFade(tk, pass, dry));
+                };
                 t = {f(t.red), f(t.green), f(t.blue)};
             }
         }
@@ -977,6 +985,26 @@ hs::V3* DrawnCentres(Set& s, const hs::Layout& L) {
     return s.drawn.data();
 }
 
+void Pace(Set& s, bool paced, double time, double want, bool cut, bool parallel) {
+    s.paced = paced;
+    s.poseTime = time;
+    s.poseWant = want;
+    s.cut = cut;
+    s.paceParallel = parallel;
+}
+
+void Place(Set& s, double want) {
+    if (!s.paced) return;
+    const std::size_t per = std::size_t(s.binding ? s.binding->P : 12) * 2;
+    for (auto& slp : s.shapes) {
+        auto& sl = *slp;
+        if (!sl.shape || sl.shape->GetAppCulled() || sl.track.now.size() != std::size_t(sl.verts) * 4) continue;
+        auto& dyn = sl.shape->GetDynamicTrishapeRuntimeData();
+        RE::BSSpinLockGuard guard(dyn.lock);
+        if (dyn.dynamicData && dyn.dataSize >= sl.verts * 16u) sl.track.place(static_cast<float*>(dyn.dynamicData), want, per, s.paceParallel);
+    }
+}
+
 void Present(Set& s, D3D d3d, const std::vector<hs::M34>* mats, const hs::StrandSim* sim) {
     const auto t0 = std::chrono::steady_clock::now();
 
@@ -1018,8 +1046,13 @@ void Present(Set& s, D3D d3d, const std::vector<hs::M34>* mats, const hs::Strand
                 {
                     auto& dyn = sl.shape->GetDynamicTrishapeRuntimeData();
                     RE::BSSpinLockGuard guard(dyn.lock);
-                    if (dyn.dynamicData && dyn.dataSize >= sl.verts * 16u && sl.out.size() >= std::size_t(sl.verts) * 4)
+                    if (dyn.dynamicData && dyn.dataSize >= sl.verts * 16u && sl.out.size() == std::size_t(sl.verts) * 4 && s.paced) {
+                        sl.track.take(sl.out, s.poseTime, s.cut || sl.shape->GetAppCulled(), false);
+                        sl.track.place(static_cast<float*>(dyn.dynamicData), s.poseWant, std::size_t(P) * 2, s.paceParallel);
+                    } else if (dyn.dynamicData && dyn.dataSize >= sl.verts * 16u && sl.out.size() >= std::size_t(sl.verts) * 4) {
+                        sl.track.clear();
                         std::memcpy(dyn.dynamicData, sl.out.data(), std::size_t(sl.verts) * 16);
+                    }
                 }
                 if (sl.tanOn) {
                     sl.tanWriting = true;

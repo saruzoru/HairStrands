@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Saruzoru
 
 #include "layers.h"
+#include "trace.h"
 #include "head_sdf.h"
 
 #include <algorithm>
@@ -637,6 +638,14 @@ EvalStats Evaluator::run(const V3* Gd, const EvalParams& p, const ShapeOut* out,
     if (!b_ || !Gd || !out) return st;
     const Binding& b = *b_;
     const size_t P = b.P, P0 = b.P0;
+    const trace::AtExit traced([&] {
+        std::uint64_t v = 0, t = 0;
+        for (size_t s = 0; s < b.shapes.size(); ++s) {
+            v = trace::Sum(out[s].dyn4, size_t(b.shapes[s].vertexCount) * 16, v + 1);
+            t += trace::SumTangents(out[s].tan.bytes, out[s].tan.stride, b.shapes[s].vertexCount) * (2 * s + 1);
+        }
+        trace::Line("layers", v, t, trace::Sum(centresOut, size_t(b.N) * P * sizeof(V3)));
+    });
     const float fMax = float(P0 - 1);
     const std::shared_ptr<const std::vector<uint8_t>> tailTrim = std::atomic_load(&tailTrim_);
 
@@ -1269,6 +1278,11 @@ FollowStats follow(Evaluator& ev, const std::vector<V3>& runCentres, const std::
     const Binding& b = ev.binding();
     const size_t n = size_t(b.G) * P0;
     if (P0 != b.P0 || runCentres.size() != n || runGuides.size() != n) return st;
+    const trace::AtExit traced([&] {
+        std::uint64_t v = 0;
+        for (size_t q = 0; q < b.shapes.size(); ++q) v = trace::Sum(out[q].dyn4, size_t(b.shapes[q].vertexCount) * 16, v + 1);
+        trace::Line("follow", v);
+    });
     const bool useDrawn = drawn.size() == n;
 
     s.changed.assign(b.G, 0);

@@ -62,7 +62,27 @@ struct HangParams {
     bool helmet = true;
 
     bool faceGuard = true;
+
+    bool lively = false;
+    float fastDrag = 0.025f;
+    float whip = 15.0f;
+    float topSpeed = 350.0f;
+    float steady = 0.5f;
+    float calm = 1.9f;
+    float calmSpeed = 15.0f;
+    float restFriction = 0.35f;
+    float slideSpeed = 40.0f;
+    float toFro = 60.0f;
 };
+
+inline void makeLively(HangParams& p) {
+    p.lively = true;
+    p.damping *= 1.1f / 3.0f;
+    p.restFriction = p.friction;
+    p.friction *= 0.15f / 0.35f;
+    p.cohesion *= 0.5f;
+    p.turnInertia = p.turnInertia < 0.85f ? p.turnInertia / 0.85f : 1.0f;
+}
 
 struct HangPose {
     M34 head{};
@@ -96,6 +116,7 @@ struct HangMarks {
 struct HangEval {
     bool supported = false;
     bool tied = false;
+    bool tailBundle = false;
     uint32_t hanging = 0, kept = 0, stubs = 0, nothing = 0, candidates = 0, partsNeeded = 0;
     std::vector<uint8_t> growState;
     std::vector<uint8_t> hangs;
@@ -180,9 +201,21 @@ public:
     void step(const StrandSim& sim, const std::vector<M34>& mats, float dt, const Params& sp, const HangParams& p,
               const FrameInput& in, const HangPose& pose);
 
-    void write(const HangPose& pose, const layers::ShapeOut& out);
+    void write(const HangPose& pose, const layers::ShapeOut& out, const RibbonHand* hand = nullptr);
 
-    void followTorso(const HangPose& solved, const M34& shapeNow, const M34& torsoNow, float* dyn4) const;
+    void setFork(std::shared_ptr<const ForkTable> fork);
+
+    void follow(const Hang& main, const SplitPart& part);
+
+    void drawnLines(const HangPose& pose, const uint8_t* fork, V3* centre, uint8_t* drawn) const;
+
+    uint32_t chainsOf(uint32_t k, uint32_t* four) const;
+    V3 chainEnd(uint32_t c) const;
+    bool chainAsleep(uint32_t c) const;
+    float partFree(uint32_t c) const;
+
+    void followTorso(const HangPose& solved, const M34& shapeNow, const M34& torsoNow, float* dyn4, const V3* centre = nullptr,
+                     V3* move = nullptr) const;
 
     HangPose drawnPose(const HangPose& now) const;
     const TorsoShell* shellInUse() const noexcept;
@@ -218,6 +251,16 @@ public:
     int32_t parentOf(uint32_t k) const;
 
     int32_t coverCutOf(uint32_t mainStrand) const;
+
+    struct RibbonRest {
+        const float* arc = nullptr;
+        const float* half = nullptr;
+        uint32_t own = 0;
+        float joinArc = 0.0f, joinU = 1.0f, free = 0.0f;
+    };
+    bool ribbonRest(uint32_t k, RibbonRest& out) const;
+
+    float ribbonShare(uint32_t k) const;
 
 private:
 

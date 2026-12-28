@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(HairStrands VERSION 0.13.57 LANGUAGES CXX)
+project(HairStrands VERSION 0.14.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -24,7 +24,8 @@ if(MSVC)
 endif()
 
 add_library(strand_sim STATIC src/strand_sim.cpp src/wisp_rig.cpp src/layers.cpp src/head_sdf.cpp src/tan_handoff.cpp
-            src/helmet_shell.cpp src/strand_hang.cpp src/torso_shell.cpp)
+            src/helmet_shell.cpp src/strand_hang.cpp src/torso_shell.cpp src/fine_ribbons.cpp
+            src/split_rules.cpp src/split_draw.cpp src/split_sim.cpp src/split_hair.cpp)
 target_include_directories(strand_sim PUBLIC src)
 
 option(HS_BUILD_PLUGIN "Build the SKSE plugin (needs CommonLibSSE-NG)" ON)

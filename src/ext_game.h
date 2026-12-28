@@ -6,6 +6,8 @@
 #include "layers_game.h"
 #include "shell_game.h"
 #include "strand_hang.h"
+#include "fine_ribbons.h"
+#include "split_hair.h"
 
 #include <memory>
 #include <string>
@@ -37,6 +39,8 @@ struct AttachIn {
     std::uint32_t parts = 1;
 
     bool attachAll = false;
+    bool fine = false;
+    std::shared_ptr<hs::split::Page> page;
 };
 
 const hs::HangMarks* MarksFor(const std::string& name);
@@ -48,6 +52,8 @@ bool PartsPending(const Set& s);
 void AttachMore(Set& s, const AttachIn& in);
 
 std::uint32_t PartsAsked(const Set& s);
+
+bool LivelyAsked(const Set& s);
 
 void Detach(SetPtr s, const std::string& why, bool safePoint, bool preserveWarm = false);
 void ClearWarmCache();
@@ -68,9 +74,12 @@ void Prepare(Set& s, layers::D3D d3d);
 const hs::HangPose* TiePose(const Set& s);
 
 void Run(Set& s, const hs::StrandSim& sim, const std::vector<hs::M34>& mats, float dt, const hs::Params& p,
-         const hs::FrameInput& in);
+         const hs::FrameInput& in, hs::split::SplitHair* split = nullptr);
 
-void Present(Set& s, layers::D3D d3d);
+void Present(Set& s, layers::D3D d3d, hs::split::SplitHair* split = nullptr);
+
+void Pace(Set& s, bool paced, double time, double want, bool cut, bool parallel);
+void Place(Set& s, double want);
 
 void SubmitMotion(Set& s, bool workerBusy);
 
@@ -89,6 +98,49 @@ float LengthNow(const Set& s);
 void ResetSim(Set& s);
 
 void ReportParts(const Set& s, std::vector<hsp::report::Shape>& out);
+
+struct FineFrame {
+    const hs::StrandSim* sim = nullptr;
+    float* dyn = nullptr;
+    float* was = nullptr;
+    float* copy = nullptr;
+    const hs::TangentOut* tan = nullptr;
+    const float* uv = nullptr;
+    const std::uint32_t* col = nullptr;
+    const std::vector<hs::M34>* mats = nullptr;
+    float dt = 0.0f, wet = 0.0f;
+    std::uint32_t most = 0;
+    bool parallel = true;
+    bool on = false;
+    const std::vector<std::uint8_t>* split = nullptr;
+    const std::vector<hs::V3>* centre = nullptr;
+};
+SetPtr TryAttachFine(AttachIn in, std::string& why, bool* final = nullptr);
+
+void PresentFine(Set& s, RE::Actor* actor, const FineFrame& f, layers::D3D d3d);
+
+bool MaintainFine(Set& s, RE::Actor* actor);
+std::uint32_t FineShown(const Set& s);
+
+bool FineSame(const Set& s, const float* dyn, const float* held, std::uint32_t points);
+
+SetPtr TryAttachStrips(AttachIn in, std::string& why, bool* final = nullptr);
+bool AddStrips(Set& s, AttachIn in, std::string& why, bool* final = nullptr);
+std::vector<std::shared_ptr<hs::split::Page>> Pages(const Set& s);
+hs::M34 StripBone(const Set& s);
+
+bool PrepareStrips(Set& s, RE::Actor* actor, float wet, layers::D3D d3d);
+bool StripsDead(const Set& s);
+void PresentStrips(Set& s, bool shown, layers::D3D d3d);
+void HideStrips(Set& s, RE::Actor* actor);
+
+std::uint32_t Serial(const Set& s);
+bool Settled(const Set& s);
+std::vector<hs::Hang*> Hangs(Set& s);
+bool AddedShown(const Set& s, std::size_t part);
+hs::M34 AddedBone(const Set& s, std::size_t part);
+hs::split::SplitHair::Look2 AddedLook(const Set& s, std::size_t part);
+void FineWhole(const Set& s, std::vector<std::uint8_t>& whole);
 
 void FlushDeferred();
 void SetSafePoint(bool safe);
