@@ -49,6 +49,7 @@ constexpr float kMinLength = 1.0f;
 constexpr float kFloat = 0.15f;
 
 constexpr float kMoveAir = 0.3f;
+constexpr float kGustTravel = 0.24f;
 constexpr float kAirResponse = 1.2f;
 constexpr float kFrontY = 2.0f;
 constexpr float kBackLean = 0.5f;
@@ -1017,6 +1018,9 @@ struct Hang::Impl {
         V3 air{}, side{}, tieSide{}, tipMean{};
         float fanStrength = 0.0f, looseAir = 0.0f, flutter = 0.0f;
         float wl = 0.0f, windK = 0.0f, turb = 0.0f, wetCalmer = 0.0f, wetSag = 0.0f;
+        float weatherShare = 0.0f, weatherGain = 1.0f;
+        V3 airDir{};
+        float pressure[kMaxNodes]{}, gustLag[kMaxNodes]{}, trail[4]{};
         float gustHz[4] = {0, 0, 0, 0}, gw[4] = {0, 0, 0, 0};
         float wick = 6.0f, wickTime = 8.0f;
         V3 kick{};
@@ -2524,9 +2528,9 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
     Cd[0] = V3{};
 
     const bool windOn = q.windK > 0.0f && q.wl > 1e-3f;
-    V3 windAcc{}, fanAcc{};
+    V3 windAcc{}, trailingAcc{}, fanAcc{};
     if (windOn) {
-        float w[4];
+        float w[4], late[4]{};
         for (int a = 0; a < 4; ++a) {
             const double cyc = double(C.waveF[a]) * q.gustHz[a] * time;
             const float at = 6.2831853f * float(cyc - std::floor(cyc)), its = std::sin(at + C.wavePh[a]);
@@ -2535,9 +2539,17 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
                 w[a] = its - 0.5f * strand + 0.5f * q.gw[a];
             } else
                 w[a] = 0.5f * its + 0.5f * q.gw[a];
+            if (q.weatherShare > 0.0f) {
+                const float behind = at - 6.2831853f * C.waveF[a] * q.gustHz[a] * kGustTravel;
+                late[a] = 0.5f * (std::sin(behind + C.wavePh[a]) + q.trail[a]);
+            }
         }
-        const float gust = 1.0f + q.turb * (0.6f * w[0] + 0.4f * w[1]);
-        windAcc = (q.air * gust + q.side * (q.turb * 0.6f * w[2] * q.wl) + V3{0.0f, 0.0f, q.turb * 0.3f * w[3] * q.wl}) * q.windK;
+        const auto gustForce = [&](const float* wave) {
+            const float gust = 1.0f + q.turb * (0.6f * wave[0] + 0.4f * wave[1]);
+            return (q.air * gust + q.side * (q.turb * 0.6f * wave[2] * q.wl) + V3{0.0f, 0.0f, q.turb * 0.3f * wave[3] * q.wl}) * q.windK;
+        };
+        windAcc = gustForce(w);
+        if (q.weatherShare > 0.0f) trailingAcc = gustForce(late) - windAcc;
         if (q.fanStrength > 0.0f) {
             const float off = dot(X[N-1] - q.tipMean, q.tieSide);
             const float share = C.fan - std::clamp(off * 0.103f, std::min(0.0f, C.fan), std::max(0.0f, C.fan));
@@ -2591,8 +2603,23 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
         if (deep > 0.0f) v *= 1.0f - deep * (1.0f - q.waterDamp);
         const float a = gK[k];
         V3 acc{0.0f, 0.0f, q.gravZ + (q.floatZ - q.gravZ) * deep};
-        if (deep < 1.0f && windOn)
-            acc += windAcc * ((1.0f - deep) * (0.6f + 0.4f * a) * (1.0f - q.wetCalmer * w) / (1.0f + 2.0f * q.wetSag * w));
+        if (deep < 1.0f && windOn) {
+            const float uniform = 0.6f + 0.4f * a;
+            if (q.weatherShare > 0.0f) {
+                const float dry = (1.0f - deep) * (1.0f - q.wetCalmer * w) / (1.0f + 2.0f * q.wetSag * w);
+
+                const V3 edge = xk - Xp[k - 1];
+                const float along = dot(edge, q.airDir);
+                const float area = 1.0f - 0.60f * clamp01(along * along / std::max(1e-5f, dot(edge, edge)));
+                const float load = q.weatherShare * dry * q.weatherGain * q.pressure[k] * area;
+                const V3 gust = windAcc + trailingAcc * q.gustLag[k];
+                const float drag = q.h * q.windK * load * 0.38f;
+                v -= (v - vb) * (drag / (1.0f + drag));
+                acc += windAcc * ((1.0f - q.weatherShare) * dry * uniform) + gust * (load / (1.0f + drag));
+            } else {
+                acc += windAcc * ((1.0f - deep) * uniform * (1.0f - q.wetCalmer * w) / (1.0f + 2.0f * q.wetSag * w));
+            }
+        }
         if (q.fanStrength > 0.0f)
             acc += fanAcc * (a * a * (1.0f - w) * (1.0f - deep));
 
@@ -5129,12 +5156,28 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
     q.side = wl > 1e-3f ? unitOr(cross(air, V3{0.0f, 0.0f, 1.0f}), V3{1.0f, 0.0f, 0.0f}) : V3{};
     q.windK = kAirResponse * std::max(p.wind, 0.0f);
     q.turb = std::clamp(sp.windTurbulence, 0.0f, 1.5f);
+
+    const float weather = finite(in.wind) ? len(in.wind) : 0.0f;
+    if (weather > 0.0f && wl > 1e-3f && q.windK > 0.0f) {
+        q.airDir = air * (1.0f / wl);
+        q.weatherShare = weather / (weather + kMoveAir * len(travelWind));
+        const float load = q.windK * wl / 470.0f;
+        q.weatherGain = 2.18f / std::sqrt(1.0f + load * load);
+        for (uint32_t k = 1; k < N; ++k) {
+            const float a = d.gK[k];
+
+            q.pressure[k] = 0.16f + 1.28f * smooth01(a / 0.28f) * smooth01((1.0f - a) / 0.66f);
+            q.gustLag[k] = smooth01(a);
+        }
+    }
     {
         constexpr float kMul[4] = {1.0f, 1.7f, 1.3f, 0.9f};
         for (int a = 0; a < 4; ++a) {
             q.gustHz[a] = std::max(sp.gustSpeed, 0.0f) * kMul[a];
             const double cyc = 0.8 * double(q.gustHz[a]) * d.time;
             q.gw[a] = std::sin(6.2831853f * float(cyc - std::floor(cyc)) + 1.3f * float(a));
+            if (q.weatherShare > 0.0f)
+                q.trail[a] = std::sin(6.2831853f * (float(cyc - std::floor(cyc)) - 0.8f * q.gustHz[a] * kGustTravel) + 1.3f * float(a));
         }
     }
     q.wetCalmer = clamp01(sp.wetCalmer);
@@ -5182,7 +5225,7 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
     q.shLeft = shLeft;
     q.helm = d.helm ? &d.helmF : nullptr;
     q.guard = p.faceGuard && invertAffine(pose.head, q.gIn);
-    q.guardAirX = q.guard && !q.helm && finite(in.wind) ? lin(q.gIn, in.wind).x : 0.0f;
+    q.guardAirX = q.guard && !q.helm && finite(in.wind) ? lin(q.gIn, in.wind).x * clamp01(p.wind) : 0.0f;
     q.gOut = pose.head;
     d.lift.active = false;
     if (capeNow && running && !q.helm)
@@ -5647,7 +5690,7 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
     d.evGuardAirX = q.guardAirX;
     d.evHeadIn = q.gIn;
     d.evWayOn = invertAffine(pose.head, d.evWayIn);
-    d.evAir = wl;
+    d.evAir = wl * clamp01(p.wind);
 
     if (!bundle || fresh || teleport || !(p.wind > 0.0f))
         d.fanRelease = 0.0f;
