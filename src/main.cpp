@@ -29,7 +29,7 @@
 #include <thread>
 
 namespace {
-constexpr const char* kVersion = "0.14.6";
+constexpr const char* kVersion = "0.14.7";
 
 using hsp::Cfg;
 
@@ -6254,7 +6254,7 @@ void hsp::report::SaveNow(const char* source) {
 }
 
 SKSEPluginInfo(
-    .Version = { 0, 14, 6, 0 },
+    .Version = { 0, 14, 7, 0 },
     .Name = "HairStrands",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,

@@ -172,6 +172,7 @@ bool LoadConfig(Config& cfg) {
     F("fWindResponse", p.windResponse, 0.0f, 20.25f);
     F("fWindTurbulence", p.windTurbulence, 0.0f, 1.0f);
     F("fGustSpeed", p.gustSpeed, 0.05f, 5.0f);
+    F("fWindOwnGusts", p.windOwn, 0.0f, 1.0f);
     F("fMessiness", p.messiness, 0.0f, 1.0f);
     F("fMessSpeed", p.messSpeed, 0.0f, 2.0f);
     F("fMessStillAir", p.messStillAir, 0.0f, 1.0f);
@@ -574,6 +575,8 @@ Sheet Write(const Config& c) {
     s.Put("fWindTurbulence", p.windTurbulence);
     s.Note("how fast gusts come and go (times per second)");
     s.Put("fGustSpeed", p.gustSpeed);
+    s.Note("how much each strand shakes on its own in wind (0 = neighbouring strands move together, 1 = each on its own)");
+    s.Put("fWindOwnGusts", p.windOwn);
     s.Note("wind from running, riding and flying, as a share of your speed. The menu shows 0.7 as 100%");
     s.Put("fMoveWind", p.moveWind);
     s.Note("wind indoors, as a share of a strong wind outside (0 = none)");

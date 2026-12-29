@@ -119,6 +119,9 @@ struct Params {
     float windTravel = 0.6f;
     float windDrag = 0.75f;
     float windCurl = 1.0f;
+    float windOwn = 0.2f;
+
+    [[nodiscard]] float windShake() const { return std::clamp((windOwn - 0.2f) / 0.8f, 0.0f, 1.0f); }
     float windTurbulence = 0.5f;
     float gustSpeed = 0.8f;
     float messiness = 0.25f;
@@ -653,7 +656,7 @@ public:
 
     bool wetRootFwd(size_t s, M3& fwd) const;
 
-    static constexpr float kOwnGust = 0.2f;
+    static constexpr float kShakeRate[4] = {1.0f, 1.9f, 1.3f, 0.9f};
     static constexpr float kGustRate[4] = {0.6f, 1.0f, 0.8f, 0.5f};
     V3 lastKick(uint32_t* serial = nullptr) const { if (serial) *serial = kickSerial_; return lastKick_; }
 

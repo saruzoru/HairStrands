@@ -2950,11 +2950,11 @@ void StrandSim::stepFrame(const std::vector<M34>& mats, float dt, const Params& 
         c.reach = windReach_ < 1.0005f ? 1.0f : windReach_;
 
         const float weather = std::clamp((finite(in.wind) ? len(in.wind) : 0.0f) / 60.0f, 0.0f, 1.0f);
-        c.damping *= 1.0f + 0.9f * weather * std::min(windScale, 1.0f);
+        c.damping *= 1.0f + 0.9f * weather * std::min(windScale, 1.0f) * (1.0f - p.windShake());
         c.bend = std::clamp(p.bend, 0.0f, 1.0f) * (p.windTravel > 0.0f ? 1.0f - 0.65f * weather * std::min(windScale, 1.0f) : 1.0f);
-        c.drag = std::clamp(p.windDrag, 0.0f, 2.0f) * c.windResp * weather;
+        c.drag = std::clamp(p.windDrag, 0.0f, 2.0f) * c.windResp * weather * (1.0f - 0.7f * p.windShake());
 
-        const float each = std::clamp(p.windTravel, 0.0f, 2.0f) / float(std::max<uint32_t>(layout_.points, 2) - 1);
+        const float each = std::clamp(p.windTravel, 0.0f, 2.0f) * (1.0f - 0.5f * p.windShake()) / float(std::max<uint32_t>(layout_.points, 2) - 1);
         c.airStep = each > 1e-4f ? std::exp(-h / each) : 0.0f;
         if (airF_.size() != S * layout_.points) airF_.assign(S * layout_.points, V3{});
     }
@@ -2982,6 +2982,7 @@ void StrandSim::stepFrame(const std::vector<M34>& mats, float dt, const Params& 
     const double msFrame = messClock_ + double(h) * n * messRate_;
     const float gsF = p.gustSpeed, msF = p.messSpeed;
     static constexpr float kFreqMul[7] = {kGustRate[0], kGustRate[1], kGustRate[2], kGustRate[3], 1.0f, 1.0f, 0.7f};
+    const float ownGust = std::clamp(p.windOwn, 0.0f, 0.2f), shake = p.windShake(), shakeAmp = std::pow(shake, 0.6f);
     float gustA[4], gustB[4];
     for (int w = 0; w < 4; ++w) {
         const double a = double(gsF * kFreqMul[w]) * tmFrame, b2 = a * 0.618034;
@@ -3115,7 +3116,11 @@ void StrandSim::stepFrame(const std::vector<M34>& mats, float dt, const Params& 
             if (w < 4) {
                 const V3& at = restC_[s * layout_.points + layout_.points - 1];
                 const float lag = at.x * 0.10f + at.y * 0.08f - at.z * 0.05f;
-                v = v * kOwnGust + (0.65f * std::sin(gustA[w] - lag) + 0.35f * std::sin(gustB[w] - 1.6f * lag)) * (1.0f - kOwnGust);
+                v = v * ownGust + (0.65f * std::sin(gustA[w] - lag) + 0.35f * std::sin(gustB[w] - 1.6f * lag)) * (1.0f - 0.2f);
+                if (shake > 0.0f) {
+                    const double quick = double(gsF * kShakeRate[w] * q.f[kNoiseK[w]]) * tmFrame;
+                    v = v * (1.0f - shake) + std::sin(6.2831853f * float(quick - std::floor(quick)) + q.ph[kNoiseK[w]]) * shakeAmp;
+                }
             }
             waveVals_[s * 7 + w] = v;
         }

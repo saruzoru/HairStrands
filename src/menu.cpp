@@ -713,6 +713,8 @@ struct Page {
             p.windResponse = wind * d.p.windResponse;
             c.hang.wind = wind * d.hang.wind;
         }
+        Slide("Strands shake on their own", p.windOwn, d.p.windOwn, Percent(1.0f, 0, 100),
+              "Lower: wind moves neighbouring strands together. Higher: each strand shakes by itself, and faster.");
         Slide("Wind from moving", p.moveWind, d.p.moveWind, Percent(d.p.moveWind, 0, 200), "Air from running, riding or flying. At 0% only weather and indoor wind remain.");
         Slide("Wind indoors", c.indoorBreeze, d.indoorBreeze, Percent(1.0f, 0, 100), "100% is a strong wind, as outside.");
 

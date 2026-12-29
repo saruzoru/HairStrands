@@ -141,7 +141,7 @@ void StrandSim::ownWaves(size_t s, double seconds, const Params& p, float* seven
 	for (size_t w = 0; w < 4; ++w) {
 		const double turns = double(a.freq[at + w]) * (1.0 / 65536.0) * gusts + double(a.phase[at + w]);
 		const double was = double(kGustRate[w] * noise_[s].f[w]) * gusts;
-		seven[w] = waveVals_[s * 7 + w] + kOwnGust * (std::sin(6.2831853f * float(turns - std::floor(turns))) -
+		seven[w] = waveVals_[s * 7 + w] + std::clamp(p.windOwn, 0.0f, 0.2f) * (1.0f - p.windShake()) * (std::sin(6.2831853f * float(turns - std::floor(turns))) -
 			std::sin(6.2831853f * float(was - std::floor(was)) + noise_[s].ph[w]));
 	}
 	for (size_t w = 4; w < 7; ++w) seven[w] = waveVals_[s * 7 + w];
