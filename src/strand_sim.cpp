@@ -2951,6 +2951,12 @@ void StrandSim::stepFrame(const std::vector<M34>& mats, float dt, const Params& 
 
         const float weather = std::clamp((finite(in.wind) ? len(in.wind) : 0.0f) / 60.0f, 0.0f, 1.0f);
         c.damping *= 1.0f + 0.9f * weather * std::min(windScale, 1.0f);
+        c.bend = std::clamp(p.bend, 0.0f, 1.0f) * (p.windTravel > 0.0f ? 1.0f - 0.65f * weather * std::min(windScale, 1.0f) : 1.0f);
+        c.drag = std::clamp(p.windDrag, 0.0f, 2.0f) * c.windResp * weather;
+
+        const float each = std::clamp(p.windTravel, 0.0f, 2.0f) / float(std::max<uint32_t>(layout_.points, 2) - 1);
+        c.airStep = each > 1e-4f ? std::exp(-h / each) : 0.0f;
+        if (airF_.size() != S * layout_.points) airF_.assign(S * layout_.points, V3{});
     }
     c.damp = std::exp(-c.damping * h);
     c.accBlend = p.accSmoothing > 1e-4f ? 1.0f - std::exp(-h / p.accSmoothing) : 1.0f;
@@ -4530,7 +4536,7 @@ void StrandSim::strandFrame(size_t s, const std::vector<M34>& mats, int n, float
         tNew[j] = tb;
         tFrom[j] = reset ? tNew[j] : t_[i] + feelRigid_;
 
-        R[j] = rBase_[i] * (1.0f + (c.reach - 1.0f) * (1.0f - loose)) * looseR * (1.0f - std::clamp(p.wetTighten, 0.0f, 1.0f) * c.look);
+        R[j] = rBase_[i] * (1.0f + (c.reach - 1.0f) * (1.0f - loose) * (c.reach > 1.0f ? std::pow(float(j) / float(P - 1), std::max(p.windCurl, 0.0f)) : 1.0f)) * looseR * (1.0f - std::clamp(p.wetTighten, 0.0f, 1.0f) * c.look);
     }
 
     const bool subm = tNew[P - 1].z < c.waterZ;
@@ -4724,6 +4730,10 @@ void StrandSim::strandFrame(size_t s, const std::vector<M34>& mats, int n, float
         const float across = turb * 0.6f * wave(2);
         const float up = turb * 0.3f * wave(3);
         const V3 windAcc = (air * gust + side * (across * wl) + V3{0, 0, up * wl}) * (c.windResp * (1.0f + loose));
+
+        V3* airAt = &airF_[b];
+        airAt[0] = windAcc;
+        for (size_t j = 1; j < P; ++j) airAt[j] = reset ? windAcc : airAt[j - 1] + (airAt[j] - airAt[j - 1]) * c.airStep;
         const V3 drift{wave(4), wave(5), 0.5f * wave(6)};
         const V3 leanOwn = z.lean * (1.0f - clump) + zw.lean * clump;
         const V3 leanDir = (leanOwn * (1.0f - coh) + zl.lean * coh) * 0.6f + drift * 0.4f;
@@ -4784,6 +4794,7 @@ void StrandSim::strandFrame(size_t s, const std::vector<M34>& mats, int n, float
             accF_[i] += ((t_[i] - tPrev_[i] * 2.0f + tPrev2_[i]) - accF_[i]) * accBlend;
             const V3 acc = accF_[i];
             V3 vel = (o_[i] - oPrev_[i]) * damp;
+            if (c.drag > 0.0f) vel *= 1.0f / (1.0f + c.drag * u * h);
             if (wetPt) {
                 const V3 tvel = t_[i] - tPrev_[i];
                 vel -= (vel + tvel) * waterDamp;
@@ -4815,7 +4826,7 @@ void StrandSim::strandFrame(size_t s, const std::vector<M34>& mats, int n, float
                 sk = sk * sk * (3.0f - 2.0f * sk);
                 sagScale = 1.0f - sk;
             }
-            const V3 force = wetPt ? c.floatAcc : (windAcc * u + c.gravAcc + ((subm || s >= layout_.cardStrands) ? V3{} : c.wetSag * sagScale));
+            const V3 force = wetPt ? c.floatAcc : (airAt[j] * u + c.gravAcc + ((subm || s >= layout_.cardStrands) ? V3{} : c.wetSag * sagScale));
             V3 oNew = o_[i] + vel - (o_[i] - rest) * kc - o_[i] * kl - acc * in + force * (h * h);
             if (kw > 0) oNew -= (o_[i] - wMean[j]) * kw;
             if (kL > 0) oNew -= (o_[i] - lMean[j]) * kL;
@@ -4846,9 +4857,9 @@ void StrandSim::strandFrame(size_t s, const std::vector<M34>& mats, int n, float
             prevX = x;
         }
 
-        if (p.bend > 0 && P >= 3) {
+        if (c.bend > 0 && P >= 3) {
             for (size_t j = 0; j < P; ++j) tmp[j] = o_[b + j];
-            const float bw = std::clamp(p.bend, 0.0f, 1.0f) * 0.5f;
+            const float bw = c.bend * 0.5f;
             for (size_t j = 1; j + 1 < P; ++j) o_[b + j] += (tmp[j - 1] + tmp[j + 1] - tmp[j] * 2.0f) * bw;
             o_[b + P - 1] += ((tmp[P - 2] * 2.0f - tmp[P - 3]) - tmp[P - 1]) * bw;
             V3 px = t_[b];

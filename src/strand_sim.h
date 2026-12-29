@@ -115,6 +115,10 @@ struct Params {
     float weight = 0.0f;
 
     float windResponse = 1.2f;
+
+    float windTravel = 0.6f;
+    float windDrag = 0.75f;
+    float windCurl = 1.0f;
     float windTurbulence = 0.5f;
     float gustSpeed = 0.8f;
     float messiness = 0.25f;
@@ -673,6 +677,8 @@ private:
         float supine = 0.0f;
         float tiltGravW = 0.0f;
         float turb = 0;
+        float airStep = 1, drag = 0;
+        float bend = 0;
         float reach = 1;
         float wet = 0;
         float look = 0;
@@ -802,6 +808,7 @@ private:
     float drawScale_ = 1.0f;
 
     std::vector<float> waveVals_;
+    std::vector<V3> airF_;
     std::vector<float> rBase_;
     float rMax_ = 0.0f;
     float rKey_[5] = {-1, -1, -1, -1, -1};
