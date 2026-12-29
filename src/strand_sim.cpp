@@ -2747,9 +2747,11 @@ void StrandSim::stepFrame(const std::vector<M34>& mats, float dt, const Params& 
     c.air = air;
     stats_.airSpeed = len(air);
 
+    const float windScale = std::max(p.windResponse, 0.0f) / Params::kMenuWind;
+
     {
         const float stillShare = std::clamp(p.messStillAir, 0.0f, 1.0f);
-        messRate_ = stillShare + (1.0f - stillShare) * std::clamp(stats_.airSpeed / 60.0f, 0.0f, 1.0f);
+        messRate_ = stillShare + (1.0f - stillShare) * std::clamp(stats_.airSpeed * windScale / 60.0f, 0.0f, 1.0f);
     }
 
     {
@@ -2967,7 +2969,7 @@ void StrandSim::stepFrame(const std::vector<M34>& mats, float dt, const Params& 
     static constexpr int kNoiseK[7] = {0, 1, 2, 3, 4, 5, 0};
 
     const float headSc = len(V3{mats[headBone_].m[0][0], mats[headBone_].m[1][0], mats[headBone_].m[2][0]});
-    if (arc_.span > 0) stepTieArc(mats[headBone_], air, in, clamped, reset);
+    if (arc_.span > 0) stepTieArc(mats[headBone_], air * windScale, in, clamped, reset);
     M34 headTarget = M34::zero();
     headTarget.addScaled(mats[headBone_], 1.0f);
     M3 headInv;

@@ -29,7 +29,7 @@
 #include <thread>
 
 namespace {
-constexpr const char* kVersion = "0.14.2";
+constexpr const char* kVersion = "0.14.3";
 
 using hsp::Cfg;
 
@@ -5430,8 +5430,9 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
         WaitWorkerIdle();
         const double real = std::chrono::duration<double>(now - g_lastStats).count();
         if (g_lastStats.time_since_epoch().count() != 0 && real > 0)
-            spdlog::info("world: game time / real time {:.2f}, air {:.0f}, wet {:.0f}%, colliders {} (gear {}, armour pad {:.1f}, planes {}), water {}, raining {} (rain {:.2f}, sky exposure {:.2f}), fire heat {:.2f}, timescale {:.0f}",
-                         g_dtSum / real, g_lastAir, g_world.wetness * 100.0f, g_world.colliders.size(), g_world.gear,
+            spdlog::info("world: game time / real time {:.2f}, air {:.0f}, weather {:.0f}, wind {:.0f}%, length wind {:.0f}%, moving {:.0f}%, wet {:.0f}%, colliders {} (gear {}, armour pad {:.1f}, planes {}), water {}, raining {} (rain {:.2f}, sky exposure {:.2f}), fire heat {:.2f}, timescale {:.0f}",
+                         g_dtSum / real, g_lastAir, g_windNow, 100.0f * Cfg().p.windResponse / hs::Params::kMenuWind,
+                         100.0f * Cfg().hang.wind, 100.0f * Cfg().p.moveWind / hs::Params::kMenuMoveWind, g_world.wetness * 100.0f, g_world.colliders.size(), g_world.gear,
                          g_world.armourPad, g_world.planes.size(),
                          g_world.waterZ > -1e29f ? std::format("{:.0f}", g_world.waterZ) : std::string("none"), g_world.raining,
                          g_world.rainIntensity, g_world.exposure, g_world.heat, g_world.timescale);
@@ -6253,7 +6254,7 @@ void hsp::report::SaveNow(const char* source) {
 }
 
 SKSEPluginInfo(
-    .Version = { 0, 14, 2, 0 },
+    .Version = { 0, 14, 3, 0 },
     .Name = "HairStrands",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,

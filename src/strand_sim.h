@@ -95,6 +95,8 @@ struct BodyFeel {
 };
 
 struct Params {
+    static constexpr float kMenuWind = 4.05f;
+    static constexpr float kMenuMoveWind = 0.7f;
     float freedomTip = 1.2f;
     float freedomGamma = 1.5f;
     float fillFreedomScale = 0.5f;

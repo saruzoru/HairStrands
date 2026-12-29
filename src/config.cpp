@@ -78,12 +78,12 @@ hs::Params DefaultMotion() {
     p.cardFollow = 0.0f;
     p.keepWaves = 0.3f;
     p.weight = 1.0f;
-    p.windResponse = 4.05f;
+    p.windResponse = hs::Params::kMenuWind;
     p.windTurbulence = 1.0f;
     p.gustSpeed = 0.88f;
     p.messiness = 0.71f;
     p.messSpeed = 0.75f;
-    p.moveWind = 0.7f;
+    p.moveWind = hs::Params::kMenuMoveWind;
     p.maxAirSpeed = 403.0f;
     p.clumping = 0.0f;
     p.lockClumping = 0.5f;

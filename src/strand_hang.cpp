@@ -4870,6 +4870,9 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
         }
     }
 
+    const float moveScale = std::max(sp.moveWind, 0.0f) / Params::kMenuMoveWind;
+    const float moveAir = kMoveAir * moveScale;
+
     const float falling = d.helm ? 0.0f : smooth01((-d.headVel.z - 50.0f) / 150.0f);
     V3 travelWind = d.headVel;
     if (d.helm && travelWind.z < 0.0f) travelWind.z *= 0.2f;
@@ -4878,7 +4881,8 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
         travelWind.x *= runFactor;
         travelWind.y *= runFactor;
     }
-    V3 air = (finite(in.wind) ? in.wind : V3{}) - travelWind * kMoveAir;
+    const V3 ambient = finite(in.wind) ? in.wind : V3{};
+    V3 air = p.wind > 0.0f ? ambient - travelWind * moveAir : V3{};
     float wl = len(air);
     if (wl > sp.maxAirSpeed && wl > 1e-4f) { air *= sp.maxAirSpeed / wl; wl = sp.maxAirSpeed; }
     uint32_t kser = 0;
@@ -5157,10 +5161,10 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
     q.windK = kAirResponse * std::max(p.wind, 0.0f);
     q.turb = std::clamp(sp.windTurbulence, 0.0f, 1.5f);
 
-    const float weather = finite(in.wind) ? len(in.wind) : 0.0f;
+    const float weather = len(ambient);
     if (weather > 0.0f && wl > 1e-3f && q.windK > 0.0f) {
         q.airDir = air * (1.0f / wl);
-        q.weatherShare = weather / (weather + kMoveAir * len(travelWind));
+        q.weatherShare = weather / (weather + moveAir * len(travelWind));
         const float load = q.windK * wl / 470.0f;
         q.weatherGain = 2.18f / std::sqrt(1.0f + load * load);
         for (uint32_t k = 1; k < N; ++k) {
@@ -5243,7 +5247,7 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
     const float downNow = -travelT.z / std::max(dtAll, 1.0e-4f);
     q.descent = running && !q.helm ? std::min(drop, std::max(0.0f, downNow + 75.0f)) : 0.0f;
     q.flow = smooth01((q.descent - 135.0f) / 235.0f) * std::clamp(q.lag * 2.0f, 0.0f, 1.0f) *
-             std::clamp(p.wind, 0.0f, 1.5f);
+             std::clamp(p.wind * moveScale, 0.0f, 1.5f);
     q.verticalShare = 1.0f - clamp01(p.inertia * (q.helm ? 1.18f : 1.63f)) * hitchK;
     q.shareTurn = 1.0f - clamp01(p.turnInertia) * hitchK * (bundle ? 0.25f : (q.helm ? 0.68f : 1.0f));
     if (bundle) {
@@ -5253,7 +5257,7 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
         const V3 right = unitOr(lin(pose.head, V3{1, 0, 0}), V3{1, 0, 0});
         q.tieSide = V3{right.x, right.y, 0};
         q.looseAir = smooth01((wl - 15.0f) / 80.0f) * clamp01(4.0f * q.turb) * clamp01(p.wind);
-        const float exposure = std::max(q.descent, finite(in.wind) ? len(in.wind) : 0.0f);
+        const float exposure = std::max(q.descent * moveScale, weather);
         q.flutter = q.looseAir * (0.55f + 0.45f * smooth01((exposure - 20.0f) / 75.0f));
         q.fanStrength = 144.0f * smooth01((wl - 10.0f) / 105.0f) * std::clamp(p.wind, 0.0f, 1.0f);
     }
