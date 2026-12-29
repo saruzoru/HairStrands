@@ -169,7 +169,7 @@ bool LoadConfig(Config& cfg) {
     F("fCardFollow", p.cardFollow, 0.0f, 1.0f);
     F("fKeepWaves", p.keepWaves, 0.0f, 1.0f);
     F("fWeight", p.weight, 0.0f, 2.0f);
-    F("fWindResponse", p.windResponse, 0.0f, 10.0f);
+    F("fWindResponse", p.windResponse, 0.0f, 20.25f);
     F("fWindTurbulence", p.windTurbulence, 0.0f, 1.0f);
     F("fGustSpeed", p.gustSpeed, 0.05f, 5.0f);
     F("fMessiness", p.messiness, 0.0f, 1.0f);

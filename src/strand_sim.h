@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -241,6 +242,12 @@ struct WriteGuard {
 
 struct HangPose;
 struct PartnerHair;
+
+inline float weatherShare(float windSpeed) {
+    const float w = std::isfinite(windSpeed) ? std::clamp(windSpeed, 0.0f, 2.0f) : 0.0f;
+    return w < 1.0f ? std::pow(w, 0.4f) : w;
+}
+
 struct FrameInput {
     V3 wind{};
     const std::vector<Capsule>* colliders = nullptr;
@@ -642,6 +649,8 @@ public:
 
     bool wetRootFwd(size_t s, M3& fwd) const;
 
+    static constexpr float kOwnGust = 0.2f;
+    static constexpr float kGustRate[4] = {0.6f, 1.0f, 0.8f, 0.5f};
     V3 lastKick(uint32_t* serial = nullptr) const { if (serial) *serial = kickSerial_; return lastKick_; }
 
 private:
@@ -664,6 +673,7 @@ private:
         float supine = 0.0f;
         float tiltGravW = 0.0f;
         float turb = 0;
+        float reach = 1;
         float wet = 0;
         float look = 0;
         float damp = 1, accBlend = 1, waterDamp = 0, wavesF = 0;
@@ -726,6 +736,7 @@ private:
     std::vector<uint8_t> bad_;
     std::vector<size_t> order_;
     V3 headCentre_{}, headCentrePrev_{};
+    float windReach_ = 1.0f;
     V3 headVel_{};
 
     BodyFeel feel_;

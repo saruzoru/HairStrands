@@ -2942,6 +2942,16 @@ void StrandSim::stepFrame(const std::vector<M34>& mats, float dt, const Params& 
         stats_.drawScale = drawScale_;
     }
     c.turb = std::clamp(p.windTurbulence, 0.0f, 1.0f);
+
+    {
+        const float blow = std::clamp(stats_.airSpeed / 60.0f, 0.0f, 1.0f);
+        const float want = helmetActive_ ? 1.0f : 1.0f + (0.9f * std::clamp(windScale - 1.0f, 0.0f, 1.0f) + 0.6f * std::clamp(windScale - 2.0f, 0.0f, 3.0f)) * blow * (2.0f - blow) * calm;
+        windReach_ = reset ? want : windReach_ + (want - windReach_) * (1.0f - std::exp(-clamped / 0.4f));
+        c.reach = windReach_ < 1.0005f ? 1.0f : windReach_;
+
+        const float weather = std::clamp((finite(in.wind) ? len(in.wind) : 0.0f) / 60.0f, 0.0f, 1.0f);
+        c.damping *= 1.0f + 0.9f * weather * std::min(windScale, 1.0f);
+    }
     c.damp = std::exp(-c.damping * h);
     c.accBlend = p.accSmoothing > 1e-4f ? 1.0f - std::exp(-h / p.accSmoothing) : 1.0f;
     c.waterDamp = 1.0f - std::exp(-std::max(p.waterDrag, 0.0f) * h);
@@ -2965,7 +2975,13 @@ void StrandSim::stepFrame(const std::vector<M34>& mats, float dt, const Params& 
     const double tmFrame = time_ + double(h) * n;
     const double msFrame = messClock_ + double(h) * n * messRate_;
     const float gsF = p.gustSpeed, msF = p.messSpeed;
-    static constexpr float kFreqMul[7] = {1.0f, 1.9f, 1.3f, 0.9f, 1.0f, 1.0f, 0.7f};
+    static constexpr float kFreqMul[7] = {kGustRate[0], kGustRate[1], kGustRate[2], kGustRate[3], 1.0f, 1.0f, 0.7f};
+    float gustA[4], gustB[4];
+    for (int w = 0; w < 4; ++w) {
+        const double a = double(gsF * kFreqMul[w]) * tmFrame, b2 = a * 0.618034;
+        gustA[w] = 6.2831853f * float(a - std::floor(a)) + 1.3f * float(w);
+        gustB[w] = 6.2831853f * float(b2 - std::floor(b2)) + 2.1f * float(w);
+    }
     static constexpr int kNoiseK[7] = {0, 1, 2, 3, 4, 5, 0};
 
     const float headSc = len(V3{mats[headBone_].m[0][0], mats[headBone_].m[1][0], mats[headBone_].m[2][0]});
@@ -3089,7 +3105,13 @@ void StrandSim::stepFrame(const std::vector<M34>& mats, float dt, const Params& 
         for (int w = 0; w < 7; ++w) {
             const double cyc = double((w < 4 ? gsF : msF) * kFreqMul[w] * q.f[kNoiseK[w]]) * (w < 4 ? tmFrame : msFrame);
             const float fr = float(cyc - std::floor(cyc));
-            waveVals_[s * 7 + w] = std::sin(6.2831853f * fr + q.ph[kNoiseK[w]]);
+            float v = std::sin(6.2831853f * fr + q.ph[kNoiseK[w]]);
+            if (w < 4) {
+                const V3& at = restC_[s * layout_.points + layout_.points - 1];
+                const float lag = at.x * 0.10f + at.y * 0.08f - at.z * 0.05f;
+                v = v * kOwnGust + (0.65f * std::sin(gustA[w] - lag) + 0.35f * std::sin(gustB[w] - 1.6f * lag)) * (1.0f - kOwnGust);
+            }
+            waveVals_[s * 7 + w] = v;
         }
     };
     const auto tBones = clk::now();
@@ -3103,7 +3125,7 @@ void StrandSim::stepFrame(const std::vector<M34>& mats, float dt, const Params& 
             lo = {std::min(lo.x, sLo_[s].x), std::min(lo.y, sLo_[s].y), std::min(lo.z, sLo_[s].z)};
             hi = {std::max(hi.x, sHi_[s].x), std::max(hi.y, sHi_[s].y), std::max(hi.z, sHi_[s].z)};
         }
-        const float pad = 4.0f + rMax_ + len(c.kick) * clamped;
+        const float pad = 4.0f + rMax_ * c.reach + len(c.kick) * clamped;
         lo -= V3{pad, pad, pad};
         hi += V3{pad, pad, pad};
         size_t k = 0;
@@ -4508,7 +4530,7 @@ void StrandSim::strandFrame(size_t s, const std::vector<M34>& mats, int n, float
         tNew[j] = tb;
         tFrom[j] = reset ? tNew[j] : t_[i] + feelRigid_;
 
-        R[j] = rBase_[i] * looseR * (1.0f - std::clamp(p.wetTighten, 0.0f, 1.0f) * c.look);
+        R[j] = rBase_[i] * (1.0f + (c.reach - 1.0f) * (1.0f - loose)) * looseR * (1.0f - std::clamp(p.wetTighten, 0.0f, 1.0f) * c.look);
     }
 
     const bool subm = tNew[P - 1].z < c.waterZ;

@@ -29,7 +29,7 @@
 #include <thread>
 
 namespace {
-constexpr const char* kVersion = "0.14.3";
+constexpr const char* kVersion = "0.14.5";
 
 using hsp::Cfg;
 
@@ -2930,7 +2930,7 @@ hs::V3 ReadWind(RE::PlayerCharacter* player) {
     auto* sky = RE::Sky::GetSingleton();
     const bool indoors = (cell && cell->IsInteriorCell()) || !sky || sky->mode.get() == RE::Sky::Mode::kInterior;
     if (indoors) return {0.0f, Cfg().indoorBreeze * kScale, 0.0f};
-    const float sp = std::isfinite(sky->windSpeed) ? std::clamp(sky->windSpeed, 0.0f, 2.0f) : 0.0f;
+    const float sp = hs::weatherShare(sky->windSpeed);
     const float a = std::isfinite(sky->windAngle) ? sky->windAngle : 0.0f;
     return {std::sin(a) * sp * kScale, std::cos(a) * sp * kScale, 0.0f};
 }
@@ -6254,7 +6254,7 @@ void hsp::report::SaveNow(const char* source) {
 }
 
 SKSEPluginInfo(
-    .Version = { 0, 14, 3, 0 },
+    .Version = { 0, 14, 5, 0 },
     .Name = "HairStrands",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,

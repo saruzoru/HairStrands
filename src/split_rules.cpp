@@ -11,7 +11,7 @@
 namespace hs::split {
 namespace {
 constexpr float kStubLength = 3.0f;
-constexpr float kWaveRate[4] = {1.0f, 1.9f, 1.3f, 0.9f};
+constexpr float kWaveRate[4] = {0.6f, 1.0f, 0.8f, 0.5f};
 constexpr float kRankBand = 0.02f;
 constexpr float kPlay = 1.12f;
 constexpr float kJump = 0.30f;

@@ -709,7 +709,7 @@ struct Page {
         Heading("Wind");
 
         if (float wind = p.windResponse / d.p.windResponse;
-            Slide("Wind strength", wind, 1.0f, Percent(1.0f, 0, 200), "All Hair Strands wind, including wind from moving. At 0% hair still swings with your head.")) {
+            Slide("Wind strength", wind, 1.0f, Percent(1.0f, 0, 500), "All Hair Strands wind, including wind from moving. At 0% hair still swings with your head. Above 200% it is a blow dryer.")) {
             p.windResponse = wind * d.p.windResponse;
             c.hang.wind = wind * d.hang.wind;
         }
