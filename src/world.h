@@ -42,6 +42,8 @@ void AppendExternalFace(RE::Actor* actor, BodyCache& cache, const Config& cfg, s
 void AppendPlayerExternalFace(RE::Actor* player, const Config& cfg, std::vector<hs::Capsule>& out);
 
 void GatherWorldPlanes(RE::Actor* actor, const Config& cfg, std::vector<hs::Plane>& out);
+
+void GatherSceneBed(RE::Actor* actor, std::vector<hs::Plane>& out);
 float ArmourFactor(RE::Actor* actor);
 
 }

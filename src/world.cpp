@@ -524,7 +524,153 @@ void GatherWorldPlanes(RE::Actor* actor, const Config& cfg, std::vector<hs::Plan
     out = pc.planes;
 }
 
+namespace {
+struct BedCache {
+    RE::FormID cell = 0, ref = 0;
+    hs::V3 head{};
+    std::shared_ptr<const hs::BedSurface> surface;
+    std::chrono::steady_clock::time_point expires{};
+};
+std::unordered_map<RE::FormID, BedCache> g_beds;
+
+bool CopyBedData(void* dst, const void* src, size_t size) noexcept {
+    __try {
+        std::memcpy(dst, src, size);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+std::shared_ptr<hs::BedSurface> ReadBed(RE::NiAVObject* root, hs::V3 head) {
+    auto bed = std::make_shared<hs::BedSurface>();
+    bed->centre = {std::round(head.x), std::round(head.y), head.z};
+    using Visit = RE::BSVisit::BSVisitControl;
+    size_t budget = 4 * 1024 * 1024, remaining = 50000;
+    std::vector<std::uint8_t> vertices;
+    std::vector<std::uint16_t> indices;
+    std::vector<hs::V3> points;
+    RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* geo) {
+        auto* t = geo ? geo->AsTriShape() : nullptr;
+        if (!t || t->GetAppCulled()) return Visit::kContinue;
+        for (auto* node = t->parent; node && node != root; node = node->parent)
+            if (node->GetAppCulled()) return Visit::kContinue;
+        const auto& gd = t->GetGeometryRuntimeData();
+        const auto* rd = gd.rendererData;
+        if (gd.skinInstance || !gd.shaderProperty || !rd || !rd->rawVertexData || !rd->rawIndexData) return Visit::kContinue;
+        const auto& td = t->GetTrishapeRuntimeData();
+        auto vd = rd->vertexDesc;
+        const size_t nv = td.vertexCount, nt = td.triangleCount;
+        using Vertex = RE::BSGraphics::Vertex;
+        if (!nt || nt > remaining || !nv || !vd.HasFlag(Vertex::VF_VERTEX) ||
+            vd.HasFlag(Vertex::VF_SKINNED) || vd.HasFlag(Vertex::VF_LANDDATA)) return Visit::kContinue;
+        std::uint64_t desc = 0;
+        std::memcpy(&desc, &vd, sizeof(desc));
+        size_t stride = (desc & 15u) * 4u;
+        REX::W32::D3D11_BUFFER_DESC buffer{};
+        if (rd->vertexBuffer) {
+            rd->vertexBuffer->GetDesc(&buffer);
+            if (!stride && buffer.byteWidth % nv == 0) stride = buffer.byteWidth / nv;
+            if (nv * stride > buffer.byteWidth) return Visit::kContinue;
+        }
+        if (rd->indexBuffer) {
+            rd->indexBuffer->GetDesc(&buffer);
+            if (nt * 6 > buffer.byteWidth) return Visit::kContinue;
+        }
+        const auto full = vd.GetSize();
+        const bool compact = stride + 8 == full && !vd.HasFlag(Vertex::VF_FULLPREC);
+        if ((!compact && stride != full) || stride < 8 || nv * stride + nt * 6 > budget) return Visit::kContinue;
+        remaining -= nt;
+        budget -= nv * stride + nt * 6;
+        vertices.resize(nv * stride);
+        indices.resize(nt * 3);
+        if (!CopyBedData(vertices.data(), rd->rawVertexData, vertices.size()) ||
+            !CopyBedData(indices.data(), rd->rawIndexData, nt * 6)) return Visit::kContinue;
+        points.resize(nv);
+        for (size_t i = 0; i < nv; ++i) {
+            hs::V3 v;
+            const auto* pos = vertices.data() + i * stride;
+            if (compact) {
+                std::uint16_t xyz[3];
+                std::memcpy(xyz, pos, sizeof(xyz));
+                auto half = [](std::uint16_t x) {
+                    const int e = (x >> 10) & 31;
+                    if (e == 31) return std::numeric_limits<float>::quiet_NaN();
+                    const int m = (x & 1023) + (e ? 1024 : 0);
+                    return std::ldexp(float(x & 0x8000 ? -m : m), (e ? e : 1) - 25);
+                };
+                v = {half(xyz[0]), half(xyz[1]), half(xyz[2])};
+            } else std::memcpy(&v, pos, sizeof(v));
+            if (!hs::finite(v) || hs::dot(v,v) > 4096.0f * 4096.0f) return Visit::kContinue;
+            points[i] = WorldPoint(t, v);
+        }
+        for (size_t i = 0; i < indices.size(); i += 3) {
+            const auto a = indices[i], b = indices[i+1], c = indices[i+2];
+            if (a < nv && b < nv && c < nv) bed->triangle(points[a], points[b], points[c]);
+        }
+        return Visit::kContinue;
+    });
+    return bed;
+}
+}
+
+void GatherSceneBed(RE::Actor* actor, std::vector<hs::Plane>& out) {
+    auto* cell = actor->GetParentCell();
+    auto* root = actor->Get3D(false);
+    auto* bone = root ? root->GetObjectByName(RE::BSFixedString(kSpheres[0].bone)) : nullptr;
+    if (!cell || !bone) return;
+    const hs::V3 head = WorldPoint(bone, kSpheres[0].local);
+    if (!hs::finite(head)) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (g_beds.size() > 32) std::erase_if(g_beds, [now](const auto& pair) { return pair.second.expires < now; });
+    auto& cache = g_beds[actor->GetFormID()];
+    const auto delta = head - cache.head;
+    const float reach = cache.surface ? 18.0f : 8.0f;
+    if (cache.cell != cell->GetFormID() || now >= cache.expires ||
+        delta.x * delta.x + delta.y * delta.y > reach * reach || std::fabs(delta.z) > 8.0f) {
+        const auto old = cache.ref;
+        cache = {};
+        cache.cell = cell->GetFormID();
+        cache.head = head;
+        std::vector<RE::NiPointer<RE::TESObjectREFR>> beds;
+        const RE::NiPoint3 at{head.x, head.y, head.z};
+        cell->ForEachReferenceInRange(at, 210.0f, [&](RE::TESObjectREFR* ref) {
+            const auto* base = ref ? ref->GetBaseObject() : nullptr;
+            const auto* furniture = base ? base->As<RE::TESFurniture>() : nullptr;
+            if (furniture && furniture->furnFlags.any(RE::TESFurniture::ActiveMarker::kCanSleep) &&
+                !ref->IsDisabled() && !ref->IsDeleted()) beds.emplace_back(ref);
+            return RE::BSContainer::ForEachResult::kContinue;
+        });
+        std::sort(beds.begin(), beds.end(), [&](const auto& a, const auto& b) {
+            return at.GetSquaredDistance(a->GetPosition()) < at.GetSquaredDistance(b->GetPosition());
+        });
+        float best = hs::BedSurface::missing;
+        for (size_t i = 0; i < std::min<size_t>(4, beds.size()); ++i) {
+            auto* mesh = beds[i]->Get3D();
+            if (!mesh || mesh->GetAppCulled()) continue;
+            const auto& bound = mesh->worldBound;
+            if (bound.radius > 0 && at.GetDistance(bound.center) > bound.radius + 30.0f) continue;
+            const auto surface = ReadBed(mesh, head);
+            const float height = surface->height(head);
+            if (height <= best || height < head.z - 27.0f || height > head.z - 1.0f) continue;
+            best = height;
+            cache.surface = surface;
+            cache.ref = beds[i]->GetFormID();
+        }
+        cache.expires = now + std::chrono::milliseconds(cache.surface ? 4000 : 800);
+        if (cache.ref && old != cache.ref)
+            spdlog::info("hair: actor {:08X}, bed {:08X}, surface {:.2f}, skull {:.2f}", actor->GetFormID(), cache.ref, best, head.z);
+    }
+    if (cache.surface) {
+        const float gap = head.z - cache.surface->height(head);
+        if (gap >= 0.0f && gap <= 27.0f)
+            out.push_back({cache.surface->centre, {0,0,1}, float(hs::BedSurface::half), cache.surface});
+    }
+}
+
 void ResetCaches() {
+    g_beds.clear();
+    g_planeCache.clear();
     g_playerBody = {};
     g_armourTimer = 0;
 }

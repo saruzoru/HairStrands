@@ -1183,6 +1183,7 @@ struct Hang::Impl {
     Col colsNow[kMaxCols];
     Col cols[kMaxCols];
     PartnerFrame evPartner;
+    std::shared_ptr<const BedSurface> evBed;
     M34 evHead{};
     M34 evWayIn{};
     bool evWayOn = false;
@@ -3013,6 +3014,15 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
             }
             if (q.planes)
                 for (const Plane& pl : *q.planes) {
+                    if (pl.bed) {
+                        const float depth = pl.bed->height(X[k]) + q.margin + C.clear - X[k].z;
+                        if (depth > 0.0f) {
+                            const float push = std::min(depth, 3.0f);
+                            X[k].z += push;
+                            if (push > pen[k]) { pen[k] = push; hitN[k] = {0,0,1}; }
+                        }
+                        continue;
+                    }
                     const V3 r = X[k] - pl.p;
                     const float dn = dot(r, pl.n);
                     const float need = q.margin + C.clear;
@@ -3835,6 +3845,7 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store, V3* curl) const {
             longest = std::max(longest, l);
             if (rest >= 0.25f) worst = std::max(worst, l / rest);
         }
+        if (evBed && !helm) evBed->drape(out, Q, 0.45f);
         if (count) {
             rSeg[r] = worst;
             rSegU[r] = longest;
@@ -5711,6 +5722,7 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
         }
     }
 
+    d.evBed = bedOf(in.planes);
     d.evHead = pose.head;
     d.evGuard = q.guard;
     d.evGuardAirX = q.guardAirX;

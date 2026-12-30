@@ -233,11 +233,29 @@ struct Capsule {
     uint32_t owner = 0;
 };
 
+struct BedSurface {
+    static constexpr int half = 56, side = 2 * half + 1;
+    static constexpr float missing = -1e30f;
+    V3 centre{};
+    float z[side * side];
+    BedSurface() { fill(missing); }
+    void fill(float height) { std::fill_n(z, side * side, height); }
+    void triangle(V3 a, V3 b, V3 c);
+    float height(V3 x) const;
+    bool drape(V3* points, size_t count, float clearance) const;
+};
+
 struct Plane {
     V3 p;
     V3 n;
     float radius = 35.0f;
+    std::shared_ptr<const BedSurface> bed;
 };
+
+inline std::shared_ptr<const BedSurface> bedOf(const std::vector<Plane>* planes) {
+    if (planes) for (const auto& pl : *planes) if (pl.bed) return pl.bed;
+    return {};
+}
 
 struct WriteGuard {
     const std::vector<M34>* mats = nullptr;
@@ -758,6 +776,8 @@ private:
     std::vector<uint32_t> wetCount_;
     std::vector<uint32_t> tgtClamp_;
     std::vector<Ctx::Col> cols_;
+    std::shared_ptr<const BedSurface> bed_;
+    void rawCentresWorld(uint32_t s, uint32_t j0, uint32_t j1, V3* out) const;
     std::vector<Plane> planes_;
 
     std::vector<float> handAllow_;

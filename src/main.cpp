@@ -29,7 +29,7 @@
 #include <thread>
 
 namespace {
-constexpr const char* kVersion = "0.14.7";
+constexpr const char* kVersion = "0.14.8";
 
 using hsp::Cfg;
 
@@ -4398,7 +4398,11 @@ void AppendNearCapsules(const std::vector<hs::Capsule>& src, const hs::V3& head,
 void GatherNearbyBodies(RE::PlayerCharacter* player) {
     const auto& c = Cfg();
     g_playerCols = g_world.colliders.size();
+    if (!c.collisionsOn || !c.npcCollisions) {
+        for (auto& s : g_npcs) { s->cols.clear(); s->planes.clear(); }
+    }
     if (!c.collisionsOn) return;
+    if (!g_fallbackRaceMenu && InOStimScene(player)) hsp::world::GatherSceneBed(player, g_world.planes);
 
     const auto pp = player->GetPosition();
     const RE::NiPoint3 pHeadNi = HeadPoint(player, nullptr);
@@ -4462,7 +4466,10 @@ void GatherNearbyBodies(RE::PlayerCharacter* player) {
     for (std::size_t i = 0; i < simNpcs.size(); ++i) {
         auto& sn = simNpcs[i];
         if (!own.empty()) AppendNearCapsules(own, sn.head, 65.0f, hs::kColExternal, sn.slot->cols);
-        if (((g_frame + i) & 1u) == 0) hsp::world::GatherWorldPlanes(sn.a, c, sn.slot->planes);
+        if (((g_frame + i) & 1u) == 0) {
+            hsp::world::GatherWorldPlanes(sn.a, c, sn.slot->planes);
+            if (!g_fallbackRaceMenu && InOStimScene(sn.a)) hsp::world::GatherSceneBed(sn.a, sn.slot->planes);
+        }
     }
 
     for (auto it = g_nearBodies.begin(); it != g_nearBodies.end();) {
@@ -6254,7 +6261,7 @@ void hsp::report::SaveNow(const char* source) {
 }
 
 SKSEPluginInfo(
-    .Version = { 0, 14, 7, 0 },
+    .Version = { 0, 14, 8, 0 },
     .Name = "HairStrands",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,

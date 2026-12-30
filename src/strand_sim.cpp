@@ -24,6 +24,78 @@
 #endif
 
 namespace hs {
+void BedSurface::triangle(V3 a, V3 b, V3 c) {
+    if (!finite(a) || !finite(b) || !finite(c)) return;
+    const V3 ab = b - a, ac = c - a;
+    const V3 n{ab.y * ac.z - ab.z * ac.y, ab.z * ac.x - ab.x * ac.z, ab.x * ac.y - ab.y * ac.x};
+    if (!(std::fabs(n.z) > 1e-5f && n.z * n.z >= 0.12f * dot(n, n))) return;
+    const float x0 = centre.x - half, y0 = centre.y - half;
+    const float lx = std::min({a.x, b.x, c.x}) - x0, hx = std::max({a.x, b.x, c.x}) - x0;
+    const float ly = std::min({a.y, b.y, c.y}) - y0, hy = std::max({a.y, b.y, c.y}) - y0;
+    if (hx < 0 || hy < 0 || lx > side - 1 || ly > side - 1) return;
+    const int endX = int(std::min(hx, float(side - 1))), endY = int(std::min(hy, float(side - 1)));
+    for (int j = int(std::ceil(std::max(0.0f, ly))); j <= endY; ++j) {
+        for (int i = int(std::ceil(std::max(0.0f, lx))); i <= endX; ++i) {
+            const float x = x0 + float(i) - a.x, y = y0 + float(j) - a.y;
+            const float u = (x * ac.y - y * ac.x) / n.z, v = (ab.x * y - ab.y * x) / n.z;
+            if (u < -1e-5f || v < -1e-5f || u + v > 1.00001f) continue;
+            const float h = a.z + ab.z * u + ac.z * v;
+            if (h >= centre.z - 36.0f && h <= centre.z - 1.0f)
+                z[j * side + i] = std::max(z[j * side + i], h);
+        }
+    }
+}
+
+float BedSurface::height(V3 x) const {
+    const float u = (x.x - centre.x) + half, v = (x.y - centre.y) + half;
+    if (!(u >= 0 && v >= 0 && u < side - 1 && v < side - 1)) return missing;
+    const int i = int(u), j = int(v);
+    const float* row = z + j * side + i;
+    const float a = u - i, b = v - j;
+    if (std::min({row[0], row[1], row[side], row[side + 1]}) == missing)
+        return row[(b >= 0.5f ? side : 0) + (a >= 0.5f ? 1 : 0)];
+    return (row[0] * (1 - a) + row[1] * a) * (1 - b) + (row[side] * (1 - a) + row[side + 1] * a) * b;
+}
+
+bool BedSurface::drape(V3* line, size_t count, float clearance) const {
+    if (!count) return false;
+    V3 prev = line[0];
+
+    const float start = height(prev) - 0.08f;
+    bool moved = prev.z < start;
+    if (moved) line[0].z = start;
+    for (size_t j = 1; j < count; ++j) {
+        const V3 src = line[j], anchor = line[j - 1], diff = src - prev;
+        prev = src;
+        const float floor = height(src) + clearance;
+        if (!moved && src.z >= floor) continue;
+        const float L = len(diff);
+        V3 p = src;
+        const V3 delta = src - anchor;
+        const float d = len(delta);
+        if (d > L && d > 1e-6f) p = anchor + delta * (L / d);
+        float need = height(p) + clearance;
+        if (p.z < need) {
+            V3 tangent{diff.x, diff.y, 0};
+            if (dot(tangent, tangent) < 1e-6f) tangent = {delta.x, delta.y, 0};
+            const float tl = len(tangent);
+            if (tl > 1e-6f) tangent *= 1.0f / tl;
+            else tangent = {};
+            for (int pass = 0; pass < 4; ++pass) {
+                const float dz = std::clamp(need - anchor.z, -L, L);
+                p = anchor + tangent * std::sqrt(std::max(0.0f, L * L - dz * dz));
+                p.z += dz;
+                const float h = height(p) + clearance;
+                if (p.z >= h - 0.01f || dz >= L) break;
+                need = h;
+            }
+            moved = true;
+        }
+        if (finite(p)) line[j] = p;
+    }
+    return moved;
+}
+
 bool invertLinear(const M34& a, M3& out) {
     const float a00 = a.m[0][0], a01 = a.m[0][1], a02 = a.m[0][2];
     const float a10 = a.m[1][0], a11 = a.m[1][1], a12 = a.m[1][2];
@@ -645,6 +717,7 @@ bool StrandSim::init(const Layout& layout, const std::vector<V3>& restVerts, con
     messRate_ = 1.0f;
     t_.assign(N, {}); tPrev_.assign(N, {}); tPrev2_.assign(N, {});
     accF_.assign(N, {});
+    bed_.reset();
     lastMats_.clear(); pendingDt_ = 0; staleRun_ = 0;
     o_.assign(N, {}); oPrev_.assign(N, {});
     bendOn_.clear(); bendW_.clear(); slide_.clear(); slideTo_.clear(); slideOn_.clear();
@@ -2811,8 +2884,10 @@ void StrandSim::stepFrame(const std::vector<M34>& mats, float dt, const Params& 
         for (const Ctx::Col& col : cols_)
             if (!(col.cap.flags & (kColOwnHead | kColHand | kColExternal))) bodyNow_.push_back(col.cap);
     planes_.clear();
+    bed_ = bedOf(in.planes);
     if (in.planes) {
         for (const Plane& pl : *in.planes) {
+            if (pl.bed) continue;
             if (!finite(pl.p) || !finite(pl.n) || !(pl.radius > 0.0f)) continue;
             const float nl = len(pl.n);
             if (nl < 1e-4f) continue;
@@ -6303,6 +6378,7 @@ void StrandSim::write(float* dyn, const WriteGuard* guard, const TangentOut* tan
     };
 
     const auto& drawMats = shellMats ? *shellMats : lastMats_;
+    const auto bed = guard ? bedOf(guard->planes) : bed_;
     bool sdfWriteOn = nW > 0 && sdf_ && sdfLastN_ > 0 && skinToSdfOk_ && drawMats.size() > headBone_;
     SdfFrame sdfWriteFrame{};
     if (sdfWriteOn) {
@@ -6702,6 +6778,19 @@ void StrandSim::write(float* dyn, const WriteGuard* guard, const TangentOut* tan
                           if (finite(dc)) cen[j] += dc;
                       }
                   }
+              }
+          }
+      }
+      if (bed && !helmetActive_ && P <= kMaxP && drawMats.size() > headBone_) {
+          V3 line[kMaxP], original[kMaxP];
+          for (size_t j = 0; j < P; ++j)
+              original[j] = line[j] = posed(skin_[s * P + j]).point(cen[j]);
+          if (bed->drape(line, P, 0.45f)) {
+              for (size_t j = 0; j < P; ++j) {
+                  const V3 move = line[j] - original[j];
+                  if (dot(move, move) < 1e-10f) continue;
+                  M3 inv;
+                  if (invertLinear(posed(skin_[s * P + j]), inv)) cen[j] += inv.mul(move);
               }
           }
       }
@@ -7509,6 +7598,16 @@ bool StrandSim::wetRootFwd(size_t s, M3& fwd) const {
 }
 
 void StrandSim::drawnCentresWorld(uint32_t s, uint32_t j0, uint32_t j1, V3* out) const {
+    const uint32_t hi = std::max(j0, j1);
+    if (!bed_ || helmetActive_ || !out || s >= layout_.strands || hi >= layout_.points || hi >= 64)
+        return rawCentresWorld(s, j0, j1, out);
+    V3 line[64];
+    rawCentresWorld(s, 0, hi, line);
+    bed_->drape(line, hi + 1, 0.45f);
+    for (uint32_t i = 0; i <= hi - std::min(j0, j1); ++i) out[i] = line[j0 < j1 ? j0+i : j0-i];
+}
+
+void StrandSim::rawCentresWorld(uint32_t s, uint32_t j0, uint32_t j1, V3* out) const {
     const size_t P = layout_.points, S = layout_.strands;
     if (!out) return;
     const bool rev = j0 > j1;
