@@ -459,6 +459,24 @@ bool HasOwn(RE::FormID actor) {
     return it != g_values.end() && std::isfinite(it->second[0]);
 }
 
+void AddNpc(RE::FormID actor) {
+    if (!actor || actor == kPlayer) return;
+    std::unique_lock lk(g_lock);
+    if (!g_values.try_emplace(actor, Values{0.5f, 0.0f, 0.0f, 0.0f, 0.0f}).second) return;
+    g_others.fetch_add(1, std::memory_order_release);
+    g_epoch.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::vector<RE::FormID> NpcIDs() {
+    std::vector<RE::FormID> ids;
+    if (!g_others.load(std::memory_order_acquire)) return ids;
+    std::shared_lock lk(g_lock);
+    ids.reserve(g_values.size());
+    for (const auto& [id, v] : g_values)
+        if (id && id != kPlayer && std::isfinite(v[0])) ids.push_back(id);
+    return ids;
+}
+
 void Clear(RE::FormID actor) {
     {
         std::unique_lock lk(g_lock);

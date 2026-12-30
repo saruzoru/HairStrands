@@ -2,8 +2,13 @@
 
 SKSE plugin for Skyrim SE/AE (Skyrim VR built in, never run). Moves hair made of single strands: wind, running, hits,
 contact with the head, body, headgear, armour and capes, rain and water. Close to the camera it draws two more
-layers of strands. Loose hair of the player can grow longer. Settings in `SKSE/Plugins/HairStrands.ini` or, with SKSE
+layers of strands. Loose hair can grow longer on the player and selected NPCs. Settings in `SKSE/Plugins/HairStrands.ini` or, with SKSE
 Menu Framework, in game (F1).
+
+**NPC hair length (experimental)** starts with an empty list. Open Hair Strands in F1 and add a nearby NPC.
+Set length, uneven ends, thin ends, curl and grease for that NPC. Save the game to keep the list.
+Up to 16 selected NPCs use separate slots. Visible NPCs keep priority outside the usual count and distance limits.
+Use the matching Core package for the four NPC extension templates.
 
 The plugin moves hair whose mesh carries its strand tag. Those meshes are part of the mod's download and are not in
 this repository.
@@ -45,7 +50,8 @@ SKSE/Plugins/HairStrands.ini        (from HairStrands.ini)
 - `src/cape_link.*`: contact with capes moved by Dynamic Cloaks.
 - `src/world.*`, `src/wet_rules.h`: wind, rain, water, wetness.
 - `src/render.*`, `src/hair_mv.*`, `src/tan_gpu.*`: motion vectors, wet film, highlights.
-- `src/npc_hair_override.*`: hair lists for single NPCs.
+- `src/npc_hair_override.*`: hairstyle overrides.
+- `src/npc_length.h`: priority for saved NPCs.
 - `src/menu.*`, `src/length_ui.*`, `src/config.*`: settings, RaceMenu sliders.
 - `src/hair_report.*`: the hair report for bug reports.
 

@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace hsp::length {
 enum class Kind : std::uint32_t { kLength = 0, kVariation = 1, kTaper = 2, kCurl = 3, kGrease = 4 };
@@ -22,6 +23,8 @@ float OwnOr(RE::FormID actor, Kind k, float fallback);
 void Set(RE::FormID actor, float v);
 void Set(RE::FormID actor, Kind k, float v);
 bool HasOwn(RE::FormID actor);
+void AddNpc(RE::FormID actor);
+std::vector<RE::FormID> NpcIDs();
 void Clear(RE::FormID actor);
 std::uint32_t Epoch();
 

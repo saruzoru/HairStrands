@@ -3,6 +3,7 @@
 
 #include "pch.h"
 #include "ext_game.h"
+#include "npc_length.h"
 #include "braid_drape.h"
 #include "hair_report.h"
 #include "config.h"
@@ -158,7 +159,6 @@ struct Slot {
     RE::BSDynamicTriShape* proto = nullptr;
     std::string name;
     Part* user = nullptr;
-    bool userPlayer = false;
     std::shared_ptr<SlotBuf> buf;
 };
 
@@ -171,18 +171,21 @@ struct Pool {
     double loadMs = 0;
 };
 
+constexpr int kFirstNpcPool = 3;
 Pool& ThePool(int which = 0) {
-    static auto* p = new Pool[3];
+    static auto* p = new Pool[kFirstNpcPool + npc_length::kBanks];
     return p[which];
 }
 
 bool LoadPool(std::string& why, int which = 0) {
     Pool& pl = ThePool(which);
-    const char* file = which == 2 ? kSplitTemplate : which ? kFineTemplate : kTemplate;
     if (pl.tried) {
         if (pl.slots.empty()) why = pl.why;
         return !pl.slots.empty();
     }
+    const bool npc = which >= kFirstNpcPool;
+    const std::string file = npc ? std::format("HairStrands\\hairext_npc{}.nif", which - kFirstNpcPool + 1)
+                                 : which == 2 ? kSplitTemplate : which ? kFineTemplate : kTemplate;
     pl.tried = true;
     auto bad = [&](std::string w) {
         pl.why = std::move(w);
@@ -208,11 +211,13 @@ bool LoadPool(std::string& why, int which = 0) {
         break;
     }
     if (!tagOk) {
-        points = which ? 24 : 16;
-        strands = which ? 1365 : 640;
+        points = which && !npc ? 24 : 16;
+        strands = which && !npc ? 1365 : 640;
         slots = which == 1 ? 2 : 4;
         spdlog::info("hair length: '{}' has no readable {} data on its root: taking {} slots of {} x {} points", file, kTagName, slots, strands, points);
     }
+    if (npc && (slots != npc_length::kSlotsPerBank || strands != 640 || points != 16))
+        return bad(std::format("unexpected NPC length template layout in '{}'", file));
     const std::uint32_t verts = strands * points * 2;
     std::vector<RE::BSDynamicTriShape*> shapes;
     CollectDyn(root.get(), 0, shapes);
@@ -230,6 +235,14 @@ bool LoadPool(std::string& why, int which = 0) {
         auto* skin = sh->GetGeometryRuntimeData().skinInstance.get();
         if (!skin || !skin->skinData || !skin->skinPartition || skin->skinData->GetBoneCount() != 1)
             return bad(std::format("{} is not skinned to exactly one bone", want));
+        if (npc || which == 0) {
+            for (int other = 0; other < kFirstNpcPool + npc_length::kBanks; ++other) {
+                if (other == which) continue;
+                for (const auto& slot : ThePool(other).slots)
+                    if (slot.proto->GetGeometryRuntimeData().skinInstance->skinPartition.get() == skin->skinPartition.get())
+                        return bad(std::format("shared hair partition in '{}'", file));
+            }
+        }
         for (std::uint32_t j = 0; j < k; ++j)
             if (pl.slots[j].proto && pl.slots[j].proto->GetGeometryRuntimeData().skinInstance &&
                 pl.slots[j].proto->GetGeometryRuntimeData().skinInstance->skinPartition.get() == skin->skinPartition.get())
@@ -273,7 +286,6 @@ struct Part {
     RE::FormID actorID = 0;
     bool player = false;
     int slot = -1;
-    bool evicted = false;
     bool dead = false;
     RE::NiPointer<RE::NiNode> cloneRoot;
     RE::NiPointer<RE::BSDynamicTriShape> shape;
@@ -417,17 +429,6 @@ void ReleaseSlot(Part& s) {
     s.uvFresh = s.fullPending = s.uvUp = false;
 }
 
-void Evict(Part& o) {
-    SetCulled(o, true);
-    if (o.mvKey) { hsp::render::RemoveHairMesh(o.mvKey); o.mvKey = 0; }
-    const int was = o.slot;
-    ReleaseSlot(o);
-    o.evicted = true;
-    o.wantNow = false;
-    o.readyToShow = false;
-    spdlog::info("hair length: '{}' ({:08X}) gives slot {} to the player", o.name, o.actorID, was);
-}
-
 struct WarmExt {
     std::string model;
     std::chrono::steady_clock::time_point savedAt{};
@@ -448,7 +449,7 @@ void PurgeWarmCache() {
     }
 }
 
-int TakeSlot(Part* s, bool player, RE::FormID preferActor = 0, const std::string& preferModel = {}, std::uint32_t preferPart = ~0u) {
+int TakeSlot(Part* s, RE::FormID preferActor, const std::string& preferModel, std::uint32_t preferPart) {
     Pool& pl = ThePool(s->pool);
     if (preferActor && !preferModel.empty()) {
         for (std::size_t i = 0; i < pl.slots.size(); ++i) {
@@ -456,7 +457,6 @@ int TakeSlot(Part* s, bool player, RE::FormID preferActor = 0, const std::string
             if (!sl.user && sl.buf && sl.buf->uvValid && sl.buf->uvActor == preferActor &&
                 sl.buf->uvModel == preferModel && sl.buf->uvPart == preferPart) {
                 sl.user = s;
-                sl.userPlayer = player;
                 return int(i);
             }
         }
@@ -464,15 +464,6 @@ int TakeSlot(Part* s, bool player, RE::FormID preferActor = 0, const std::string
     for (std::size_t i = 0; i < pl.slots.size(); ++i)
         if (!pl.slots[i].user) {
             pl.slots[i].user = s;
-            pl.slots[i].userPlayer = player;
-            return int(i);
-        }
-    if (!player) return -1;
-    for (std::size_t i = 0; i < pl.slots.size(); ++i)
-        if (pl.slots[i].user && !pl.slots[i].userPlayer) {
-            Evict(*pl.slots[i].user);
-            pl.slots[i].user = s;
-            pl.slots[i].userPlayer = true;
             return int(i);
         }
     return -1;
@@ -825,11 +816,25 @@ void FinishDetach(Part& s) {
 static std::unique_ptr<Part> AttachPart(Set& grp, const AttachIn& in, std::uint32_t partIdx, std::string& why, bool* final) {
     if (final) *final = false;
     if (!in.actor || !in.layer0 || !in.headNode || !in.layer0->parent || !in.sim) { why = "no hair shape, head bone, face node or solver"; return nullptr; }
-    if (!LoadPool(why, in.page ? 2 : in.fine ? 1 : 0)) { if (final) *final = true; return nullptr; }
-    Pool& pl = ThePool(in.page ? 2 : in.fine ? 1 : 0);
+    int pool = in.page ? 2 : in.fine ? 1 : 0;
+    if (!pool && !in.player) {
+        for (pool = kFirstNpcPool; pool < kFirstNpcPool + npc_length::kBanks; ++pool) {
+            if (!LoadPool(why, pool)) continue;
+            const auto& slots = ThePool(pool).slots;
+            if (std::any_of(slots.begin(), slots.end(), [](const auto& slot) { return !slot.user; })) break;
+        }
+        if (pool == kFirstNpcPool + npc_length::kBanks) {
+            if (why.empty()) why = "no free NPC length slot";
+            return nullptr;
+        }
+    } else if (!LoadPool(why, pool)) {
+        if (final) *final = true;
+        return nullptr;
+    }
+    Pool& pl = ThePool(pool);
     std::unique_ptr<Part> set(new Part());
     set->fine = in.fine;
-    set->pool = in.page ? 2 : in.fine ? 1 : 0;
+    set->pool = pool;
     set->group = &grp;
     set->part = partIdx;
     set->name = in.name;
@@ -946,7 +951,7 @@ static std::unique_ptr<Part> AttachPart(Set& grp, const AttachIn& in, std::uint3
     const double initMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
     auto* parent = AttachParentFor(in);
     if (!parent) { why = "no node to attach to"; return nullptr; }
-    set->slot = TakeSlot(set.get(), in.player, set->actorID, set->model, partIdx);
+    set->slot = TakeSlot(set.get(), set->actorID, set->model, partIdx);
     if (set->slot < 0) { why = std::format("all {} slots of the template are in use", pl.slots.size()); return nullptr; }
     Slot& slot = pl.slots[set->slot];
     auto refuse = [&](std::string w) {
@@ -1130,7 +1135,7 @@ static std::unique_ptr<Part> AttachPart(Set& grp, const AttachIn& in, std::uint3
 }
 
 static bool PartAlive(const Part& s) {
-    if (s.evicted || !s.layer0 || !s.layer0Parent || s.layer0->parent != s.layer0Parent.get() || !s.headBone || !s.skinBone) return false;
+    if (!s.layer0 || !s.layer0Parent || s.layer0->parent != s.layer0Parent.get() || !s.headBone || !s.skinBone) return false;
     if (s.skinBoneIdx != s.headIdx) {
         auto* s0 = s.layer0->GetGeometryRuntimeData().skinInstance.get();
         if (!s0 || !s0->skinData || !s0->bones || s.skinBoneIdx >= s0->skinData->GetBoneCount() || s0->bones[s.skinBoneIdx] != s.skinBone.get())
@@ -1449,10 +1454,10 @@ bool MaintainShell(Set& g, RE::Actor* actor, bool safe) {
     const auto& c = Cfg();
     bool usable = false, shown = false;
     for (const auto& pp : g.parts) {
-        usable = usable || (pp->hangOk && !pp->dead && pp->slot >= 0 && !pp->evicted);
+        usable = usable || (pp->hangOk && !pp->dead && pp->slot >= 0);
         shown = shown || pp->wantNow;
     }
-    const bool on = c.enabled && c.collisionsOn && c.bodyShell && actor && usable;
+    const bool on = c.enabled && c.collisionsOn && (g.player || c.npcCollisions) && c.bodyShell && actor && usable;
     return hsp::shell::Maintain(g.shellAct, actor, on, safe, shown, g.name);
 }
 

@@ -3,6 +3,9 @@
 
 #pragma once
 #include "config.h"
+#include "RE/B/BSCoreTypes.h"
+
+#include <vector>
 
 namespace hsp::menu {
 void Register(const Config& initial);
@@ -11,6 +14,15 @@ struct Pending {
     Config cfg;
 };
 bool Consume(Pending& out);
+
+struct NpcChoice {
+    RE::FormID id = 0;
+    std::string name;
+    float distance = 0;
+    bool nearby = false;
+};
+bool WantsNpcChoices();
+void PublishNpcChoices(std::vector<NpcChoice> choices);
 
 struct LiveStats {
     int hairs = 0;

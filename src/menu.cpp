@@ -335,6 +335,10 @@ bool g_failed = false;
 Clock::time_point g_saveAt{};
 std::string g_answer;
 LiveStats g_stats;
+std::vector<NpcChoice> g_npcChoices;
+std::unordered_map<RE::FormID, std::string> g_npcLabels;
+RE::FormID g_editNpc = 0;
+std::atomic<std::int64_t> g_npcPageMs{0};
 
 std::atomic<std::int64_t> g_seenMs{0};
 std::atomic<bool> g_frozen{false};
@@ -548,10 +552,11 @@ struct Page {
     [[nodiscard]] bool Longer() const { return c.hairLength && length::For(kPlayer) > 0.0f; }
     static bool HasRaceMenu() { return g_raceMenu || length::RaceMenuSliderSeen(); }
 
-    void Character(const char* label, length::Kind kind, float def, const char* tip) {
+    void Character(const char* label, length::Kind kind, float def, const char* tip, RE::FormID actor = kPlayer) {
         const bool before = changed;
-        float v = length::For(kPlayer, kind);
-        if (Slide(label, v, def, Percent(1.0f, 0, 100), tip)) length::Set(kPlayer, kind, v);
+        float v = actor == kPlayer ? length::For(kPlayer, kind) : length::OwnOr(actor, kind, 0.0f);
+        const std::string row = actor == kPlayer ? std::string(label) : std::format("{}##{:08X}", label, actor);
+        if (Slide(row.c_str(), v, def, Percent(1.0f, 0, 100), tip)) length::Set(actor, kind, v);
         changed = before;
     }
 
@@ -627,7 +632,7 @@ struct Page {
         Space();
         if (g.line) g.line();
         Space();
-        if (Button("Back to defaults", "Sets every page of this menu back to the defaults. The five sliders of your character stay.")) {
+        if (Button("Back to defaults", "Resets menu settings. Your character's sliders and the NPC hair list stay.")) {
             Config all = Shipped();
             all.boneMobility = c.boneMobility;
             all.boneBend = c.boneBend;
@@ -844,6 +849,7 @@ struct Page {
         Quiet("Low, Normal and High on the page Hair set these together. If the game runs slowly, lower the number of NPCs first.");
 
         Heading("NPCs");
+        Quiet("Use NPC hair length to give individual NPCs longer hair.");
         Check("Serana's Dawnguard braids", c.seranaHair, d.seranaHair,
               "Keep her current face and give her the original braids. Works with NPC strands off. Turn off to keep her usual hair.");
         constexpr const char* kNpcs = "Strand hair on NPCs";
@@ -881,6 +887,70 @@ struct Page {
                 c.hairLengthSlots = hit + 1;
         }
         if (!Longer()) Quiet("Added length: set Length above 0% on the page Hair.");
+    }
+
+    static std::string NpcLabel(RE::FormID id) {
+        if (const auto it = g_npcLabels.find(id); it != g_npcLabels.end()) return it->second;
+        return std::format("NPC {:08X}", id);
+    }
+
+    void NpcLength() {
+        g_npcPageMs.store(NowMs(), std::memory_order_relaxed);
+        Heading("NPC hair length (experimental)");
+        if (State() == Game::kNoSave) {
+            Quiet("Load a save first.");
+            return;
+        }
+        if (!c.enabled) Text(kOff, kWarn);
+        else if (!c.hairLength) Text("Added length is off. Turn it on under Hair.", kWarn);
+        if (g_editNpc && g_editNpc != kPlayer && length::HasOwn(g_editNpc)) {
+            const auto id = g_editNpc;
+            Text(NpcLabel(id), kGold);
+            Space();
+            Character("Length", length::Kind::kLength, 0.5f, "Only loose strands grow.", id);
+            {
+                const Only ends(length::OwnOr(id, length::Kind::kLength, 0.0f) > 0.0f, "Set Length above 0% first.");
+                Character("Uneven ends", length::Kind::kVariation, 0.0f, "Added strands end at different heights.", id);
+                Character("Thin ends", length::Kind::kTaper, 0.0f, "Added strands get thinner towards their ends.", id);
+            }
+            Character("Curl", length::Kind::kCurl, 0.0f, "Strongest at the tips.", id);
+            Character("Grease", length::Kind::kGrease, 0.0f, "Darker, shinier hair that sticks together and lies flat.", id);
+            Space();
+            Quiet("Save your game to keep these settings.");
+            if (Button("Back to list", "")) g_editNpc = 0;
+            SameLine();
+            if (Button("Remove NPC", "Clears all five sliders for this NPC.")) {
+                length::Clear(id);
+                g_editNpc = 0;
+            }
+            return;
+        }
+        g_editNpc = 0;
+        Quiet("Save your game to keep this list. Only loose strands grow.");
+        Quiet("Up to 16 saved NPCs can have longer hair at once. Those in view come first. The usual NPC count and distance limits do not apply.");
+        Heading("Saved NPCs");
+        auto saved = length::NpcIDs();
+        std::erase_if(saved, [](RE::FormID id) { return !id || id == kPlayer; });
+        std::sort(saved.begin(), saved.end());
+        if (saved.empty()) Quiet("No NPCs added.");
+        for (const auto id : saved) {
+            if (Button(std::format("Edit##{:08X}", id).c_str(), "Change the sliders or remove this NPC.")) g_editNpc = id;
+            SameLine();
+            Text(std::format("{}  {:.0f}%", NpcLabel(id), 100.0f * length::OwnOr(id, length::Kind::kLength, 0.0f)));
+        }
+        Heading("Nearby NPCs");
+        bool any = false;
+        for (const auto& npc : g_npcChoices) {
+            if (!npc.nearby || !npc.id || npc.id == kPlayer || std::binary_search(saved.begin(), saved.end(), npc.id)) continue;
+            any = true;
+            if (Button(std::format("Add##{:08X}", npc.id).c_str(), "Starts at 50% length.")) {
+                length::AddNpc(npc.id);
+                g_editNpc = npc.id;
+            }
+            SameLine();
+            Text(std::format("{}  {:.1f} m", NpcLabel(npc.id), npc.distance / 70.0f));
+        }
+        if (!any) Quiet(State() == Game::kPaused ? "Resume the game to update nearby NPCs." : "No other NPCs with strand hair nearby.");
     }
 
     void Help() {
@@ -958,6 +1028,10 @@ void OnWindow(int what) {
     {
         std::lock_guard lock(g_lock);
         g_answer.clear();
+        g_editNpc = 0;
+        g_npcChoices.clear();
+        g_npcLabels.clear();
+        g_npcPageMs.store(0, std::memory_order_relaxed);
     }
     Save();
 }
@@ -1052,10 +1126,29 @@ void Register(const Config& initial) {
     add("Hair Strands/Wind and water", &Frame<&Page::Weather>);
     add("Hair Strands/Helmets and clothes", &Frame<&Page::Gear>);
     add("Hair Strands/NPCs and speed", &Frame<&Page::Others>);
+    add("Hair Strands/NPC hair length", &Frame<&Page::NpcLength>);
     add("Hair Strands/Help", &Frame<&Page::Help>);
     std::uint32_t (*api)() = nullptr;
     Find(m, "GetMenuFrameworkAPIVersion", api);
-    spdlog::info("menu: 6 pages added (SKSE Menu Framework API {}): Mod Control Panel > Hair Strands", api ? api() : 0u);
+    spdlog::info("menu: 7 pages added (SKSE Menu Framework API {}): Mod Control Panel > Hair Strands", api ? api() : 0u);
+}
+
+bool WantsNpcChoices() {
+    const auto seen = g_npcPageMs.load(std::memory_order_relaxed);
+    return seen != 0 && NowMs() - seen < 500;
+}
+
+void PublishNpcChoices(std::vector<NpcChoice> choices) {
+    std::unordered_map<RE::FormID, std::string> labels;
+    for (const auto& npc : choices)
+        if (!npc.name.empty()) labels.emplace(npc.id, std::format("{} ({:08X})", npc.name, npc.id));
+    std::erase_if(choices, [](const NpcChoice& npc) { return !npc.nearby || !std::isfinite(npc.distance); });
+    std::sort(choices.begin(), choices.end(), [](const NpcChoice& a, const NpcChoice& b) {
+        return a.distance == b.distance ? a.id < b.id : a.distance < b.distance;
+    });
+    std::lock_guard lock(g_lock);
+    g_npcChoices = std::move(choices);
+    g_npcLabels = std::move(labels);
 }
 
 bool Consume(Pending& out) {

@@ -16,6 +16,7 @@
 #include "ext_game.h"
 #include "length_ui.h"
 #include "npc_hair_override.h"
+#include "npc_length.h"
 #include "wet_rules.h"
 #include "draw_ahead.h"
 #include "solver_pool.h"
@@ -29,7 +30,7 @@
 #include <thread>
 
 namespace {
-constexpr const char* kVersion = "0.14.8";
+constexpr const char* kVersion = "0.14.9";
 
 using hsp::Cfg;
 
@@ -268,6 +269,8 @@ struct Instance {
     double splitMs = 0;
     std::uint32_t splitFrames = 0;
     hsp::ext::SetPtr ext;
+    bool npcLength = false;
+    std::uint8_t npcWarm = 0;
     std::uint32_t extTrimSig = 0;
     std::shared_ptr<const std::vector<std::uint8_t>> layerTrim;
     std::shared_ptr<const std::vector<std::uint8_t>> extTrim;
@@ -354,7 +357,7 @@ int g_npcFullCut = 0;
 constexpr std::uint32_t kAheadArm = 120;
 
 void LayerTails(Instance& in) {
-    if (in.ext && in.layers->lengthOn && in.rigid) hsp::ext::Tails(*in.ext, in.sim.layout().strands, in.layers->tails);
+    if (in.ext && in.layers->lengthOn && (in.rigid || in.npcLength)) hsp::ext::Tails(*in.ext, in.sim.layout().strands, in.layers->tails);
     else in.layers->tails.clear();
 }
 void RunJob(Instance* in) {
@@ -2033,12 +2036,12 @@ void LayersMaintain(Instance& in, RE::Actor* actor, bool player, bool inTask = f
 hs::HangParams HangParamsFor(float len, RE::FormID actor) {
     hs::HangParams hp = Cfg().hang;
     hp.length = len;
-    hp.variation = hsp::length::For(actor, hsp::length::Kind::kVariation);
-    hp.taper = hsp::length::For(actor, hsp::length::Kind::kTaper);
+    hp.variation = CharStyle(actor, hsp::length::Kind::kVariation);
+    hp.taper = CharStyle(actor, hsp::length::Kind::kTaper);
     hp.colliderMargin = Cfg().p.colliderMargin;
     hp.parallel = Cfg().p.parallel;
 
-    hp.shell = Cfg().collisionsOn && Cfg().bodyShell;
+    hp.shell = Cfg().collisionsOn && Cfg().bodyShell && (actor == 0x14 || Cfg().npcCollisions);
     hp.shellMargin = Cfg().bodyShellMargin;
     if (Cfg().hairLengthLively) hs::makeLively(hp);
     return hp;
@@ -2076,7 +2079,7 @@ void ExtAttachMore(Instance& in, RE::Actor* actor, bool player) {
         if (in.bones[b] && in.bones[b]->name == "NPC Head [Head]") { head = std::uint32_t(b); headNode = in.bones[b].get(); break; }
 
     if (in.extUv.size() != std::size_t(in.sim.vertexCount()) * 2) headNode = nullptr;
-    hsp::ext::AttachMore(*in.ext, ExtAttachInFor(in, actor, player, headNode, head, hsp::length::For(in.actorID)));
+    hsp::ext::AttachMore(*in.ext, ExtAttachInFor(in, actor, player, headNode, head, CharStyle(in.actorID, hsp::length::Kind::kLength)));
 }
 
 void ExtMaintainBody(Instance& in, RE::Actor* actor, bool player, bool inTask);
@@ -2372,8 +2375,8 @@ void ExtMaintainBody(Instance& in, RE::Actor* actor, bool player, bool inTask) {
     if (in.wispMode || !in.shape) return;
     const auto& c = Cfg();
     if (player) hsp::length::NoteHair(in.name);
-    const bool allowed = c.enabled && c.hairLength && player && !hsp::HairLengthOffHas(c.hairLengthOff, in.name);
-    const float len = allowed ? hsp::length::For(in.actorID) : 0.0f;
+    const bool allowed = c.enabled && c.hairLength && (player || in.npcLength) && !hsp::HairLengthOffHas(c.hairLengthOff, in.name);
+    const float len = allowed ? CharStyle(in.actorID, hsp::length::Kind::kLength) : 0.0f;
     const bool safe = inTask || !g_fallbackActive;
     if (in.ext) {
         const char* why = !allowed ? "switched off" : (!hsp::ext::Alive(*in.ext) ? "the hair or its face node was rebuilt" : nullptr);
@@ -2436,8 +2439,9 @@ void ExtMaintainBody(Instance& in, RE::Actor* actor, bool player, bool inTask) {
     bool final = false;
     in.ext = hsp::ext::TryAttach(ai, why, &final);
     if (in.ext) {
+        if (!player) in.npcWarm = 12;
         hsp::ext::Maintain(*in.ext, actor, in.sim, ai.params);
-        if (ai.attachAll) ExtShellMaintain(in, actor, safe);
+        ExtShellMaintain(in, actor, safe);
         return;
     }
     if (final) {
@@ -3209,8 +3213,9 @@ bool HasConvertedWig(RE::Actor* a) {
         e.has = FindWig(a, w);
         e.frame = g_frame ? g_frame : 1;
     }
+    const bool has = e.has;
     if (g_wigSeen.size() > 512) g_wigSeen.clear();
-    return e.has;
+    return has;
 }
 RE::BSGeometry* FirstGeometry(RE::NiAVObject* o, int depth = 0) {
     if (!o || depth > 12) return nullptr;
@@ -3749,6 +3754,7 @@ std::unique_ptr<NpcSlot> AttachNpc(RE::Actor* a, std::string& why) {
     }
     const std::string morph = ApplySkinnyMorph(shape.get(), *pr, model, npc->weight);
 
+    const std::string lengthName = shape->name.c_str() ? shape->name.c_str() : "";
     if (shape->parent) shape->parent->DetachChild(shape.get());
     slot->cloneRoot = cl;
     slot->cardParent.reset(swapObj ? swapObj->parent : faceAsNode);
@@ -3779,6 +3785,8 @@ std::unique_ptr<NpcSlot> AttachNpc(RE::Actor* a, std::string& why) {
         slot->swapped = false;
         return nullptr;
     }
+
+    if (!lengthName.empty()) slot->inst->name = lengthName;
 
     std::string ovrNote;
     if (ovr && !useWig) {
@@ -3914,11 +3922,11 @@ void DetachNpc(NpcSlot& s, bool restore) {
 }
 
 std::uint32_t g_npcGraveFrame = 0;
-void LeaveNpc(std::vector<std::unique_ptr<NpcSlot>>::iterator it) {
+void LeaveNpc(std::vector<std::unique_ptr<NpcSlot>>::iterator& it) {
     g_npcGraveFrame = g_frame;
     DetachNpc(**it, NpcTreeLive(**it));
     g_npcGrave.push_back(std::move(*it));
-    g_npcs.erase(it);
+    it = g_npcs.erase(it);
 }
 
 constexpr std::uint8_t kFadeThrMax = 255;
@@ -3957,7 +3965,7 @@ void NpcFadeSetCard(NpcSlot& s, float shown) {
 }
 
 bool NpcCanFade(const NpcSlot& s, RE::Actor* a) {
-    if (s.seranaBraids) return false;
+    if (s.seranaBraids || (s.inst && (s.inst->npcLength || s.inst->ext))) return false;
     if (NpcFadeSeconds() < 0.02f || !a) return false;
     if (!s.swapped || s.wig || !s.card || !s.inst || !s.inst->shape || s.inst->wispMode) return false;
     if (s.cardCulled0 || !s.gameHides || !s.hiddenPieces.empty() || !s.addedPieces.empty() || !s.keptPieces.empty()) return false;
@@ -4049,10 +4057,15 @@ NpcSlot* FindNpc(RE::FormID id) {
     return nullptr;
 }
 
+bool ValidHairPoint(const RE::NiPoint3& p) {
+    return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+}
+
 RE::NiPoint3 HeadPoint(RE::Actor* a, RE::NiAVObject* head) {
-    if (head) return head->world.translate;
-    if (auto* root = a->Get3D(false))
-        if (auto* h = root->GetObjectByName(RE::BSFixedString("NPC Head [Head]"))) return h->world.translate;
+    if (!head)
+        if (auto* root = a->Get3D(false))
+            head = root->GetObjectByName(RE::BSFixedString("NPC Head [Head]"));
+    if (head && ValidHairPoint(head->world.translate)) return head->world.translate;
     auto p = a->GetPosition();
     p.z += 110.0f;
     return p;
@@ -4107,30 +4120,68 @@ void ScheduleNpcs(RE::PlayerCharacter* player) {
         if (auto* mtm = RE::MenuTopicManager::GetSingleton(); mtm && mtm->menuOpen)
             if (auto sp = mtm->speaker.get()) speaker = sp->GetFormID();
 
-    struct Cand { RE::Actor* a; float d, key; bool prio, on, member, pinned, ovr; const char* why; };
+    struct Cand {
+        RE::Actor* a;
+        RE::FormID id;
+        float d, key;
+        bool prio, on, member, pinned, ovr, assigned, visible, owner;
+        const char* why;
+    };
     std::vector<Cand> cands;
     auto* pl = RE::ProcessLists::GetSingleton();
     const bool anyOverride = c.enabled && hsp::npchair::Active(c.seranaHair);
-    if ((maxN > 0 || anyOverride) && pl) {
-        for (auto& h : pl->highActorHandles) {
-            auto ap = h.get();
+    const bool showList = hsp::menu::WantsNpcChoices();
+    std::vector<hsp::menu::NpcChoice> choices;
+    auto saved = hsp::length::NpcIDs();
+    std::sort(saved.begin(), saved.end());
+    std::vector<RE::NiPointer<RE::Actor>> actors;
+    if (pl && (maxN > 0 || anyOverride || showList)) {
+        actors.reserve(pl->highActorHandles.size() + saved.size());
+        for (auto& h : pl->highActorHandles)
+            if (auto a = h.get(); a && a.get() != player && a->Get3D(false)) actors.push_back(std::move(a));
+    }
+
+    for (auto id : saved) {
+        if (std::any_of(actors.begin(), actors.end(), [id](const auto& a) { return a->GetFormID() == id; })) continue;
+        if (auto* a = RE::TESForm::LookupByID<RE::Actor>(id); a && a != player) actors.emplace_back(a);
+    }
+    {
+        for (const auto& ap : actors) {
             auto* a = ap.get();
-            if (!a || a == player || !a->Get3D(false)) continue;
+            const auto id = a->GetFormID();
+            const bool listed = std::binary_search(saved.begin(), saved.end(), id);
+            auto addChoice = [&](bool nearby) {
+                if (showList && (nearby || listed))
+                    choices.push_back({id, a->GetName() ? a->GetName() : "", nearby ? cam.GetDistance(a->GetPosition()) : 0.0f, nearby});
+            };
+            if (!a->Get3D(false) || a->IsDisabled() || a->IsDeleted()) { addChoice(false); continue; }
             auto* npc = a->GetActorBase();
             const auto choice = hsp::npchair::For(npc, c.seranaHair);
-            if (choice.untouched) continue;
+            if (choice.untouched) { addChoice(false); continue; }
             auto* hpOvr = choice.part;
             auto* hp = hpOvr ? hpOvr : (npc ? npc->GetCurrentHeadPartByType(RE::BGSHeadPart::HeadPartType::kHair) : nullptr);
             const auto* model = choice.model ? choice.model : (hp ? hp->GetModel() : nullptr);
-            const bool hairOk = model && *model && !LayoutFromNif(model).empty();
-            const bool pinned = hpOvr && hairOk;
-            if (!pinned && maxN <= 0) continue;
-            if (!hairOk && !HasConvertedWig(a)) continue;
+            const auto& tag = model && *model ? LayoutFromNif(model) : std::string{};
+            const bool hairOk = !tag.empty() && tag.find(";bones=") == std::string::npos;
+            const bool ovr = c.enabled && hpOvr && hairOk;
+            const bool assigned = c.enabled && c.hairLength && listed &&
+                (CharStyle(id, hsp::length::Kind::kLength) > 0 || CharStyle(id, hsp::length::Kind::kCurl) > 0 ||
+                 CharStyle(id, hsp::length::Kind::kGrease) > 0);
+            const bool pinned = ovr || assigned;
+            if (!showList && !pinned && maxN <= 0) continue;
+            const bool eligible = hairOk || HasConvertedWig(a);
+            addChoice(eligible);
+            if (!eligible || (!pinned && maxN <= 0)) continue;
             const auto pos = a->GetPosition();
-            NpcSlot* member = FindNpc(a->GetFormID());
+            NpcSlot* member = FindNpc(id);
+            if (assigned && member && member->fadeDir && NpcAlive(*member)) {
+                NpcFadeInEnd(*member);
+                member->leaving = false;
+            }
             if (member && member->leaving) continue;
             const RE::NiPoint3 headPt = HeadPoint(a, member ? member->headNode.get() : nullptr);
-            const float d = cam.GetDistance(headPt);
+            const float measured = cam.GetDistance(headPt);
+            const float d = std::isfinite(measured) ? measured : 1.0e8f;
             const char* reason = nullptr;
             if (c.npcScenes) {
                 if (a->GetFormID() == speaker) reason = "dialogue";
@@ -4149,9 +4200,14 @@ void ScheduleNpcs(RE::PlayerCharacter* player) {
             }
             if (!member) {
                 auto it = g_npcRetry.find(a->GetFormID());
-                if (it != g_npcRetry.end() && g_frame < it->second.frame) continue;
+                if (it != g_npcRetry.end() && g_frame < it->second.frame &&
+                    (!assigned || it->second.frame - g_frame <= 15)) continue;
             }
-            bool on = OnScreen(headPt);
+
+            const bool visible = std::isfinite(measured) ?
+                (OnScreen(headPt) || (assigned && OnScreen({headPt.x, headPt.y, headPt.z - 45.0f}))) :
+                (member && member->onScreen);
+            bool on = visible;
             if (member) {
                 if (on) member->lastOnScreen = now;
                 else if (now - member->lastOnScreen < std::chrono::seconds(2)) on = true;
@@ -4162,28 +4218,14 @@ void ScheduleNpcs(RE::PlayerCharacter* player) {
             const bool wasClose = member && member->why == "close";
             const bool close = !reason && c.npcCloseFirst > 0.0f &&
                                (wasClose ? d < 1.3f * c.npcCloseFirst : (on && d < c.npcCloseFirst));
-            cands.push_back({a, d, key, reason != nullptr || close, on, member != nullptr, pinned, pinned,
-                             reason ? reason : (close ? "close" : (talking ? "talking" : (pinned ? "hair override" : "near")))});
+            const bool owner = member && member->inst && member->inst->npcLength;
+            cands.push_back({a, id, d, key, reason != nullptr || close, on, member != nullptr, pinned, ovr,
+                             assigned, visible, owner,
+                             reason ? reason : (close ? "close" : (talking ? "talking" : (ovr ? "hair override" : "near")))});
         }
     }
-    auto order = [](const Cand& x, const Cand& y) {
-        if (x.pinned != y.pinned) return x.pinned;
-        if (x.prio != y.prio) return x.prio;
-        if (x.on != y.on) return x.on;
-        return x.key < y.key;
-    };
-    std::sort(cands.begin(), cands.end(), order);
-
-    int nPin = 0;
-    {
-        bool resort = false;
-        for (auto& cd : cands) {
-            if (!cd.pinned) continue;
-            if (nPin < 8) ++nPin;
-            else { cd.pinned = false; resort = true; }
-        }
-        if (resort) std::sort(cands.begin(), cands.end(), order);
-    }
+    if (showList) hsp::menu::PublishNpcChoices(std::move(choices));
+    const int nPin = hsp::npc_length::Rank(cands);
     for (auto& sp : g_npcs) sp->pinned = false;
     auto rankOf = [&](RE::FormID id) -> int {
         for (std::size_t i = 0; i < cands.size(); ++i) if (cands[i].a->GetFormID() == id) return int(i);
@@ -4191,7 +4233,23 @@ void ScheduleNpcs(RE::PlayerCharacter* player) {
     };
     for (auto& sp : g_npcs) {
         const int r = rankOf(sp->formID);
-        if (r >= 0) { auto& cd = cands[std::size_t(r)]; sp->rank = r; sp->dist = cd.d; sp->priority = cd.prio; sp->onScreen = cd.on; sp->why = cd.why; sp->pinned = cd.pinned; }
+        if (r < 0) continue;
+        const auto& cd = cands[std::size_t(r)];
+        sp->rank = r;
+        sp->dist = cd.d;
+        sp->priority = cd.prio;
+        sp->onScreen = cd.on;
+        sp->why = cd.assigned ? "saved length" : cd.why;
+        sp->pinned = cd.pinned;
+        if (sp->inst && sp->inst->npcLength != cd.assigned) {
+            auto& in = *sp->inst;
+            in.npcLength = cd.assigned;
+            if (!cd.assigned && in.ext) {
+                hsp::ext::Detach(std::move(in.ext), "NPC length released", true);
+                SyncExtTrim(in);
+            }
+            in.extNextTry = 0;
+        }
     }
 
     for (auto it = g_npcs.begin(); it != g_npcs.end();) {
@@ -4282,20 +4340,23 @@ void ScheduleNpcs(RE::PlayerCharacter* player) {
     auto slot = AttachNpc(cd.a, why);
     if (!slot) {
         auto& r = g_npcRetry[cd.a->GetFormID()];
-        r.frame = g_frame + ((cd.ovr || cd.prio) ? 15 : 600);
+        r.frame = g_frame + ((cd.assigned || cd.ovr || cd.prio) ? 15 : 600);
+        if (cd.assigned) g_npcSoon = true;
         if (r.why != why) spdlog::info("NPC strands: not on {} {:08X} ({}): {}", cd.a->GetName() ? cd.a->GetName() : "", cd.a->GetFormID(), cd.why, why);
         r.why = why;
         return;
     }
     slot->rank = best; slot->dist = cd.d; slot->priority = cd.prio; slot->onScreen = cd.on; slot->why = cd.why;
     slot->pinned = cd.pinned;
+    slot->inst->npcLength = cd.assigned;
+    if (cd.assigned) slot->why = "saved length";
     slot->joined = now;
     slot->lastOnScreen = now;
     g_npcSoon = true;
     const bool fadeIn = cd.on && NpcCanFade(*slot, cd.a);
     if (fadeIn) NpcFadeInBegin(*slot);
     if (cd.pinned)
-        spdlog::info("NPC strands: {} in ({}, {:.0f} units, hair override: outside the limit of {})", slot->label, cd.why, cd.d, maxN);
+        spdlog::info("NPC strands: {} in ({}, {:.0f} units, outside the limit of {})", slot->label, slot->why, cd.d, maxN);
     else
         spdlog::info("NPC strands: {} in ({}, {:.0f} units, {} of {})", slot->label, cd.why, cd.d, budgetUsed() + 1, maxN);
     g_npcs.push_back(std::move(slot));
@@ -4355,8 +4416,16 @@ void QueueLayersAttach(bool attach) {
             }
         }
         for (auto& sp : g_npcs) {
-            if (!sp || !sp->inst || sp->inst->layers || sp->fadeDir || !NpcAlive(*sp)) continue;
-            if (auto* a = NpcActor(*sp)) LayersMaintain(*sp->inst, a, false, true);
+            if (!sp || !sp->inst || sp->fadeDir || !NpcAlive(*sp)) continue;
+            auto* a = NpcActor(*sp);
+            if (!a) continue;
+            auto& in = *sp->inst;
+            if (!in.layers) LayersMaintain(in, a, false, true);
+            if (in.ext) ExtShellMaintain(in, a, true);
+            else if (in.npcLength) {
+                ExtMaintainBody(in, a, false, true);
+                SyncExtTrim(in);
+            }
         }
     });
 }
@@ -4545,6 +4614,7 @@ bool NpcCoatWanted(const NpcSlot& s) {
 }
 void SendNpcCoat(NpcSlot& s, Instance& in) {
     if (!NpcCoatWanted(s) || !in.mvKey || (in.shape && hsp::helmet::HairShapeHidden(in.shape.get()))) {
+        if (in.ext) hsp::ext::SubmitCoat(*in.ext, in.sim, 0.0f, nullptr, nullptr, nullptr);
         if (in.npcCoatSent && in.mvKey) hsp::render::SubmitHairCoat(in.mvKey, nullptr, 0, nullptr, nullptr, nullptr);
         in.npcCoatSent = false;
         return;
@@ -4567,6 +4637,7 @@ void SendNpcCoat(NpcSlot& s, Instance& in) {
     }
     if (in.tintMat && (in.tint0.red + in.tint0.green + in.tint0.blue) > 0.01f) { hue[0] = in.tint0.red; hue[1] = in.tint0.green; hue[2] = in.tint0.blue; }
     in.npcCoatSent = hsp::render::SubmitHairCoat(in.mvKey, coat.data(), coat.size(), tint, hue, head);
+    if (in.ext) hsp::ext::SubmitCoat(*in.ext, in.sim, s.look, tint, hue, head);
 }
 
 bool SendExtCoat(Instance& in, float wetness) {
@@ -4633,6 +4704,7 @@ void StepNpcs(float dt, const hs::V3& wind, RE::PlayerCharacter* player) {
         if (!NpcAlive(s)) continue;
         auto& in = *s.inst;
         auto* a = NpcActor(s);
+        if (s.headNode && !ValidHairPoint(s.headNode->world.translate)) continue;
 
         if (c.wetnessOn && g_world.skippedHours > 0.0 && s.wet > 0.0f && in.sim.stats().underwater <= 0.02f) {
             float rainMax = 0.0f, effRain = 0.0f;
@@ -4651,6 +4723,10 @@ void StepNpcs(float dt, const hs::V3& wind, RE::PlayerCharacter* player) {
             else if (in.sim.hasHeadSDF()) in.sim.clearHeadSDF();
         }
         if (!s.fadeDir) LayersMaintain(in, a, false);
+        if (in.npcLength || in.ext) {
+            ExtMaintainBody(in, a, false, false);
+            SyncExtTrim(in);
+        }
         EarSyncAndLog(in, a);
         if (in.shape->GetAppCulled()) continue;
 
@@ -4699,6 +4775,7 @@ void StepNpcs(float dt, const hs::V3& wind, RE::PlayerCharacter* player) {
         if (useWg) wg = {&in.mats, &s.cols, &s.planes, c.p.colliderMargin, c.p.headMargin};
 
         if (in.resultReady) {
+            PresentExtensions(in);
             {
                 auto& dyn = in.shape->GetDynamicTrishapeRuntimeData();
                 RE::BSSpinLockGuard guard(dyn.lock);
@@ -4710,9 +4787,9 @@ void StepNpcs(float dt, const hs::V3& wind, RE::PlayerCharacter* player) {
                     NoteDrawnStats(in, static_cast<const float*>(dyn.dynamicData));
                     s.fadeWritten = in.sim.reveal();
 
-                    if (in.aheadArm > 0 && !fading) {
+                    if (in.ext || (in.aheadArm > 0 && !fading)) {
                         KeepDrawnPose(in, dyn.dynamicData, dyn.dataSize, in.jobDt);
-                        --in.aheadArm;
+                        if (in.aheadArm > 0) --in.aheadArm;
                     } else if (!in.heldPose.empty()) {
                         std::vector<std::uint8_t>().swap(in.heldPose);
                         std::vector<std::uint8_t>().swap(in.heldExtra);
@@ -4732,7 +4809,16 @@ void StepNpcs(float dt, const hs::V3& wind, RE::PlayerCharacter* player) {
         s.accDt = std::min(s.accDt + (std::isfinite(dt) ? dt : 0.0f), 0.25f);
         if (!ok) continue;
 
-        if (!s.onScreen && !s.priority && !fading) continue;
+        if (in.npcLength && !s.onScreen) {
+            const auto p = HeadPoint(a, s.headNode.get());
+            if (OnScreen(p) || OnScreen({p.x, p.y, p.z - 45.0f})) {
+                s.onScreen = true;
+                s.lastOnScreen = std::chrono::steady_clock::now();
+            }
+        }
+        const bool warming = in.ext && in.npcWarm && !hsp::ext::AddedShown(*in.ext, 0);
+        if (in.npcWarm) --in.npcWarm;
+        if (!s.onScreen && !s.priority && !fading && !warming) continue;
         hs::FrameInput fi;
         fi.wind = wind;
         const float wz = a->GetWaterHeight();
@@ -4740,6 +4826,7 @@ void StepNpcs(float dt, const hs::V3& wind, RE::PlayerCharacter* player) {
         fi.wetness = c.wetnessOn ? s.wet : 0.0f;
         fi.curl = CharStyle(s.formID, hsp::length::Kind::kCurl);
         fi.grease = npcGrease;
+        fi.tailBundle = s.swapped && in.ext && hsp::ext::RigidTie(*in.ext);
         fi.cameraDist = cam.GetDistance(HeadPoint(a, s.headNode.get()));
         s.stride = NpcStride(s, fullRate, fi.cameraDist);
         const float stepDt = g_frozen ? FrozenDt(in.sim) : s.accDt;
@@ -4760,6 +4847,8 @@ void StepNpcs(float dt, const hs::V3& wind, RE::PlayerCharacter* player) {
             in.jobDt = stepDt;
             in.jobQueued = true;
             LayersQueue(in);
+            ExtQueue(in);
+            if (in.jobIn.tailBundle) in.jobIn.tiePose = hsp::ext::TiePose(*in.ext);
             g_jobList.push_back(&in);
         } else {
             fi.colliders = &s.cols;
@@ -4769,7 +4858,12 @@ void StepNpcs(float dt, const hs::V3& wind, RE::PlayerCharacter* player) {
             np.strandStride = s.stride;
             np.maxDt = std::max(np.maxDt, kNpcMaxDt);
             np.fixedStep = 0.0f;
+            if (fi.tailBundle) {
+                ExtQueue(in);
+                fi.tiePose = hsp::ext::TiePose(*in.ext);
+            }
             in.sim.step(in.mats, stepDt, np, fi);
+            ExtSync(in, stepDt, np, fi);
             s.workerMsSum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
             ++s.steps;
             {
@@ -4782,12 +4876,15 @@ void StepNpcs(float dt, const hs::V3& wind, RE::PlayerCharacter* player) {
                     if (in.ext) hsp::ext::WriteDrape(*in.ext, in.sim, static_cast<float*>(dyn.dynamicData));
                     NoteDrawnStats(in, static_cast<const float*>(dyn.dynamicData));
                     s.fadeWritten = in.sim.reveal();
+                    if (in.ext) KeepDrawnPose(in, dyn.dynamicData, dyn.dataSize, stepDt);
                 }
             }
 
-            std::vector<std::uint8_t>().swap(in.heldPose);
-            std::vector<std::uint8_t>().swap(in.heldExtra);
-            std::vector<std::uint8_t>().swap(in.aheadPrev);
+            if (!in.ext) {
+                std::vector<std::uint8_t>().swap(in.heldPose);
+                std::vector<std::uint8_t>().swap(in.heldExtra);
+                std::vector<std::uint8_t>().swap(in.aheadPrev);
+            }
             UploadTangents(in);
             LayersSync(in, c.p);
         }
@@ -4923,21 +5020,22 @@ void RestoreLengthPose(RE::NiAVObject* object, bool visible) {
     if (!(g_lengthShapes.load(std::memory_order_relaxed) & LengthShapeBit(object))) return;
     std::unique_lock lk(g_hairLock, std::try_to_lock);
     if (!lk || !Cfg().enabled) return;
-    for (const auto& ip : g_instances) {
-        auto& in = *ip;
-        if (!in.shape || !((in.extTrim && in.ext) || in.fine || SplitOpen(in)) || in.heldPose.empty()) continue;
-        if (visible ? in.shape.get() != object : in.shape->parent != object) continue;
+    auto restore = [&](Instance& in) {
+        if (!in.shape || !((in.extTrim && in.ext) || in.fine || SplitOpen(in)) || in.heldPose.empty()) return false;
+        if (visible ? in.shape.get() != object : in.shape->parent != object) return false;
         const int result = !(in.extTrim && in.ext) && !SplitOpen(in) && FinePoseHeld(in) ? 1 : HoldDrawnPose(in, false);
         if (!visible) {
             if (result == 2) ++in.faceRestores;
-            continue;
+            return false;
         }
         ++in.guardCalls;
         if (!result) ++in.guardInvalid;
         if (result == 2) ++in.guardRestores;
         if (Cfg().debugLog && result && HoldDrawnPose(in, false, true) == 1) ++in.guardVerified;
-        break;
-    }
+        return true;
+    };
+    for (const auto& ip : g_instances) if (restore(*ip)) return;
+    for (const auto& sp : g_npcs) if (sp->inst && sp->inst->ext && restore(*sp->inst)) return;
 }
 
 using FacePass = void (*)(RE::BSFaceGenNiNode*, RE::NiUpdateData&, std::uint32_t);
@@ -5198,6 +5296,8 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
             if (ip->ext && hsp::ext::Bounds(*ip->ext, lo, hi)) g_hairZones.push_back({lo, hi});
         for (auto& sp : g_npcs)
             if (sp->inst && !sp->inst->wispMode && sp->inst->sim.bounds(lo, hi)) g_hairZones.push_back({lo, hi});
+        for (auto& sp : g_npcs)
+            if (sp->inst && sp->inst->ext && hsp::ext::Bounds(*sp->inst->ext, lo, hi)) g_hairZones.push_back({lo, hi});
     }
     if (g_frozen) {
         g_world.kick = {};
@@ -5429,7 +5529,6 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
         lengthShapes |= LengthShapeBit(ip->shape.get());
         if (ip->shape->parent) lengthShapes |= LengthShapeBit(ip->shape->parent);
     }
-    g_lengthShapes.store(lengthShapes, std::memory_order_relaxed);
     hsp::render::SetPlayerHairCoat(extCoatWanted);
 
     const auto now = std::chrono::steady_clock::now();
@@ -5531,6 +5630,13 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
     }
 
     if (!g_fallbackRaceMenu) StepNpcs(dt, wind, player);
+    for (const auto& sp : g_npcs) {
+        const auto& ip = sp->inst;
+        if (!ip || !ip->extTrim || !ip->shape || ip->heldPose.empty()) continue;
+        lengthShapes |= LengthShapeBit(ip->shape.get());
+        if (ip->shape->parent) lengthShapes |= LengthShapeBit(ip->shape->parent);
+    }
+    g_lengthShapes.store(lengthShapes, std::memory_order_relaxed);
     Dispatch(std::move(g_jobList));
     g_jobList.clear();
 }
@@ -5683,7 +5789,10 @@ void SubmitMotionFrames() {
     if (motion)
         for (auto& ip : g_instances) send(*ip, ip->actorID == 0x14);
     for (auto& sp : g_npcs)
-        if (sp->inst && sp->onScreen && NpcAlive(*sp) && ((motion && (sp->priority || sp->dist < kNpcMotionRange)) || NpcCoatWanted(*sp))) send(*sp->inst, false);
+        if (sp->inst && sp->onScreen && NpcAlive(*sp) && ((motion && (sp->priority || sp->dist < kNpcMotionRange)) || NpcCoatWanted(*sp))) {
+            send(*sp->inst, false);
+            if (sp->inst->ext) hsp::ext::SubmitMotion(*sp->inst->ext, WorkerBusy());
+        }
 
     if (!motion && hsp::render::HairFramesForPlayerCoat()) {
         const bool busyNow = WorkerBusy();
@@ -5883,6 +5992,7 @@ void OnMessage(SKSE::MessagingInterface::Message* m) {
         }
         break;
     case SKSE::MessagingInterface::kPreLoadGame:
+        hsp::menu::PublishNpcChoices({});
         g_playerHairStart = PlayerHairStart::loading;
         SyncNativeLocks(nullptr);
         DetachAll(false);
@@ -5908,6 +6018,7 @@ void OnMessage(SKSE::MessagingInterface::Message* m) {
         g_playerHairStart = PlayerHairStart::pending;
         break;
     case SKSE::MessagingInterface::kNewGame:
+        hsp::menu::PublishNpcChoices({});
         g_loggedNone = false;
         g_layoutCache.clear();
         g_headSerialSeen = hsp::helmet::PlayerHeadEquipSerial();
@@ -6261,7 +6372,7 @@ void hsp::report::SaveNow(const char* source) {
 }
 
 SKSEPluginInfo(
-    .Version = { 0, 14, 8, 0 },
+    .Version = { 0, 14, 9, 0 },
     .Name = "HairStrands",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,
