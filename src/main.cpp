@@ -30,7 +30,7 @@
 #include <thread>
 
 namespace {
-constexpr const char* kVersion = "0.14.9";
+constexpr const char* kVersion = "0.14.10";
 
 using hsp::Cfg;
 
@@ -4821,6 +4821,7 @@ void StepNpcs(float dt, const hs::V3& wind, RE::PlayerCharacter* player) {
         if (!s.onScreen && !s.priority && !fading && !warming) continue;
         hs::FrameInput fi;
         fi.wind = wind;
+        fi.inScene = !g_fallbackRaceMenu && InOStimScene(a);
         const float wz = a->GetWaterHeight();
         fi.waterZ = (std::isfinite(wz) && wz > -1e29f) ? wz : -1e30f;
         fi.wetness = c.wetnessOn ? s.wet : 0.0f;
@@ -5282,6 +5283,7 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
     const hs::V3 wind = ReadWind(player);
     hs::FrameInput frameIn;
     frameIn.wind = wind;
+    frameIn.inScene = !g_fallbackRaceMenu && InOStimScene(player);
     g_windNow = hs::len(wind);
 
     float underwater = 0;
@@ -5612,9 +5614,9 @@ void OnPlayerUpdate(RE::PlayerCharacter* player, float dt) {
                 const auto& st = in.sim.stats();
                 spdlog::info("NPC '{}': peak tip offset {:.2f} (limit {:.2f}), tips at limit now {:.0f}%, repeated poses held {}, "
                              "frames without a step {} ({} drawn ahead), {}; "
-                             "own hair bones left by the engine up to {:.2f} units from the head ({} frames over 0.5, set by us)", sp->label,
+                             "own hair bones left by the engine up to {:.2f} units from the head ({} frames over 0.5, set by us), resting {:.0f}%", sp->label,
                              in.peakTip, Cfg().p.freedomTip, st.atBound * 100.0f, st.repeatedPoses - in.lastRepeated, in.heldFrames,
-                             in.aheadFrames, DrawnStatsText(in), sp->ownStaleMax, sp->ownStaleFrames);
+                             in.aheadFrames, DrawnStatsText(in), sp->ownStaleMax, sp->ownStaleFrames, st.resting * 100.0f);
                 in.heldFrames = 0;
                 in.aheadFrames = 0;
                 sp->ownStaleMax = 0;
@@ -6372,7 +6374,7 @@ void hsp::report::SaveNow(const char* source) {
 }
 
 SKSEPluginInfo(
-    .Version = { 0, 14, 9, 0 },
+    .Version = { 0, 14, 10, 0 },
     .Name = "HairStrands",
     .Author = "Saruzoru",
     .StructCompatibility = SKSE::StructCompatibility::Independent,

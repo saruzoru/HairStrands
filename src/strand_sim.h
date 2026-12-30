@@ -286,6 +286,7 @@ struct FrameInput {
     bool tailBundle = false;
     const HangPose* tiePose = nullptr;
     std::shared_ptr<const PartnerHair> partnerHair;
+    bool inScene = false;
 };
 
 struct TangentOut {
@@ -367,6 +368,7 @@ void takeDirty(std::vector<uint8_t>& dirty, uint32_t phase, uint32_t of, std::ve
 void dirtyRuns(const uint8_t* dirty, uint32_t n, uint32_t maxRuns, std::vector<std::pair<uint32_t, uint32_t>>& out);
 
 struct Stats {
+    float resting = 0.0f;
     float maxTipOffset = 0;
     float airSpeed = 0;
     float underwater = 0;
@@ -681,6 +683,7 @@ public:
 private:
     size_t idx(uint32_t s, uint32_t j) const { return size_t(s) * layout_.points + j; }
     struct Ctx {
+        float resting = 0.0f;
         float historyScale = 1.0f;
         V3 air{};
         V3 gravAcc{};
@@ -764,6 +767,8 @@ private:
     std::vector<size_t> order_;
     V3 headCentre_{}, headCentrePrev_{};
     float windReach_ = 1.0f;
+    float quietTime_ = 0.0f;
+    std::vector<V3> restAt_;
     V3 headVel_{};
 
     BodyFeel feel_;

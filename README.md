@@ -10,6 +10,8 @@ Set length, uneven ends, thin ends, curl and grease for that NPC. Save the game 
 Up to 16 selected NPCs use separate slots. Visible NPCs keep priority outside the usual count and distance limits.
 Use the matching Core package for the four NPC extension templates.
 
+During OStim scenes, loose strands settle when the actor rests with their head sideways. Turning the head or getting up restores normal movement.
+
 The plugin moves hair whose mesh carries its strand tag. Those meshes are part of the mod's download and are not in
 this repository.
 
