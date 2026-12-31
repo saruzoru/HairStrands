@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Saruzoru
 
 #include "hair_mv.h"
+#include "gpu_overlay_shaders.h"
 
 #include <d3dcompiler.h>
 
@@ -11,67 +12,7 @@
 #include <memory>
 
 namespace hsp::mv {
-const char* const kShader = R"(
-cbuffer MVCB : register(b0) {
-    row_major float4x4 VP;
-    row_major float4x4 VPCur;
-    row_major float4x4 VPPrev;
-    float4 camPos;
-    float4 prm;
-    float4 depthLin;
-    float4 dbg;
-};
-Buffer<float4> VertsCur : register(t0);
-Buffer<float4> VertsPrev : register(t1);
-Buffer<float2> UVs : register(t2);
-Buffer<uint4> SkinIdx : register(t3);
-Buffer<float4> SkinW : register(t4);
-Buffer<float4> Bones : register(t5);
-Texture2D Diffuse : register(t6);
-Texture2D<float> SceneDepth : register(t7);
-SamplerState Samp : register(s0);
-float3 SkinP(float3 p, uint pt, uint rowBase) {
-    const uint4 bi = SkinIdx[pt];
-    const float4 w = SkinW[pt];
-    const float4 q = float4(p, 1);
-    float3 r = 0;
-    [unroll] for (int k = 0; k < 4; ++k) {
-        const uint b = rowBase + bi[k] * 3;
-        r += w[k] * float3(dot(Bones[b], q), dot(Bones[b + 1], q), dot(Bones[b + 2], q));
-    }
-    return r;
-}
-struct VSOut {
-    float4 pos : SV_Position;
-    float4 cur : TEXCOORD0;
-    float4 prev : TEXCOORD1;
-    float2 uv : TEXCOORD2;
-    float vw : TEXCOORD3;
-};
-VSOut VS_MV(uint vid : SV_VertexID) {
-    const uint pt = vid >> 1;
-    const float3 wc = SkinP(VertsCur[vid].xyz, pt, 0);
-    const float3 wp = SkinP(VertsPrev[vid].xyz, pt, (uint)dbg.z * 3);
-    const float4 c0 = mul(float4(wc, 1), VP);
-    const float pull = prm.z + 0.5 * depthLin.z * c0.w * c0.w;
-    VSOut o;
-    o.pos = mul(float4(wc + normalize(camPos.xyz - wc) * pull, 1), VP);
-    o.cur = mul(float4(wc, 1), VPCur);
-    o.prev = mul(float4(wp, 1), VPPrev);
-    o.uv = UVs[vid];
-    o.vw = o.pos.w;
-    return o;
-}
-float2 PS_MV(VSOut i) : SV_Target {
-    if (Diffuse.SampleBias(Samp, i.uv, prm.y).a <= prm.x) discard;
-    const float d = SceneDepth.Load(int3(int2(i.pos.xy), 0));
-    const float sceneW = depthLin.y / (d - depthLin.x);
-    const float pull = prm.z + 0.5 * depthLin.z * i.vw * i.vw;
-    if (!(abs(sceneW - (i.vw + pull)) <= prm.w + depthLin.z * i.vw * i.vw)) discard;
-    if (depthLin.w > 0.5) return dbg.xy;
-    return float2(-0.5, 0.5) * (i.cur.xy / i.cur.w - i.prev.xy / i.prev.w);
-}
-)";
+const char* const kShader = gpu::kMotionShader;
 
 namespace {
 template <class T> void Rel(T*& p) {
@@ -414,17 +355,28 @@ int Pass::Draw(ID3D11DeviceContext* ctx, const Frame& f, const std::vector<Item>
     for (const auto& it : items) {
         Hair* h = it.hair;
         if (!h || !h->ok_ || h->latest_ < 0 || !h->bones_ || !h->sBones_) continue;
+        const auto& e = it.expanded;
+        const bool expanded = e.positions != nullptr;
+        if (expanded && (!e.previous || !e.attributes || !e.indices || e.carrier >= h->bones_)) continue;
         CB cb = f.cb;
-        cb.cam[3] = float(h->points_);
+        cb.cam[3] = float(expanded ? e.points : h->points_);
         cb.prm[0] = h->alphaRef_;
         cb.dbg[2] = float(h->bones_);
+        cb.dbg[3] = expanded ? float(e.carrier + 1) : 0.0f;
         if (!Upload(ctx, cb_, &cb, sizeof(cb))) continue;
         ID3D11ShaderResourceView* vsr[6] = {h->sVerts_[h->latest_], h->sVerts_[h->latest_ ^ 1], h->sUV_, h->sIdx_, h->sW_, h->sBones_};
+        if (expanded) {
+            vsr[0] = e.positions.Get();
+            vsr[1] = e.previous.Get();
+            vsr[2] = vsr[4] = nullptr;
+            vsr[3] = e.attributes.Get();
+        }
         ctx->VSSetShaderResources(0, 6, vsr);
-        ID3D11ShaderResourceView* psr[2] = {h->diffuse_, f.depthSRV};
+        ID3D11ShaderResourceView* psr[2] = {expanded && e.diffuse ? e.diffuse.Get() : h->diffuse_, f.depthSRV};
         ctx->PSSetShaderResources(6, 2, psr);
-        ctx->IASetIndexBuffer(h->bIndex_, DXGI_FORMAT_R32_UINT, 0);
-        ctx->DrawIndexed(h->indexCount_, 0, 0);
+        ctx->IASetIndexBuffer(expanded ? e.indices.Get() : h->bIndex_, DXGI_FORMAT_R32_UINT, 0);
+        if (expanded) e.Draw(ctx,6);
+        else ctx->DrawIndexed(h->indexCount_, 0, 0);
         ++drawn;
     }
 

@@ -4,6 +4,7 @@
 #include "pch.h"
 #include "length_ui.h"
 #include "config.h"
+#include "npc_style_io.h"
 
 #include <array>
 #include <atomic>
@@ -31,6 +32,8 @@ constexpr std::uint32_t kUniqueId = FourCC('H', 'S', 'T', 'R');
 
 constexpr std::uint32_t kRecord = FourCC('H', 'L', 'E', 'N');
 constexpr std::uint32_t kRecordVersion = 3;
+constexpr std::uint32_t kStyleRecord = FourCC('H', 'N', 'P', 'C');
+constexpr std::uint32_t kOffRecord = FourCC('H', 'N', 'O', 'F');
 
 constexpr std::string_view kMenu = "RaceSex Menu";
 constexpr const char* kAddSliders = "_root.RaceSexMenuBaseInstance.RaceSexPanelsInstance.RSM_AddSliders";
@@ -67,6 +70,8 @@ static_assert(sizeof(Entry) == 24);
 
 std::shared_mutex g_lock;
 std::unordered_map<RE::FormID, Values> g_values;
+style_io::Settings g_npc;
+std::atomic<std::uint32_t> g_generation{0};
 std::atomic<float> g_default[kKinds]{0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 std::atomic<float> g_playerValue[kKinds]{0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 std::atomic<bool> g_playerOwn[kKinds]{false, false, false, false, false};
@@ -281,27 +286,78 @@ void OnSave(SKSE::SerializationInterface* intfc) {
     NoThrow("writing the co-save record", [intfc] {
         if (!intfc) return;
         std::vector<Entry> rows;
+        std::vector<style_io::Row> styles;
+        std::vector<style_io::Off> off;
         {
             std::shared_lock lk(g_lock);
             rows.reserve(g_values.size());
             for (const auto& [id, v] : g_values) rows.push_back(Entry{id, {v[0], v[1], v[2], v[3], v[4]}});
+            g_npc.records(styles, off);
         }
-        if (rows.empty()) return;
-        const auto count = std::uint32_t(rows.size());
-        if (!intfc->OpenRecord(kRecord, kRecordVersion) || !intfc->WriteRecordData(&count, std::uint32_t(sizeof(count))) ||
-            !intfc->WriteRecordData(rows.data(), std::uint32_t(count * sizeof(Entry)))) {
-            spdlog::error("hair length: the co-save record could not be written ({} value(s) not saved)", count);
-            return;
+        if (!rows.empty()) {
+            const auto count = std::uint32_t(rows.size());
+            if (!intfc->OpenRecord(kRecord, kRecordVersion) || !intfc->WriteRecordData(&count, std::uint32_t(sizeof(count))) ||
+                !intfc->WriteRecordData(rows.data(), std::uint32_t(count * sizeof(Entry)))) {
+                spdlog::error("hair length: the co-save record could not be written ({} value(s) not saved)", count);
+                return;
+            }
+            spdlog::debug("hair length: {} value(s) saved", count);
         }
-        spdlog::debug("hair length: {} value(s) saved", count);
+        for (const auto& row : styles) {
+            if (!intfc->WriteRecord(kStyleRecord, style_io::kVersion, &row, std::uint32_t(sizeof(row)))) {
+                spdlog::error("NPC hair: could not write all {} styles", styles.size());
+                return;
+            }
+        }
+        for (const auto& row : off) {
+            if (!intfc->WriteRecord(kOffRecord, style_io::kOffVersion, &row, std::uint32_t(sizeof(row)))) {
+                spdlog::error("NPC hair: could not write all {} disabled entries", off.size());
+                return;
+            }
+        }
     });
+}
+
+bool IsNPC(RE::FormID id) {
+    auto* npc = RE::TESForm::LookupByID<RE::TESNPC>(id);
+    return npc && !npc->IsDeleted();
+}
+
+bool ActorOrUnloaded(RE::FormID id) {
+    auto* form = RE::TESForm::LookupByID(id);
+    return !form || (form->As<RE::Actor>() && !form->IsDeleted());
+}
+
+bool IsHair(RE::FormID id) {
+    auto* part = RE::TESForm::LookupByID<RE::BGSHeadPart>(id);
+    if (!part || part->IsDeleted() || part->type != RE::BGSHeadPart::HeadPartType::kHair) return false;
+    const auto* model = part->GetModel();
+    return model && *model;
 }
 
 void OnLoad(SKSE::SerializationInterface* intfc) {
     NoThrow("reading the co-save record", [intfc] {
         if (!intfc) return;
         std::uint32_t type = 0, version = 0, length = 0;
+        std::unordered_map<RE::FormID, Values> loaded;
+        std::uint32_t lengthVersion = 0, dropped = 0;
+        style_io::Settings npc;
+        std::vector<style_io::Off> off;
+        std::uint32_t seen = 0;
         while (intfc->GetNextRecordInfo(type, version, length)) {
+            if (type == kOffRecord) {
+                if (off.size() < 2u * style_io::kMaxRecords) {
+                    if (auto row = style_io::ReadOff(*intfc, version, length, IsNPC, ActorOrUnloaded)) off.push_back(*row);
+                }
+                continue;
+            }
+            if (type == kStyleRecord) {
+                if (++seen <= style_io::kMaxRecords) {
+                    const auto row = style_io::Read(*intfc, version, length, IsNPC, IsHair);
+                    if (row) npc.setBase(row->base, NpcStyle{row->hair, row->values});
+                }
+                continue;
+            }
             if (type != kRecord) continue;
             if (version < 1 || version > kRecordVersion) {
                 spdlog::warn("hair length: co-save record version {} is not known (this build reads 1 to {}): ignored", version, kRecordVersion);
@@ -320,9 +376,10 @@ void OnLoad(SKSE::SerializationInterface* intfc) {
                 spdlog::warn("hair length: co-save record names {} value(s) but holds {}", count, fits);
                 count = fits;
             }
-            std::unordered_map<RE::FormID, Values> loaded;
-            loaded.reserve(count);
-            std::uint32_t dropped = 0;
+            lengthVersion = version;
+            loaded.clear();
+            loaded.reserve(std::min(count, 65536u));
+            dropped = 0;
             for (std::uint32_t i = 0; i < count; ++i) {
                 Entry e{};
                 for (float& f : e.value) f = kNone;
@@ -357,18 +414,25 @@ void OnLoad(SKSE::SerializationInterface* intfc) {
                 }
                 loaded[id] = v;
             }
-            const std::size_t kept = loaded.size();
-            {
-                std::unique_lock lk(g_lock);
-                g_values = std::move(loaded);
-                RefreshCachesLocked();
-            }
+        }
+
+        for (const auto& row : off) npc.restoreOff(row, loaded);
+        const auto kept = loaded.size(), keptStyles = npc.bases.size();
+        {
+            std::unique_lock lk(g_lock);
+            g_values.swap(loaded);
+            RefreshCachesLocked();
+            g_npc = std::move(npc);
             g_epoch.fetch_add(1, std::memory_order_relaxed);
+            g_generation.fetch_add(1, std::memory_order_release);
+        }
+        if (lengthVersion) {
             spdlog::info("hair length: {} character(s) loaded from the save (record version {}), {} dropped; the player's length {:.2f}{}, "
-                         "uneven ends {:.2f}, thin ends {:.2f}, curl {:.2f}, grease {:.2f}", kept, version, dropped, For(kPlayer),
+                         "uneven ends {:.2f}, thin ends {:.2f}, curl {:.2f}, grease {:.2f}", kept, lengthVersion, dropped, For(kPlayer),
                          HasOwn(kPlayer) ? "" : " (the default)", For(kPlayer, Kind::kVariation), For(kPlayer, Kind::kTaper),
                          For(kPlayer, Kind::kCurl), For(kPlayer, Kind::kGrease));
         }
+        if (seen || !off.empty()) spdlog::info("NPC hair: {} saved bases, {} exclusions read", keptStyles, off.size());
     });
 }
 
@@ -377,9 +441,11 @@ void OnRevert(SKSE::SerializationInterface*) {
         {
             std::unique_lock lk(g_lock);
             g_values.clear();
+            g_npc = {};
             RefreshCachesLocked();
+            g_epoch.fetch_add(1, std::memory_order_relaxed);
+            g_generation.fetch_add(1, std::memory_order_release);
         }
-        g_epoch.fetch_add(1, std::memory_order_relaxed);
     });
 }
 
@@ -396,7 +462,7 @@ void InstallSerialization() {
     intfc->SetRevertCallback(OnRevert);
     intfc->SetSaveCallback(OnSave);
     intfc->SetLoadCallback(OnLoad);
-    spdlog::info("installed: co-save record 'HLEN' (hair length per character)");
+    spdlog::info("installed: co-save records 'HLEN' (per character), 'HNPC' (NPC base styles), 'HNOF' (NPC exclusions)");
 }
 
 void InstallEvents() {
@@ -477,10 +543,83 @@ std::vector<RE::FormID> NpcIDs() {
     return ids;
 }
 
+std::optional<NpcStyle> BaseStyle(RE::FormID base) {
+    std::shared_lock lk(g_lock);
+    const auto it = g_npc.bases.find(base);
+    if (it == g_npc.bases.end()) return std::nullopt;
+    return it->second;
+}
+
+NpcStyle ActorStyle(RE::FormID actor) {
+    std::shared_lock lk(g_lock);
+    NpcStyle style;
+    if (const auto it = g_values.find(actor); it != g_values.end()) {
+        for (std::size_t i = 0; i < kKinds; ++i)
+            if (std::isfinite(it->second[i])) style.values[i] = it->second[i];
+    }
+    style.disabled = g_npc.offActors.contains(actor);
+    return style;
+}
+
+bool SetActorOff(RE::FormID actor, RE::FormID base, bool disabled, std::uint32_t generation) {
+    std::unique_lock lk(g_lock);
+    if (generation != g_generation.load(std::memory_order_relaxed) || (disabled && !base) ||
+        !g_npc.setActorOff(actor, base, disabled)) return false;
+    g_epoch.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+std::vector<style_io::Off> ActorExclusions() {
+    std::shared_lock lk(g_lock);
+    std::vector<style_io::Off> rows;
+    rows.reserve(g_npc.offActors.size());
+    for (auto [id, base] : g_npc.offActors) rows.push_back({id, style_io::Scope::Actor, base});
+    std::sort(rows.begin(), rows.end(), [](auto a, auto b) { return a.id < b.id; });
+    return rows;
+}
+
+bool SaveNpcStyle(RE::FormID id, bool individual, NpcStyle style, std::uint32_t generation, RE::FormID owner) {
+    if (!style_io::ValidBase(id) || !style_io::Normalize(style.values)) return false;
+    std::unique_lock lk(g_lock);
+    if (generation != g_generation.load(std::memory_order_relaxed)) return false;
+    if (individual) {
+        auto it = g_values.find(id);
+        if (it == g_values.end() || style.hair) return false;
+        if (style.disabled) {
+            if (!owner && g_npc.offActors.contains(id)) owner = g_npc.offActors.at(id);
+            if (!g_npc.setActorOff(id, owner, true)) return false;
+        } else g_npc.offActors.erase(id);
+        if (style.defaults()) {
+            g_values.erase(it);
+            g_others.fetch_sub(1, std::memory_order_release);
+        } else it->second = style.values;
+    } else if (!g_npc.setBase(id, style)) {
+        return false;
+    }
+    g_epoch.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+style_io::Settings NpcSettings() {
+    std::shared_lock lk(g_lock);
+    return g_npc;
+}
+
+std::vector<RE::FormID> BaseIDs() {
+    std::shared_lock lk(g_lock);
+    std::vector<RE::FormID> ids;
+    ids.reserve(g_npc.bases.size());
+    for (const auto& entry : g_npc.bases) ids.push_back(entry.first);
+    return ids;
+}
+
+std::uint32_t GameGeneration() { return g_generation.load(std::memory_order_acquire); }
+
 void Clear(RE::FormID actor) {
     {
         std::unique_lock lk(g_lock);
         if (g_values.erase(actor) == 0) return;
+        g_npc.offActors.erase(actor);
         if (actor == kPlayer) {
             for (auto& own : g_playerOwn) own.store(false, std::memory_order_release);
         } else {

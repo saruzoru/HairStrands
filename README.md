@@ -1,65 +1,54 @@
 # Saru Hair Strands
 
-SKSE plugin for Skyrim SE/AE (Skyrim VR built in, never run). Moves hair made of single strands: wind, running, hits,
-contact with the head, body, headgear, armour and capes, rain and water. Close to the camera it draws two more
-layers of strands. Loose hair can grow longer on the player and selected NPCs. Settings in `SKSE/Plugins/HairStrands.ini` or, with SKSE
-Menu Framework, in game (F1).
+Hair Strands moves individual strands on converted Skyrim hairstyles. The player and nearby NPCs can use GPU or Classic rendering. Wind, movement, contact, headgear and water affect the hair.
 
-**NPC hair length (experimental)** starts with an empty list. Open Hair Strands in F1 and add a nearby NPC.
-Set length, uneven ends, thin ends, curl and grease for that NPC. Save the game to keep the list.
-Up to 16 selected NPCs use separate slots. Visible NPCs keep priority outside the usual count and distance limits.
-Use the matching Core package for the four NPC extension templates.
+Install Core and Vanilla Hairstyles from Nexus Mods. Keep Faster HDT-SMP enabled. The optional Unlocked Hairstyles pack needs the original Vanilla Hair Remake Unlocked ESP and BSA. The meshes have separate permissions and are distributed on Nexus Mods.
 
-During OStim scenes, loose strands settle when the actor rests with their head sideways. Turning the head or getting up restores normal movement.
+## Settings
 
-The plugin moves hair whose mesh carries its strand tag. Those meshes are part of the mod's download and are not in
-this repository.
+With SKSE Menu Framework, press F1 and open Hair Strands. General settings also live in `SKSE/Plugins/HairStrands.ini`.
 
-Skyrim VR: the build includes it (`ENABLE_SKYRIM_VR=ON`) but it has never been run. It needs VR Address Library for
-SKSEVR. The render hook (motion vectors and the water film on wet hair) is off in VR.
+- **Hair** selects the renderer, quality, length, curl, grain and reflections. GPU hair uses up to 12 followers per guide with the Author preset. Unsupported draws use Classic.
+- **Movement** sets the hair’s response to turns, movement and impacts. The two Author buttons restore their respective groups of settings.
+- **Wind and water** adjusts wind, soaking, drying and drips.
+- **Helmets and clothes** controls fit and contact. Hoods can hide hair, show bangs or leave the hair visible.
+- **NPCs and speed** sets actor limits and can restrict the system to followers.
+- **NPC hair** previews hairstyles on the selected head, edits individual styles and can turn off strands for one NPC. Save the game to keep character changes.
+- **Help** includes a hair report for bug reports.
+
+Loose hair settles when an actor rests on their side during an OStim scene. OStim is optional.
+
+## Compatibility
+
+Use SKSE and Address Library for your game version. Tested on Skyrim AE 1.6.1170. The renderer still needs an SE 1.5.97 test.
+
+Skyrim VR: built in, never run. VR uses Classic and requires VR Address Library for SKSEVR. The render hook, motion vectors and wet film are disabled in VR. Please report VR results.
 
 ## Build
 
-Requirements: Windows x64, Visual Studio with the C++ desktop workload (C++23), CMake 3.25+, Ninja and vcpkg.
+Use Windows x64, Visual Studio with the C++ desktop workload and C++23 support, CMake 3.25 or later, Ninja and vcpkg.
 
-1. Clone [CommonLibSSE-NG](https://github.com/alandtse/CommonLibSSE-NG) v16.7.0 with its submodules (OpenVR, for Skyrim VR)
-   into `extern/CommonLibSSE-NG`, or set `HS_COMMONLIB_DIR` to an existing checkout.
-2. Set `VCPKG_ROOT` and install the packages:
+1. Clone [CommonLibSSE-NG](https://github.com/alandtse/CommonLibSSE-NG) v16.7.0 with submodules into `extern/CommonLibSSE-NG`, or set `HS_COMMONLIB_DIR` to a checkout with OpenVR.
+2. Set `VCPKG_ROOT` to your vcpkg checkout.
+3. In an x64 developer prompt, run the following commands.
 
-```
-"%VCPKG_ROOT%\vcpkg.exe" install spdlog fmt directxtk directxmath rapidcsv --triplet x64-windows-static-md
-```
-
-3. From a VS x64 developer prompt:
-
-```
+```bat
+"%VCPKG_ROOT%\vcpkg.exe" install spdlog fmt directxtk directxtex directxmath rapidcsv --triplet x64-windows-static-md
 build.cmd
 ```
 
-Output: `build/HairStrands.dll`. Install layout:
+The build produces `build/HairStrands.dll`. Install it and `HairStrands.ini` in `SKSE/Plugins` alongside the Core runtime assets.
 
-```
-SKSE/Plugins/HairStrands.dll
-SKSE/Plugins/HairStrands.ini        (from HairStrands.ini)
-```
+## Source
 
-## Source layout
-
-- `src/strand_sim.*`, `src/solver_pool.h`: strand solver, on worker threads.
-- `src/strand_hang.*`, `src/ext_game.*`: added hair length.
-- `src/layers.*`, `src/layers_game.*`: the close-up strands.
-- `src/head_sdf.*`, `src/helmet.*`, `src/helmet_shell.*`, `src/torso_shell.*`, `src/shell_game.*`, `src/pad_field.h`: head, headgear and armour contact.
-- `src/cape_link.*`: contact with capes moved by Dynamic Cloaks.
-- `src/world.*`, `src/wet_rules.h`: wind, rain, water, wetness.
-- `src/render.*`, `src/hair_mv.*`, `src/tan_gpu.*`: motion vectors, wet film, highlights.
-- `src/npc_hair_override.*`: hairstyle overrides.
-- `src/npc_length.h`: priority for saved NPCs.
-- `src/menu.*`, `src/length_ui.*`, `src/config.*`: settings, RaceMenu sliders.
-- `src/hair_report.*`: the hair report for bug reports.
+- `strand_sim`, `solver_pool`, `strand_hang` and `ext_game` handle strand movement and added length.
+- `gpu_game`, `gpu_fibers`, `gpu_shaders`, `render` and `layers_game` draw the hair.
+- `helmet`, `head_sdf`, `torso_shell` and `cape_link` handle contact.
+- `npc_catalog`, `npc_portrait`, `npc_style_io`, `menu` and `length_ui` handle previews, controls and saved styles.
 
 ## License
 
 Copyright (C) 2026 Saruzoru
 
 GPL-3.0-or-later. See [LICENSE](LICENSE). This program is distributed without any warranty.
-Statically links CommonLibSSE-NG (GPL-3.0-or-later). The hair meshes have their own permissions.
+The plugin links CommonLibSSE-NG, DirectX Tool Kit, DirectXTex, fmt and spdlog.

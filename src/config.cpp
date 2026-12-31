@@ -60,11 +60,11 @@ void HairLengthOffSet(std::string& list, const std::string& hair, bool off) {
 }
 
 Config& Cfg() {
-    static Config c;
+    static Config c = DefaultConfig();
     return c;
 }
 
-hs::Params DefaultMotion() {
+static hs::Params NormalMotion() {
     hs::Params p;
     p.freedomTip = 2.28f;
     p.freedomGamma = 1.41f;
@@ -98,11 +98,10 @@ hs::Params DefaultMotion() {
 }
 
 bool LoadConfig(Config& cfg) {
+    cfg = DefaultConfig();
     std::ifstream f(kIniPath);
     if (!f) {
         spdlog::warn("Cannot read HairStrands.ini");
-        cfg.p = DefaultMotion();
-        cfg.rainSoakTime = 90.0f;
         return false;
     }
     std::unordered_map<std::string, std::string> kv;
@@ -148,6 +147,28 @@ bool LoadConfig(Config& cfg) {
     B("bTestLines", cfg.testLines);
     B("bHairMotionVectors", cfg.hairMotionVectors);
     B("bHairMVDebug", cfg.hairMVDebug);
+    const auto gpuSwitch = [&](const char* key, bool& value) {
+        const auto it = kv.find(key);
+        if (it != kv.end() && (it->second == "0" || it->second == "1")) value = it->second == "1";
+    };
+    gpuSwitch("bGPUHair", cfg.gpuHair);
+    if (auto it = kv.find("iGPUFollowers"); it != kv.end()) {
+        for (int n : Config::kGpuFollowerCounts)
+            if (it->second == std::to_string(n)) cfg.gpuFollowers = n;
+    }
+    gpuSwitch("bGPUSmooth", cfg.gpuSmooth);
+    gpuSwitch("bGPUTaper", cfg.gpuTaper);
+    gpuSwitch("bGPUDensity", cfg.gpuDensity);
+    gpuSwitch("bGPUStrandMaterial", cfg.gpuStrandMaterial);
+    F("fGPUCoarseness", cfg.gpuCoarseness, 0.f, 1.f);
+    F("fGPUGrain", cfg.gpuGrain, 0.f, 1.5f);
+    gpuSwitch("bGPUReflections", cfg.gpuReflections);
+    F("fGPUSheen", cfg.gpuSheen, 0.f, 2.f);
+    F("fGPUHighlight", cfg.gpuHighlight, 0.f, 2.f);
+    F("fGPULuster", cfg.gpuLuster, 0.f, 2.f);
+    F("fGPURimLight", cfg.gpuRimLight, 0.f, 2.f);
+    gpuSwitch("bGPUNPCs", cfg.gpuNpcs);
+    gpuSwitch("bGPUAdaptive", cfg.gpuAdaptive);
     I("iLogEverySeconds", cfg.logEverySeconds, 0, 3600);
     if (auto it = kv.find("iHairReportKey"); it != kv.end()) {
         try { cfg.hairReportKey = std::clamp(std::stoi(it->second, nullptr, 0), 0, 255); } catch (...) {}
@@ -158,6 +179,8 @@ bool LoadConfig(Config& cfg) {
     F("fFillFreedomScale", p.fillFreedomScale, 0.0f, 1.0f);
     F("fStiffness", p.stiffness, 0.0f, 2000.0f);
     F("fDamping", p.damping, 0.0f, 100.0f);
+    B("bMotionPreview", p.motionPreview);
+    F("fTurnSwing", p.turnSwing, 0.0f, 1.25f);
     F("fInertia", p.inertia, 0.0f, 1.0f);
     F("fLimitSoftness", p.limitSoftness, 0.0f, 20.0f);
     F("fBend", p.bend, 0.0f, 1.0f);
@@ -251,6 +274,16 @@ bool LoadConfig(Config& cfg) {
     F("fFadeEnd", p.fadeEnd, 1.0f, 20000.0f);
     F("fFadeAmount", p.fadeAmount, 0.0f, 1.0f);
     B("bLiveTangents", cfg.liveTangents);
+    if (const auto it = kv.find("iPlayerGuideCount"); it != kv.end()) {
+        const auto& v = it->second;
+        cfg.guideCount = v == "256" ? 256 : v == "512" ? 512 : v == "1024" ? 1024 : 0;
+    }
+    if (const auto it = kv.find("iPlayerPhysicsHz"); it != kv.end()) {
+        const auto& v = it->second;
+        cfg.physicsHz = v == "30" ? 30 : v == "45" ? 45 : v == "60" ? 60 : v == "90" ? 90 : 0;
+    }
+    F("fPlayerLayerDensity", cfg.layerDensity, 0.0f, 1.0f);
+    I("iTangentInterval", cfg.tangentInterval, 1, 4);
     F("fFaceCamera", cfg.faceCamera, 0.0f, 1.0f);
     F("fMinPixelWidth", cfg.minPixelWidth, 0.0f, 4.0f);
     I("iShadingNormals", cfg.shadingNormals, -1, 1);
@@ -275,6 +308,10 @@ bool LoadConfig(Config& cfg) {
     F("fHairGrease", cfg.hairGreaseDefault, 0.0f, 1.0f);
     {
         auto& hg = cfg.hang;
+        F("fHairLengthWaves", hg.waves, 0.f, 1.5f);
+        F("fHairLengthLockSeparation", hg.lockSeparation, 0.f, 1.5f);
+        F("fHairLengthLayeredEnds", hg.layeredEnds, 0.f, 1.5f);
+        F("fHairLengthFlyaways", hg.flyaways, 0.f, 1.5f);
         F("fHairLengthEnd", hg.endZ, -60.0f, -8.0f);
         F("fHairLengthRagged", hg.ragged, 0.0f, 6.0f);
         F("fHairLengthWidth", hg.width, 0.05f, 1.0f);
@@ -314,6 +351,7 @@ bool LoadConfig(Config& cfg) {
     F("fGuideWeight", p.guideWeight, 0.0f, 2.0f);
     F("fGuideWind", p.guideWind, 0.0f, 3.0f);
     B("bNPCs", cfg.npcs);
+    B("bNPCFollowersOnly", cfg.npcFollowersOnly);
     B("bSeranaHair", cfg.seranaHair);
     F("iMaxNPCs", cfg.npcMax, 0.0f, 16.0f);
     F("fNPCDistance", cfg.npcDistance, 100.0f, 8000.0f);
@@ -338,10 +376,42 @@ bool LoadConfig(Config& cfg) {
     return true;
 }
 
+const Config& NormalConfig() {
+    static const Config normal = [] {
+        Config c;
+        c.p = NormalMotion();
+        c.rainSoakTime = 90.f;
+        return c;
+    }();
+    return normal;
+}
+
 Config DefaultConfig() {
-    Config c;
-    c.p = DefaultMotion();
-    c.rainSoakTime = 90.0f;
+    Config c = NormalConfig();
+    c.gpuHair = true;
+    c.gpuFollowers = 12;
+    c.gpuGrain = 1.5f;
+    c.gpuCoarseness = 1.f;
+    c.guideCount = 0;
+    c.physicsHz = 0;
+    c.layerDensity = 1.f;
+    c.tangentInterval = 1;
+    c.layerDistance = 400.f;
+    c.layerMinPixelsPlayer = .8f;
+    c.npcMax = 8.f;
+    c.npcFullRate = 4.f;
+    c.npcDistance = 1400.f;
+    c.wetShine = .87f;
+    c.coatIntensity = .58f;
+    c.p.freedomTip = 1.2f;
+    c.p.stiffness = 45.f;
+    c.p.damping = 6.5f;
+    c.p.inertia = .22f;
+    c.p.weight = .69f;
+    c.p.lockClumping = .44f;
+    c.p.flyaway = .5f;
+    c.hang.inertia = .45f;
+    c.hang.damping = 4.5f;
     return c;
 }
 
@@ -420,6 +490,11 @@ Sheet Write(const Config& c) {
     s.Put("bRaceMenuExperimental", c.raceMenuRows);
     s.Note("hairstyles that do not get longer, separated by commas. Example: HairMaleNord01,HairFemaleNord05");
     s.Put("sHairLengthOff", c.hairLengthOff);
+    s.Note("Shape of the added length for all characters. Each setting runs from 0 to 1.5. Default 1.");
+    s.Put("fHairLengthWaves", h.waves);
+    s.Put("fHairLengthLockSeparation", h.lockSeparation);
+    s.Put("fHairLengthLayeredEnds", h.layeredEnds);
+    s.Put("fHairLengthFlyaways", h.flyaways);
     s.Note("how far down hair reaches at full length, in units from the head (-29 middle of the back, -43 just above the buttocks)");
     s.Put("fHairLengthEnd", h.endZ);
     s.Note("how uneven the ends are with the Uneven ends slider at 0 (units)");
@@ -474,6 +549,10 @@ Sheet Write(const Config& c) {
     s.Put("fStiffness", p.stiffness);
     s.Note("how soon they stop swinging (higher = sooner)");
     s.Put("fDamping", p.damping);
+    s.Note("Use the experimental movement solver. 0 restores the checkpoint motion.");
+    s.Put("bMotionPreview", p.motionPreview);
+    s.Note("Extra swing when turning or changing speed. 0 keeps the previous bend limit. Range 0 to 1.25.");
+    s.Put("fTurnSwing", p.turnSwing);
     s.Note("how far they trail behind when you start, stop or turn (0 to 1)");
     s.Put("fInertia", p.inertia);
     s.Note("strands slow down before they reach their limit (0 = they stop dead)");
@@ -514,6 +593,14 @@ Sheet Write(const Config& c) {
     s.Put("fFlyawayFreedom", p.flyawayFreedom);
     s.Note("shine follows the strands as they move. 0: it stays where it is, which saves CPU time");
     s.Put("bLiveTangents", c.liveTangents);
+    s.Note("Experimental. Simulate 256, 512 or 1024 strands on your hair. 0 simulates all strands.");
+    s.Put("iPlayerGuideCount", c.guideCount);
+    s.Note("Experimental. Hair physics limit in Hz. 30, 45, 60, 90 or 0 for Auto. Added length, headgear and shaped hair can use Auto.");
+    s.Put("iPlayerPhysicsHz", c.physicsHz);
+    s.Note("Experimental. Share of extra strands on your hair. 0 hides them. 1 keeps the usual density. RaceMenu shows 100% while enabled.");
+    s.Put("fPlayerLayerDensity", c.layerDensity);
+    s.Note("Experimental. Update shine every 1 to 4 poses when bLiveTangents is on.");
+    s.Put("iTangentInterval", c.tangentInterval);
     s.Note("light on strands that are turned to the camera: -1 = chosen by the mod, 0 = as if the hair faced the camera, 1 = as on\n"
            "the original hair. The mod takes 1 without Community Shaders and 0 with it");
     s.Put("iShadingNormals", c.shadingNormals);
@@ -714,6 +801,8 @@ Sheet Write(const Config& c) {
     s.Head("[NPCs]");
     s.Note("NPCs near the camera get strand hair if there is a strand version of their hairstyle. The others keep their normal hair");
     s.Put("bNPCs", c.npcs);
+    s.Note("Only current followers can use strand hair. This also applies to Serana, saved NPCs and NPC Hair files.");
+    s.Put("bNPCFollowersOnly", c.npcFollowersOnly);
     s.Note("Serana wears her Dawnguard braids with her current face, even with NPC strands off. Set to 0 to keep her usual hair.");
     s.Put("bSeranaHair", c.seranaHair);
     s.Note("how many at once (0 = only you)");
@@ -739,10 +828,38 @@ Sheet Write(const Config& c) {
            ".ini file in Data\\SKSE\\Plugins\\HairStrands\\NPC Hair:\n"
            "  <plugin of the NPC>|<form ID> = <plugin of the hair>|<form ID>   (or the editor ID of the hair)\n"
            "  Dawnguard.esm|002B6C = Dawnguard.esm|00D95D\n"
-           "Such an NPC always has strand hair, at any distance, on top of iMaxNPCs, and also with bNPCs=0. The files are read when\n"
-           "the game starts; HairStrands.log says what was found in them.");
+           "These assignments can exceed iMaxNPCs and work with bNPCs=0. Followers only and individual exclusions still apply.\n"
+           "The game reads the files at startup. HairStrands.log lists the assignments.");
 
     s.Head("[Renderer]");
+    s.Note("0 = Classic, 1 = GPU (experimental, SE/AE only). Hair uses Classic if GPU rendering is unavailable.");
+    s.Put("bGPUHair", c.gpuHair);
+    s.Note("Extra strands per simulated strand on the GPU. Choose 2, 4, 8 or 12.");
+    s.Put("iGPUFollowers", c.gpuFollowers);
+    s.Note("Smooth the curves, thin the tips and shade dense hair.");
+    s.Put("bGPUSmooth", c.gpuSmooth);
+    s.Put("bGPUTaper", c.gpuTaper);
+    s.Put("bGPUDensity", c.gpuDensity);
+    s.Note("Use the strand texture and fine highlights on tinted hair. Off keeps the original texture.");
+    s.Put("bGPUStrandMaterial", c.gpuStrandMaterial);
+    s.Put("fGPUCoarseness", c.gpuCoarseness);
+    s.Note("Light and dark streaks from the original texture in GPU hair. 0 to 1.5, default 1.5. Requires Strand texture.");
+    s.Put("fGPUGrain", c.gpuGrain);
+    s.Note("Switch off the extra reflections without changing the four sliders.");
+    s.Put("bGPUReflections", c.gpuReflections);
+    s.Note("GPU reflections, 0 to 2 each. 1 is normal. Sheen is the soft reflection across a lock.");
+    s.Put("fGPUSheen", c.gpuSheen);
+    s.Note("Narrow band of light across curved strands.");
+    s.Put("fGPUHighlight", c.gpuHighlight);
+    s.Note("Soft reflection along the length of the hair.");
+    s.Put("fGPULuster", c.gpuLuster);
+    s.Note("Light on the edges of hair lit from behind or the side.");
+    s.Put("fGPURimLight", c.gpuRimLight);
+    s.Note("Use the GPU for nearby NPCs too.");
+    s.Put("bGPUNPCs", c.gpuNpcs);
+    s.Note("Draw fewer extra strands as the camera moves away.");
+    s.Put("bGPUAdaptive", c.gpuAdaptive);
+    s.Gap();
     s.Note("hair casts shadows on the face and body, and shadows fall on the hair");
     s.Put("bCastShadows", c.castShadows);
     s.Put("bReceiveShadows", c.receiveShadows);

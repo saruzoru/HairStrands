@@ -14,6 +14,7 @@
 #include <vector>
 
 namespace hsp::report { struct Shape; }
+namespace hsp::gpu { struct Style; }
 
 namespace hsp::ext {
 struct Set;
@@ -77,6 +78,8 @@ void Run(Set& s, const hs::StrandSim& sim, const std::vector<hs::M34>& mats, flo
          const hs::FrameInput& in, hs::split::SplitHair* split = nullptr);
 
 void Present(Set& s, layers::D3D d3d, hs::split::SplitHair* split = nullptr);
+
+void UpdateGpu(Set& s, bool enabled, hsp::gpu::Style style, const hs::StrandSim* parent=nullptr);
 
 void Pace(Set& s, bool paced, double time, double want, bool cut, bool parallel);
 void Place(Set& s, double want);

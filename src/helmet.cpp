@@ -937,6 +937,9 @@ struct FitEval {
     float tuck = 0.0f;
     float push = 0.0f;
     bool hide = false;
+    bool crown = false;
+    bool brow = false;
+    bool opening = false;
 };
 
 float SafeHeadFloor(float tHit, float tHead) {
@@ -958,7 +961,7 @@ float TuckFromDepth(float depth, float margin) {
 }
 
 FitEval EvaluatePoint(const hs::V3& V, const hs::V3& O, const MeshBVH& helmetBVH, const MeshBVH& headBVH,
-                      const RimProfile& rim, bool hoodTrim, const Config& cfg) {
+                      const RimProfile& rim, bool hoodTrim, const Config& cfg, bool strand = false) {
     FitEval res{V, 0.0f, 0.0f, false};
     if (hoodTrim) {
         if (V.z < O.z - 8.0f || (V.y < O.y - 1.5f && V.z < O.z - 1.5f) || V.y < O.y - 6.0f) {
@@ -979,13 +982,29 @@ FitEval EvaluatePoint(const hs::V3& V, const hs::V3& O, const MeshBVH& helmetBVH
     const bool hasHead = !headBVH.empty() && headBVH.intersectFarthest(ro, dir, distV + 4.0f, tHead);
 
     float tHit = 0.0f;
-    if (helmetBVH.intersectClosest(ro, dir, distV + margin, tHit)) {
-        const float tFit = FitTuckRadius(tHit, tHead, hasHead, distV, margin);
+    const bool brow = strand && hoodTrim && hasHead && dir.y > 0.43f && dir.z > 0.14f;
+    const float reach = distV + (brow ? std::max(margin, 4.0f) : margin);
+    const bool covered = helmetBVH.intersectClosest(ro, dir, reach, tHit);
+    if (brow) {
+        float outer = tHit;
+        res.opening = !covered;
+        res.brow = !covered || tHit >= tHead + 0.36f ||
+            (helmetBVH.intersectFarthest(ro, dir, reach, outer) && outer >= tHead + 0.36f);
+        if (res.brow && !covered && distV < tHead + 0.16f && distV > tHead - 0.45f)
+            res.pos = ro + dir * (tHead + 0.16f);
+    }
+    if (covered && tHit <= distV + margin) {
+        float tFit = FitTuckRadius(tHit, tHead, hasHead, distV, margin);
+        if (res.brow) tFit = std::max(tFit, tHead + 0.18f);
         if (tFit < distV) {
             res.pos = ro + dir * tFit;
             res.push = distV - tFit;
+        } else if (res.brow && distV > tHead - 0.45f) {
+            res.pos = ro + dir * tFit;
         }
         res.tuck = TuckFromDepth(distV - (tHit - margin), margin);
+
+        res.crown = dir.z >= 0.5f;
         return res;
     }
 
@@ -1595,6 +1614,7 @@ void HelmetDebugSnapshot(RE::Actor* actor, RE::BSDynamicTriShape* hairShape, con
         return d.shell->query(x, q) && q.r > q.out - oc + 0.05f;
     };
     std::size_t expC = 0, expM = 0, expE = 0, strandsX = 0, bySide[3] = {0, 0, 0}, expUnder = 0;
+    std::size_t exposedCrown = 0;
     const auto& sides = sim.shellSides();
     if (d.under.size() != d.fit.size()) {
         d.under.assign(d.fit.size(), 0);
@@ -1605,12 +1625,16 @@ void HelmetDebugSnapshot(RE::Actor* actor, RE::BSDynamicTriShape* hairShape, con
     }
     for (std::uint32_t s = 0; s < S; ++s) {
         bool any = false;
-        for (std::uint32_t j = 1; j < P; ++j) {
+        for (std::uint32_t j = 0; j < P; ++j) {
             const std::size_t i = std::size_t(s) * P + j;
             const hs::V3 a = hv[2 * i], b = hv[2 * i + 1], c = (a + b) * 0.5f;
-            const hs::V3 c0 = (hv[2 * (i - 1)] + hv[2 * (i - 1) + 1]) * 0.5f;
-            const bool ec = exposed(c), em = exposed((c0 + c) * 0.5f);
+            const bool ec = exposed(c);
             const int ee = int(exposed(a)) + int(exposed(b));
+            const hs::V3 ray = c - d.shell->origin();
+            if ((ec || ee) && ray.z >= 0.5f * hs::len(ray) && hs::dot(b - a, b - a) > 1.e-10f) ++exposedCrown;
+            if (!j) continue;
+            const hs::V3 c0 = (hv[2 * (i - 1)] + hv[2 * (i - 1) + 1]) * 0.5f;
+            const bool em = exposed((c0 + c) * 0.5f);
             expC += ec; expM += em; expE += std::size_t(ee);
             if (ec && i < sides.size() && sides[i] < 3) ++bySide[sides[i]];
             if (ec && i < d.under.size() && d.under[i]) ++expUnder;
@@ -1632,9 +1656,10 @@ void HelmetDebugSnapshot(RE::Actor* actor, RE::BSDynamicTriShape* hairShape, con
     const hs::Stats& stt = sim.stats();
     spdlog::info("helmet dump: '{}' snapshot {} at {:.1f} s: on top of the helmet {} strand points, {} segment midpoints, {} ribbon "
                  "edges in {} strands; shell in the solver {} (last step: {} points moved, largest move {:.2f}, {:.3f} ms thread "
-                 "time; the step {:.2f} ms); of the points: fitted under the shell {}, kept under {}, kept outside {}, free {}; {:.1f} ms",
+                 "time; the step {:.2f} ms); of the points: fitted under the shell {}, kept under {}, kept outside {}, free {}; {:.1f} ms, "
+                 "exposed crown rows with width {}",
                  ActorName(actor), d.snaps, tSec, expC, expM, expE, strandsX, sim.hasHelmetShell() ? "yes" : "no", stt.shellMoved,
-                 stt.maxPushShell, stt.msShell, stt.msStep, expUnder, bySide[1], bySide[2], bySide[0], ms);
+                 stt.maxPushShell, stt.msShell, stt.msStep, expUnder, bySide[1], bySide[2], bySide[0], ms, exposedCrown);
     ++d.snaps;
 }
 
@@ -2073,15 +2098,22 @@ void SyncActor(RE::Actor* actor, RE::BSDynamicTriShape* hairShape, hs::StrandSim
     std::vector<hs::V3> deltaSkin(N);
     std::vector<float> tuck(N, 0.0f);
     std::vector<std::uint8_t> hide(N, 0);
+    std::vector<std::uint8_t> crown(N, 0);
+    std::vector<std::uint8_t> opening(hoodTrim ? N : 0, 0);
     std::size_t pinnedCount = 0, partCount = 0, hiddenCount = 0;
     float deepest = 0.0f;
     const bool dbg = cfg.helmetDump && id == 0x14;
     std::vector<hs::V3> fitHead(dbg ? N : 0);
     for (std::size_t i = 0; i < N; ++i) {
-        const FitEval ev = EvaluatePoint(Vhead[i], O, helmetBVH, headBVH, rim, hoodTrim, cfg);
+        const FitEval ev = EvaluatePoint(Vhead[i], O, helmetBVH, headBVH, rim, hoodTrim, cfg, true);
         if (dbg) fitHead[i] = ev.pos;
         tuck[i] = ev.tuck;
         hide[i] = ev.hide ? 1 : 0;
+        crown[i] = ev.crown ? hs::StrandSim::kCoveredCrown : 0;
+        if (ev.brow) {
+            opening[i] = ev.opening;
+            crown[i] |= hs::StrandSim::kHoodBrow;
+        }
         if (ev.hide) {
             deltaSkin[i] = {};
             ++hiddenCount;
@@ -2091,6 +2123,30 @@ void SyncActor(RE::Actor* actor, RE::BSDynamicTriShape* hairShape, hs::StrandSim
             deepest = std::max(deepest, ev.push);
             if (ev.tuck >= 0.99f) ++pinnedCount;
             else if (ev.tuck > 0.01f) ++partCount;
+        }
+    }
+
+    if (hoodTrim) {
+        for (std::size_t i = 0; i < N; ++i) {
+            if (!(crown[i] & hs::StrandSim::kHoodBrow) || opening[i]) continue;
+            const std::size_t j = i % P;
+            if ((j && opening[i - 1]) || (j + 1 < P && opening[i + 1]))
+                crown[i] = hs::StrandSim::kHoodBrow;
+            else
+                crown[i] &= hs::StrandSim::kCoveredCrown;
+        }
+
+        const auto& ribbon = sim.restVerts();
+        if (P >= 3 && ribbon.size() >= 2 * N) {
+            auto width = [&](std::size_t i) { return hs::len(ribbon[2*i + 1] - ribbon[2*i]); };
+            for (std::size_t first = 0; first < N; first += P) {
+                if (!opening[first] || width(first) >= 0.25f * width(first + 1)) continue;
+                const std::size_t lip = first + (opening[first + 1] ? 2 : 1);
+                if (opening[lip] || !(crown[lip] & hs::StrandSim::kHoodBrow)) continue;
+                const hs::V3 run = Vhead[lip] - Vhead[first];
+                if (run.z < -0.15f * hs::len(run) || run.y >= 0.0f) continue;
+                for (std::size_t i = first; i <= lip; ++i) crown[i] |= hs::StrandSim::kCoveredCrown;
+            }
         }
     }
 
@@ -2141,7 +2197,8 @@ void SyncActor(RE::Actor* actor, RE::BSDynamicTriShape* hairShape, hs::StrandSim
         }
     }
     const float keptMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - keptStart).count();
-    sim.setHelmetFit(deltaSkin, tuck, hide, originSkin, braidTufts);
+    if (dbg) spdlog::info("helmet dump: {} rows under the crown", std::count(crown.begin(), crown.end(), std::uint8_t{1}));
+    sim.setHelmetFit(deltaSkin, tuck, hide, originSkin, braidTufts, std::move(crown));
     if (simOwnsKept) {
         sim.setKeptHelmetFit(kDelta, kTuck, kHide);
 

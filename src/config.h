@@ -68,11 +68,27 @@ struct Config {
     bool coatPass = true;
     float coatIntensity = 1.0f;
     float coatGloss = 60.0f;
-    float shadeLight = 1.0f;
+    float shadeLight = 0.0f;
     float coatSky = 0.4f;
 
     bool castShadows = true;
     bool receiveShadows = true;
+    bool gpuHair = false;
+    static constexpr int kGpuFollowerCounts[] = {2, 4, 8, 12};
+    int gpuFollowers = 4;
+    bool gpuSmooth = true;
+    bool gpuTaper = true;
+    bool gpuDensity = true;
+    bool gpuStrandMaterial = true;
+    float gpuCoarseness = .55f;
+    float gpuGrain = 1.f;
+    bool gpuReflections = true;
+    float gpuSheen = 1.f;
+    float gpuHighlight = 1.f;
+    float gpuLuster = 1.f;
+    float gpuRimLight = 1.f;
+    bool gpuNpcs = true;
+    bool gpuAdaptive = true;
 
     bool testLines = false;
 
@@ -80,6 +96,10 @@ struct Config {
     bool hairMVDebug = false;
 
     bool liveTangents = true;
+    int guideCount = 512;
+    int physicsHz = 60;
+    float layerDensity = 0.5f;
+    int tangentInterval = 3;
 
     float faceCamera = 1.0f;
     float minPixelWidth = 0.75f;
@@ -125,6 +145,7 @@ struct Config {
     hs::HangParams hang;
 
     bool npcs = true;
+    bool npcFollowersOnly = false;
     bool seranaHair = true;
     float npcMax = 6.0f;
     float npcDistance = 1000.0f;
@@ -156,7 +177,7 @@ struct Config {
 };
 
 Config& Cfg();
-hs::Params DefaultMotion();
+const Config& NormalConfig();
 Config DefaultConfig();
 bool LoadConfig(Config& out);
 

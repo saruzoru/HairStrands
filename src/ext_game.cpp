@@ -3,6 +3,8 @@
 
 #include "pch.h"
 #include "ext_game.h"
+#include "drip_clock.h"
+#include "gpu_game.h"
 #include "npc_length.h"
 #include "braid_drape.h"
 #include "hair_report.h"
@@ -272,6 +274,7 @@ struct Part {
     Part(const Part&) = delete;
     Part& operator=(const Part&) = delete;
     ~Part() {
+        if (gpuHandle.ref) gpuHandle.Clear();
         Pool& pl = ThePool(pool);
         for (auto& sl : pl.slots)
             if (sl.user == this) sl.user = nullptr;
@@ -324,6 +327,10 @@ struct Part {
     bool bufTried = false;
     std::uint32_t bufTries = 0, bufNext = 0;
     std::shared_ptr<SlotBuf> buf;
+    gpu::Handle gpuHandle;
+    std::vector<RE::NiPointer<RE::NiAVObject>> gpuBones;
+    std::vector<RE::NiTransform> gpuBind;
+    bool gpuDirty = true;
     std::shared_ptr<hs::tanq::Readback> rbReq;
     hs::TangentRest tanRest;
     std::vector<std::uint8_t> dirty;
@@ -413,12 +420,14 @@ std::vector<SetPtr>& Deferred() {
 std::atomic<bool> g_taskQueued{false};
 
 void SetCulled(Part& s, bool cull) {
+    if (cull && s.gpuHandle.ref) s.gpuHandle.Clear();
     if (!s.shape) return;
     if (s.shape->GetAppCulled() != cull) s.shape->SetAppCulled(cull);
     s.culled = cull;
 }
 
 void ReleaseSlot(Part& s) {
+    s.gpuHandle.Clear();
     Pool& pl = ThePool(s.pool);
     if (s.slot >= 0 && std::size_t(s.slot) < pl.slots.size() && pl.slots[s.slot].user == &s) pl.slots[s.slot].user = nullptr;
     s.slot = -1;
@@ -488,6 +497,7 @@ void UploadNow(Part& s, const std::vector<std::uint8_t>& now) {
     if (auto* q = b.qp.load(std::memory_order_acquire)) hsp::tangpu::Drain(*q);
     static std::vector<std::pair<std::uint32_t, std::uint32_t>> runs;
     hs::dirtyRuns(now.data(), std::uint32_t(now.size()), 16, runs);
+    if (!runs.empty()) s.gpuDirty = true;
     const std::uint32_t per = s.points * 2;
     for (const auto& [a, e] : runs) {
         const std::uint32_t v0 = a * per, v1 = std::min(e * per, b.count);
@@ -513,6 +523,7 @@ void QueueDirty(Part& s, std::uint8_t* dirty, std::uint32_t units, std::uint32_t
     }
     const auto st = b.q->publish(b.data.data(), b.stride, b.count, per, dirty, units, 16);
     if (!st.runs) return;
+    s.gpuDirty = true;
     hsp::tangpu::NotePath(true, ::GetCurrentThreadId(), 0);
     s.upKB += double(st.bytes) / 1024.0;
 }
@@ -531,6 +542,7 @@ bool UploadAll(Part& s, D3D d3d) {
         s.upKB += double(b.count) * b.stride / 1024.0;
     }
     std::fill(s.dirty.begin(), s.dirty.end(), std::uint8_t(0));
+    s.gpuDirty = true;
     ++s.fullUploads;
     if (s.uvHave && !s.fine) {
         b.uvActor = s.actorID;
@@ -783,7 +795,7 @@ void MirrorLook(Part& s) {
             const float dry = cs ? 1.0f : hs::wet::PartLight(t.red / tk, t.green / tk, t.blue / tk, hsp::render::SceneLight(Cfg().shadeLight));
             auto f = [&](float c) {
                 const float pass = k * std::pow(std::max(c / mx, 0.05f), 0.6f * w);
-                return c * (cs ? pass : hs::wet::WetFade(tk, pass, dry));
+                return c * (cs ? pass : hs::wet::WetFade(tk, pass, dry, Cfg().shadeLight));
             };
             t = {f(t.red), f(t.green), f(t.blue)};
         }
@@ -800,6 +812,9 @@ void MirrorLook(Part& s) {
         const bool cast = hp->flags.all(F::kCastShadows), recv = hp->flags.all(F::kReceiveShadows);
         if (ep->flags.all(F::kCastShadows) != cast) ep->SetFlags(F8::kCastShadows, cast);
         if (ep->flags.all(F::kReceiveShadows) != recv) ep->SetFlags(F8::kReceiveShadows, recv);
+        const bool character = hp->flags.all(F::kCharacterLighting);
+        if (hp != ep && s.hangOk && !s.fine && !s.page && ep->flags.all(F::kCharacterLighting) != character)
+            ep->SetFlags(F8::kCharacterLighting, character);
     }
 }
 
@@ -1315,9 +1330,17 @@ bool TipOf(const Set& g, std::uint32_t pick, hs::V3& tip, hs::V3& above) {
         if (!pp || !PartShown(*pp)) continue;
         const std::uint32_t K = pp->hang.strands(), Q = pp->hang.points();
         if (pick >= K) { pick -= K; continue; }
-        if (Q < 4 || !pp->hang.ribbonDrawn(pick)) return false;
-        tip = pp->hang.ribbonPoint(pick, Q - 1);
-        above = pp->hang.ribbonPoint(pick, Q - 4);
+        if (!pp->shape || !pp->skinBone || pp->shape->GetAppCulled() ||
+            pp->shape->GetFlags().any(RE::NiAVObject::Flag::kHidden) || !pp->hang.ribbonDrawn(pick)) return false;
+        {
+            auto& dyn = pp->shape->GetDynamicTrishapeRuntimeData();
+            RE::BSSpinLockGuard guard(dyn.lock);
+            std::size_t end, prior;
+            if (!hs::readDripTip(dyn.dynamicData, dyn.dataSize, pick, Q, false, tip, above, end, prior)) return false;
+        }
+        const auto m = ToM34(pp->skinBone->world * pp->skinToBone);
+        tip = m.point(tip);
+        above = m.point(above);
         return hs::finite(tip) && hs::finite(above);
     }
     return false;
@@ -1730,6 +1753,36 @@ void Present(Set& g, D3D d3d, hs::split::SplitHair* split) {
         if (pp->presents) pp->shownFrames += show ? 1u : 0u;
     }
     g.msMain += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void UpdateGpu(Set& g, bool enabled, gpu::Style style, const hs::StrandSim* parent) {
+    const float loose = style.flyaway;
+    for (auto& pp : g.parts) {
+        Part& s = *pp;
+        if (!enabled || s.culled || s.dead || s.slot < 0 || !s.shape || !s.skinBone ||
+            !s.uvHave || !s.uvUp || !s.buf || !s.buf->target || s.shape->GetAppCulled()) {
+            s.gpuHandle.Clear();
+            continue;
+        }
+        const auto& b = *s.buf;
+        if (b.stride != 28 || b.uvOff != 0 || !b.nbtOk || b.nbtOff != 4 || !b.colOk || b.colOff != 12 ||
+            b.count != s.verts || std::size_t(s.strands) * s.points * 2 != s.verts ||
+            b.data.size() < std::size_t(s.verts) * b.stride) {
+            s.gpuHandle.Clear();
+            continue;
+        }
+        if (s.gpuBones.empty()) {
+            s.gpuBones.push_back(s.skinBone);
+            s.gpuBind.push_back(s.skinToBone);
+        }
+        style.page = bool(s.page);
+        const bool hanging = s.hangOk && !s.fine && !style.page && !style.helmet;
+        style.flyaway = hanging ? loose * s.hang.flyawayScale() : loose;
+        style.lengthWaves = hanging ? s.hang.waveScale() : 1.f;
+        gpu::Update(s.gpuHandle, {s.shape.get(), s.actorID, s.strands, s.points, 0, s.gpuBones, s.gpuBind,
+            {}, b.data, {}, true, s.gpuDirty || !s.gpuHandle.ref, parent, s.uvSeen, s.hangOk ? &s.hang : nullptr}, style);
+        s.gpuDirty = false;
+    }
 }
 
 SetPtr TryAttachFine(AttachIn in, std::string& why, bool* final) {

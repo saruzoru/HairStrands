@@ -72,9 +72,13 @@ inline float TintScaleVanilla(float wet, float darkenVanilla) {
 }
 
 inline constexpr float kDarkFade = 0.05f;
-inline float WetFade(float tint, float pass, float l) {
+
+inline float WetShadowThreshold(float extraAmbient) {
+    return kDarkFade + .12f * (1.f - std::clamp(extraAmbient, 0.f, 1.f));
+}
+inline float WetFade(float tint, float pass, float l, float extraAmbient = 1.f) {
     tint = std::clamp(tint, 0.05f, 1.0f);
-    const float u = std::max(l, 0.0f) / kDarkFade, s = u * u / (1.0f + u * u);
+    const float u = std::max(l, 0.0f) / WetShadowThreshold(extraAmbient), s = u * u / (1.0f + u * u);
     const float full = std::max(tint * pass, 1.0f / 9.0f);
     return (1.0f + (std::min(full, 1.0f) - 1.0f) * s) / tint;
 }
@@ -108,5 +112,44 @@ inline float LookWet(float wet, float grease) {
     if (!(g > 0.0f)) return w;
     return 1.0f - (1.0f - w) * (1.0f - g);
 }
+
+struct Lock {
+    float gather = .5f, winding = .5f, escape = 0.f;
+
+    static float ease(float x) {
+        x = std::clamp(x, 0.f, 1.f);
+        return x * x * (3.f - 2.f * x);
+    }
+    static float cap(float u) { return 1.f - ease((u - .24f) / .34f); }
+    float closure(float u, float original, float grip) const {
+        const float end = .92f + .075f * gather - .32f * escape;
+        const float bundle = end * ease((u - .18f) / (.62f - .16f * gather));
+        return original + (bundle - original) * grip;
+    }
+    float wave(float u) const {
+        return .27f + (.64f + .55f * winding) * ease((u - .42f) / .55f);
+    }
+    float width(float u, float thin) const {
+        const float loss = (.57f + .57f * gather + .65f * escape) * ease((u - .28f) / .40f)
+                         + (.49f + .43f * winding) * ease((u - .63f) / .36f);
+        return std::max(.16f, 1.f - thin * loss);
+    }
+};
+
+struct CurlLoad {
+    float size = 0.f, load = 0.f, release = 0.f, wave = 1.f;
+    static CurlLoad forStyle(float style, float water, float wetCurl) {
+        const float k = std::isfinite(style) ? std::clamp(style, 0.f, 1.f) : 0.f;
+        const float damp = std::isfinite(water) ? Lock::ease(water) : 0.f;
+        const float spring = std::isfinite(wetCurl) ? std::clamp(wetCurl, 0.f, 3.f) : 0.f;
+        return {k * (.74f + .26f * k), damp, .40f + .30f * spring / (.8f + spring),
+                1.f - Lock::ease(k / .82f)};
+    }
+    float radius(float along) const {
+        return size * (1.f - load * (.80f - release * Lock::ease((along - .18f) / .76f)));
+    }
+    float unwind() const { return .105f * load; }
+    float gather() const { return size * (1.f - .81f * load); }
+};
 
 }

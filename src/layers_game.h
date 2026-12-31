@@ -4,6 +4,7 @@
 #pragma once
 
 #include "layers.h"
+#include "tan_cadence.h"
 #include "draw_ahead.h"
 #include "tan_handoff.h"
 
@@ -62,6 +63,7 @@ struct ShapeSlot {
     std::atomic<bool> bufReady{false};
     std::shared_ptr<hs::tanq::Readback> rbReq;
     hs::TangentRest tanRest;
+    hs::TangentCadence tanCadence;
     std::vector<std::uint8_t> dirty;
     std::uint32_t turn = 0;
     bool tanReady = false;
@@ -111,6 +113,7 @@ struct Set {
     std::uint32_t headgearFrame = 0;
     bool headgear = false;
 
+    bool preview = false;
     bool jobWant = false;
     hs::layers::EvalParams jobP;
     bool resultReady = false;
@@ -124,6 +127,7 @@ struct Set {
     bool drawnFresh = false;
     bool resultExact = false;
     hs::layers::FollowScratch follow;
+    std::uint64_t densityEval = 0, densityVisible = 0, densityShapes = 0, densityVerts = 0;
 
     double msCentres = 0, msGuides = 0, msEval = 0, msMain = 0;
     double msFollow = 0;

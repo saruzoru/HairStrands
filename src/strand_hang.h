@@ -73,6 +73,11 @@ struct HangParams {
     float restFriction = 0.35f;
     float slideSpeed = 40.0f;
     float toFro = 60.0f;
+
+    float waves = 1.0f;
+    float lockSeparation = 1.0f;
+    float layeredEnds = 1.0f;
+    float flyaways = 1.0f;
 };
 
 inline void makeLively(HangParams& p) {
@@ -221,6 +226,8 @@ public:
     const TorsoShell* shellInUse() const noexcept;
 
     float lengthNow() const;
+    float flyawayScale() const;
+    float waveScale() const;
     bool anythingShown() const;
     bool bounds(V3& lo, V3& hi) const;
     void reset();

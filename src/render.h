@@ -21,6 +21,7 @@ struct CoatSettings {
     float gloss = 60.0f;
     float sky = 0.4f;
     float darkenVanilla = 0.35f;
+    float extraAmbient = 0.f;
     float rootWidth = 0.22f, tipWidth = 0.10f;
 };
 void SetCoat(const CoatSettings& c);
@@ -34,7 +35,7 @@ struct CoatMesh {
     float alphaRef = 0.3f;
     float hue[3] = {1, 1, 1};
 };
-void SetCoatMesh(const CoatMesh& m);
+void SetCoatMesh(const CoatMesh& m, std::uintptr_t key = 0);
 
 void SubmitCoatFrame(const float* verts, std::size_t vertFloats, const float* bones, std::size_t boneFloats,
                      const float tintNow[3] = nullptr);

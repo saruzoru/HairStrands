@@ -20,6 +20,7 @@ struct NpcChoice {
     std::string name;
     float distance = 0;
     bool nearby = false;
+    RE::FormID base = 0;
 };
 bool WantsNpcChoices();
 void PublishNpcChoices(std::vector<NpcChoice> choices);

@@ -155,7 +155,7 @@ void UploadDirty(ShapeSlot& sl, std::uint32_t P) {
     if (auto* q = b.qp.load(std::memory_order_acquire)) hsp::tangpu::Drain(*q);
     static std::vector<std::pair<std::uint32_t, std::uint32_t>> runs;
     static std::vector<std::uint8_t> now;
-    hs::takeDirty(sl.dirty, sl.turn++, 3, now);
+    hs::takeDirty(sl.dirty, sl.turn++, sl.tanCadence.bands(), now);
     hs::dirtyRuns(now.data(), std::uint32_t(now.size()), 16, runs);
     const std::uint32_t per = P * 2;
     for (const auto& [a, e] : runs) {
@@ -411,7 +411,7 @@ void MirrorLook(Set& s) {
                 const float dry = cs ? 1.0f : hs::wet::PartLight(t.red / tk, t.green / tk, t.blue / tk, hsp::render::SceneLight(Cfg().shadeLight));
                 auto f = [&](float c) {
                     const float pass = k * std::pow(std::max(c / mx, 0.05f), 0.6f * w);
-                    return c * (cs ? pass : hs::wet::WetFade(tk, pass, dry));
+                    return c * (cs ? pass : hs::wet::WetFade(tk, pass, dry, Cfg().shadeLight));
                 };
                 t = {f(t.red), f(t.green), f(t.blue)};
             }
@@ -789,13 +789,23 @@ bool Maintain(Set& s, RE::Actor* actor, const hs::StrandSim& sim) {
         }
 
         const float share = !raceMenu && std::isfinite(d) ? std::clamp(full / std::max(d, 1.0f), 0.35f, 1.0f) : 1.0f;
+        const float density = s.player && !raceMenu && std::isfinite(c.layerDensity)
+            ? std::clamp(c.layerDensity, 0.f, 1.f) : 1.f;
         s.widen = 1.0f / share;
+        if (density > 0.f && density < 1.f)
+            s.widen *= std::min(1.25f, 1.f / std::sqrt(density));
         s.distLimit = D;
         s.distLimitMin = std::min(s.distLimitMin, full);
         fade = std::isfinite(dEff) ? std::clamp((D - dEff) / (0.25f * D), 0.0f, 1.0f) : 0.0f;
 
         if (raceMenu) fade = 1.0f;
         fade *= share;
+        if (density < 1.f) {
+            const float range = 1.f - (s.binding ? s.binding->rank0 : 0.f);
+            const float cap = range / (range + hs::layers::kRankBand);
+            const float extra = std::max(0.f, fade - cap);
+            fade = (fade - extra) * density + extra * std::max(0.f, 2.f * density - 1.f);
+        }
         want = fade > 0.0f;
     }
 
@@ -813,6 +823,7 @@ bool Maintain(Set& s, RE::Actor* actor, const hs::StrandSim& sim) {
         const float r = s.showRamp;
         fade *= r * r * (3.0f - 2.0f * r);
     }
+    s.preview = raceMenu;
     s.wantNow = want;
     s.fadeNow = fade;
     s.distNow = d;
@@ -828,7 +839,16 @@ bool Maintain(Set& s, RE::Actor* actor, const hs::StrandSim& sim) {
     if (c.logEverySeconds > 0 && now - s.logAt > std::chrono::seconds(c.logEverySeconds)) {
         if (s.logAt.time_since_epoch().count() != 0 && s.frames) {
             double kb = 0;
-            for (auto& sl : s.shapes) { kb += sl->tanKB; sl->tanKB = 0; }
+            for (auto& sl : s.shapes) {
+                auto& t = sl->tanCadence;
+                if (t.poses) {
+                    spdlog::info("'{}': tangent schedule layer={} interval={} packed={} visited={} refresh={} poses={} uploadKB/pose={:.1f}",
+                        s.name, sl->index + 1, t.interval, t.work, t.visits, t.forced, t.poses, sl->tanKB / double(t.poses));
+                    t.resetStats();
+                }
+                kb += sl->tanKB;
+                sl->tanKB = 0;
+            }
             const double r = std::max<std::uint32_t>(s.runs, 1), pr = std::max<std::uint32_t>(s.presents, 1);
             spdlog::info("'{}': layers: shown {:.0f}% of {} frames (nearest {:.0f} units, all of them within {:.0f} (peak {:.3f} x {:.2f} "
                          "wide), fade down to {:.2f}); worker {:.3f} ms/step (drawn centres "
@@ -841,6 +861,13 @@ bool Maintain(Set& s, RE::Actor* actor, const hs::StrandSim& sim) {
                          s.msMain / std::max<std::uint32_t>(s.frames, 1), kb / pr, double(s.clamped) / r, s.nonFinite,
                          s.msFollow / std::max<std::uint32_t>(s.frames, 1), s.followRuns, s.presents, s.guardStrands, s.guardChildren, s.followMax);
         }
+        if (s.player && s.logAt.time_since_epoch().count() && s.frames) {
+            const double jobs = std::max<std::uint32_t>(1, s.runs);
+            spdlog::info("Layers density={:.3f} jobs={} evaluated={:.1f} visible={:.1f} shapes={:.2f} vertices={:.0f}",
+                c.layerDensity, s.runs, s.densityEval / jobs, s.densityVisible / jobs,
+                s.densityShapes / jobs, s.densityVerts / jobs);
+        }
+        s.densityEval = s.densityVisible = s.densityShapes = s.densityVerts = 0;
         s.logAt = now;
         s.msCentres = s.msGuides = s.msEval = s.msMain = s.msFollow = 0;
         s.runs = s.presents = s.frames = s.shownFrames = s.clamped = s.nonFinite = 0;
@@ -874,7 +901,14 @@ void Prepare(Set& s, D3D d3d) {
             ep.faceCamera = c.faceCamera;
         }
     }
-    for (auto& sl : s.shapes) sl->tanOn = d3d != D3D::kNone && c.liveTangents && sl->tanReady && Private(*sl) && sl->buf->target;
+    for (auto& sl : s.shapes) {
+        sl->tanOn = d3d != D3D::kNone && c.liveTangents && sl->tanReady && Private(*sl) && sl->buf->target;
+        if (sl->tanOn) {
+            const bool own = hsp::render::OwnSideNormals(c.shadingNormals);
+            sl->tanCadence.prepare(s.player && !s.preview ? c.tangentInterval : 1, sl->tanRest.strands, sl->tanRest.points, &ep.bone, ep.view ? &ep.cam : nullptr,
+                                   !sl->tanWriting || sl->culled || (s.paced && s.cut), own);
+        }
+    }
     s.jobP = ep;
     s.jobWiden = s.widen;
 }
@@ -890,7 +924,8 @@ static void ShapeOuts(Set& s, std::vector<hs::layers::ShapeOut>& so) {
         if (sl.tanOn && sl.buf) {
             so[k].tanRest = &sl.tanRest;
             so[k].tan = hs::TangentOut{sl.buf->data.data() + sl.buf->nbtOff, sl.buf->stride, sl.dirty.data()};
-            so[k].tan.ownSide = hsp::render::OwnSideNormals(Cfg().shadingNormals);
+            so[k].tan.cadence = sl.tanCadence.interval > 1 ? &sl.tanCadence : nullptr;
+            so[k].tan.ownSide = sl.tanCadence.own;
         }
     }
 }
@@ -909,8 +944,7 @@ void Run(Set& s, const hs::StrandSim& sim, const std::vector<hs::M34>& mats, con
         sim.write(nullptr, nullptr, nullptr, nullptr, s.centres.data());
     }
     const auto t1 = std::chrono::steady_clock::now();
-    if (!s.skin.empty()) s.guides = s.centres;
-    else hs::layers::guidesFromCentres(s.centres, sim.pointSkin(), mats, s.headIdx, s.jobP.bone, s.guides);
+    if (s.skin.empty()) hs::layers::guidesFromCentres(s.centres, sim.pointSkin(), mats, s.headIdx, s.jobP.bone, s.guides);
     const auto t2 = std::chrono::steady_clock::now();
     s.runMats = mats;
     hs::layers::EvalParams ep = s.jobP;
@@ -940,8 +974,18 @@ void Run(Set& s, const hs::StrandSim& sim, const std::vector<hs::M34>& mats, con
     }
     for (std::size_t k = 0; k < s.shapes.size(); ++k) s.shapes[k]->evaluated = s.ev.shapeVisible(std::uint32_t(k), ep.fade);
     std::vector<hs::layers::ShapeOut> so;
+    for (auto& sl : s.shapes)
+        if (sl->tanOn && sl->evaluated) sl->tanCadence.checkReset(sim.stats().resets);
     ShapeOuts(s, so);
-    const auto st = s.ev.run(s.guides.data(), ep, so.data());
+    const auto& guidePoints = s.skin.empty() ? s.guides : s.centres;
+    const auto st = s.ev.run(guidePoints.data(), ep, so.data());
+    s.densityEval += st.children;
+    s.densityVisible += st.visible;
+    for (const auto& sl : s.shapes) {
+        if (!sl->evaluated) continue;
+        ++s.densityShapes;
+        s.densityVerts += sl->verts;
+    }
     const auto t3 = std::chrono::steady_clock::now();
     s.runBone = s.jobP.bone;
     s.runP = ep;
@@ -980,6 +1024,7 @@ bool EarSync(Set& s, const hs::StrandSim& sim) {
 }
 
 hs::V3* DrawnCentres(Set& s, const hs::Layout& L) {
+    if (!s.wantNow) { s.drawnFresh = false; return nullptr; }
     s.drawn.resize(std::size_t(L.strands) * L.points);
     s.drawnFresh = true;
     return s.drawn.data();
@@ -1013,7 +1058,7 @@ void Present(Set& s, D3D d3d, const std::vector<hs::M34>* mats, const hs::Strand
         std::vector<hs::layers::ShapeOut> so;
         ShapeOuts(s, so);
         static const std::vector<hs::V3> kNone;
-        const auto fs = hs::layers::follow(s.ev, s.centres, s.guides, s.drawnFresh ? s.drawn : kNone, sim->pointSkin(), s.runMats, s.runBone,
+        const auto fs = hs::layers::follow(s.ev, s.centres, s.skin.empty() ? s.guides : s.centres, s.drawnFresh ? s.drawn : kNone, sim->pointSkin(), s.runMats, s.runBone,
                                            *mats, bone, s.headIdx, kFollowBones, s.runP, so.data(), sim->layout().points, s.follow);
         if (fs.ran) {
             ++s.followRuns;
@@ -1056,10 +1101,11 @@ void Present(Set& s, D3D d3d, const std::vector<hs::M34>* mats, const hs::Strand
                 }
                 if (sl.tanOn) {
                     sl.tanWriting = true;
+                    sl.tanCadence.submitted();
                     if (d3d == D3D::kNow) UploadDirty(sl, P);
                     else if (d3d == D3D::kQueue) {
                         static std::vector<std::uint8_t> now;
-                        hs::takeDirty(sl.dirty, sl.turn++, 3, now);
+                        hs::takeDirty(sl.dirty, sl.turn++, sl.tanCadence.bands(), now);
                         QueueDirty(sl, now.data(), std::uint32_t(now.size()), P * 2);
                     }
                 }

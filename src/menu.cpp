@@ -7,12 +7,17 @@
 
 #include "hair_report.h"
 #include "length_ui.h"
+#include "npc_editor_state.h"
+#include "npc_portrait.h"
 
 #include <array>
 #include <atomic>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string_view>
+#include <tuple>
+#include <unordered_set>
 
 namespace hsp::menu {
 namespace {
@@ -38,6 +43,7 @@ struct Api {
     void (*pushWrap)(float) = nullptr;
     void (*popWrap)() = nullptr;
     void (*wrapped)(const char*, ...) = nullptr;
+    bool (*inputText)(const char*, char*, std::size_t, int, void*, void*) = nullptr;
     bool (*smallButton)(const char*) = nullptr;
     void (*line)() = nullptr;
     void (*spacing)() = nullptr;
@@ -201,6 +207,7 @@ bool Same(float a, float b) { return std::abs(a - b) <= 1e-3f * std::max({std::a
 struct Scale {
     const char* format;
     float unit, lo, hi, step;
+    const char* const* choices = nullptr;
 };
 constexpr Scale Percent(float whole, float lo, float hi) { return {"%.0f%%", whole / 100.0f, lo, hi, 1.0f}; }
 constexpr Scale Cm(float hi) { return {"%.1f cm", 1.0f / 1.42875f, 0.0f, hi, 0.1f}; }
@@ -210,6 +217,7 @@ constexpr Scale Count(float lo, float hi) { return {"%.0f", 1.0f, lo, hi, 1.0f};
 constexpr Scale Time(float lo, float hi) { return {nullptr, 1.0f, lo, hi, 5.0f}; }
 
 std::string Shown(const Scale& s, float v) {
+    if (s.choices) return s.choices[std::clamp(int(std::lround(v - s.lo)), 0, int(s.hi - s.lo))];
     if (s.format) {
         char text[32];
         std::snprintf(text, sizeof(text), s.format, v);
@@ -220,18 +228,40 @@ std::string Shown(const Scale& s, float v) {
     return t % 60 ? std::format("{} min {} s", t / 60, t % 60) : std::format("{} min", t / 60);
 }
 
+bool g_vr = false;
 struct Quality {
     const char* name;
     const char* strands;
     bool shine, extra;
     int slots;
     float npcs, npcsFull, npcRange, extraRange, extraPixels;
+    int guideCount, physicsHz;
+    float density;
+    int shineInterval;
+    int gpuCount;
 
-    [[nodiscard]] std::string About() const { return std::format("{} Up to {:.0f} NPCs have strand hair.", strands, npcs); }
+    static auto AuthorFields(auto& c) {
+        return std::tie(c.liveTangents, c.hairLayers, c.hairLengthSlots, c.npcMax, c.npcFullRate, c.npcDistance,
+                        c.layerDistance, c.layerMinPixelsPlayer, c.guideCount, c.physicsHz, c.layerDensity, c.tangentInterval,
+                        c.gpuHair, c.gpuFollowers, c.gpuSmooth, c.gpuTaper, c.gpuDensity, c.gpuStrandMaterial,
+                        c.gpuCoarseness, c.gpuGrain, c.gpuReflections, c.gpuSheen, c.gpuHighlight, c.gpuLuster, c.gpuRimLight,
+                        c.gpuNpcs, c.gpuAdaptive, c.shadeLight, c.wetShine, c.coatIntensity,
+                        c.hang.waves, c.hang.lockSeparation, c.hang.layeredEnds, c.hang.flyaways);
+    }
+
+    [[nodiscard]] std::string About(const Config& c) const {
+        if (c.gpuHair && !g_vr) {
+            const auto detail = guideCount ? std::format("{} guides at up to {} Hz", guideCount, physicsHz) : "All strands simulated";
+            return std::format("{}. Up to {} GPU strands per guide and {:.0f} NPCs.", detail, gpuCount, npcs);
+        }
+        return std::format("{} Up to {:.0f} NPCs have strand hair.", strands, npcs);
+    }
     [[nodiscard]] bool In(const Config& c) const {
         return shine == c.liveTangents && extra == c.hairLayers && slots == c.hairLengthSlots && Same(npcs, c.npcMax) &&
                Same(npcsFull, c.npcFullRate) && Same(npcRange, c.npcDistance) && Same(extraRange, c.layerDistance) &&
-               Same(extraPixels, c.layerMinPixelsPlayer);
+               Same(extraPixels, c.layerMinPixelsPlayer) && guideCount == c.guideCount &&
+               physicsHz == c.physicsHz && Same(density, c.layerDensity) && shineInterval == c.tangentInterval &&
+               (!c.gpuHair || g_vr || gpuCount == c.gpuFollowers);
     }
     void Into(Config& c) const {
         c.liveTangents = shine;
@@ -242,12 +272,17 @@ struct Quality {
         c.npcDistance = npcRange;
         c.layerDistance = extraRange;
         c.layerMinPixelsPlayer = extraPixels;
+        c.guideCount = guideCount;
+        c.physicsHz = physicsHz;
+        c.layerDensity = density;
+        c.tangentInterval = shineInterval;
+        c.gpuFollowers = gpuCount;
     }
 };
 constexpr Quality kQuality[] = {
-    {"Low", "No extra strands up close.", false, false, 2, 3, 1, 600, 260, 1},
-    {"Normal", "Extra strands up close.", true, true, 4, 6, 3, 1000, 260, 1},
-    {"High", "Extra strands from further away.", true, true, 4, 8, 4, 1400, 400, 0.8f},
+    {"Low", "512 guides, up to 45 Hz. No extra strands. Shine every fourth pose.", true, false, 2, 3, 1, 600, 260, 1, 512, 45, 1.0f, 4, 2},
+    {"Normal", "512 guides, up to 60 Hz. Half the extra strands. Shine every third pose.", true, true, 4, 6, 3, 1000, 260, 1, 512, 60, 0.5f, 3, 4},
+    {"High", "All strands simulated. Full density from further away. Shine every pose.", true, true, 4, 8, 4, 1400, 400, 0.8f, 0, 0, 1.0f, 1, 8},
 };
 
 struct Swing {
@@ -255,10 +290,20 @@ struct Swing {
     const char* line;
     float tip, stiffness, damping, inertia, addedInertia, addedDamping;
 
-    [[nodiscard]] std::string About() const { return line; }
+    static auto AuthorFields(auto& c) {
+        auto& p = c.p;
+        auto& h = c.hang;
+        return std::tie(p.motionPreview, p.turnSwing, p.freedomTip, p.stiffness, p.damping, p.inertia, p.freedomGamma,
+                        p.fillFreedomScale, p.limitSoftness, p.bend, p.variation, p.cardFollow, p.keepWaves, p.weight,
+                        p.clumping, p.lockVariation, p.lockSpeed, p.guides, p.guideBend, p.guideStiffness, p.guideDamping,
+                        p.guideInertia, p.guideShape, p.guideWeight, p.impulseScale, p.messiness, p.flyaway, p.lockClumping,
+                        c.hairLengthLively, h.inertia, h.damping, h.turnInertia, h.weight, h.stiffness, h.cohesion);
+    }
+
+    [[nodiscard]] std::string About(const Config&) const { return line; }
     void Into(Config& c) const {
-        const hs::Params d = DefaultMotion();
-        const hs::HangParams h;
+        const auto& d = NormalConfig().p;
+        const auto& h = NormalConfig().hang;
         auto& p = c.p;
         p.freedomTip = tip;
         p.stiffness = stiffness;
@@ -308,20 +353,27 @@ struct Swing {
 };
 constexpr Swing kSwing[] = {
     {"A little", "Strands stay close to the hairstyle and stop swinging soon.", 1.2f, 45.0f, 6.5f, 0.22f, 0.45f, 4.5f},
-    {"Normal", "The default.", 2.28f, 24.0f, 4.2f, 0.4f, 0.6f, 3.0f},
+    {"Normal", "Moderate swing and return.", 2.28f, 24.0f, 4.2f, 0.4f, 0.6f, 3.0f},
     {"A lot", "Strands swing further and for longer.", 3.6f, 18.0f, 3.4f, 0.5f, 0.7f, 2.3f},
 };
-
-template <class T, std::size_t N>
-int Chosen(const T (&sets)[N], const Config& c) {
-    for (std::size_t i = 0; i < N; ++i)
-        if (sets[i].In(c)) return int(i);
-    return -1;
-}
 
 const Config& Shipped() {
     static const Config d = DefaultConfig();
     return d;
+}
+
+constexpr const char* kAuthorTip = "Saruzoru's settings";
+
+template <class T, std::size_t N>
+int Chosen(const T (&sets)[N], const Config& c) {
+    const auto actual = T::AuthorFields(c), author = T::AuthorFields(Shipped());
+    const bool isAuthor = [&]<std::size_t... I>(std::index_sequence<I...>) {
+        return (Same(float(std::get<I>(actual)), float(std::get<I>(author))) && ...);
+    }(std::make_index_sequence<std::tuple_size_v<decltype(actual)>>{});
+    if (isAuthor) return int(N);
+    for (std::size_t i = 0; i < N; ++i)
+        if (sets[i].In(c)) return int(i);
+    return -1;
 }
 
 std::mutex g_file;
@@ -337,12 +389,11 @@ std::string g_answer;
 LiveStats g_stats;
 std::vector<NpcChoice> g_npcChoices;
 std::unordered_map<RE::FormID, std::string> g_npcLabels;
-RE::FormID g_editNpc = 0;
 std::atomic<std::int64_t> g_npcPageMs{0};
 
 std::atomic<std::int64_t> g_seenMs{0};
 std::atomic<bool> g_frozen{false};
-bool g_cloaks = false, g_raceMenu = false, g_vr = false;
+bool g_cloaks = false, g_raceMenu = false;
 std::string g_version;
 
 std::int64_t NowMs() { return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count(); }
@@ -423,7 +474,7 @@ struct Page {
         return hit;
     }
 
-    bool Slide(const char* label, float& value, float def, const Scale& s, const char* tip) {
+    bool Slide(const char* label, float& value, float def, const Scale& s, const char* tip, bool alwaysReset = false) {
         if (Hidden()) return false;
         const bool own = !Same(value, def);
         const Place at = Label(label, own);
@@ -438,12 +489,24 @@ struct Page {
         }
         if (hit) value = std::clamp(s.lo + std::round((v - s.lo) / s.step) * s.step, s.lo, s.hi) * s.unit;
         Tip(tip);
-        if (own && Reset(label, at, Shown(s, def / s.unit))) {
+        if ((own || alwaysReset) && Reset(label, at, Shown(s, def / s.unit))) {
             value = def;
             hit = true;
         }
         changed |= hit;
         return hit;
+    }
+
+    template <std::size_t N>
+    void Steps(const char* label, int& value, int def, const int (&keys)[N], const char* const (&names)[N], const char* tip) {
+        const auto position = [&](int n) {
+            for (std::size_t i = 0; i < N; ++i)
+                if (keys[i] == n) return float(i + 1);
+            return float(N);
+        };
+        float slot = position(value);
+        if (Slide(label, slot, position(def), {nullptr, 1.0f, 1.0f, float(N), 1.0f, names}, tip))
+            value = keys[int(slot) - 1];
     }
 
     bool Check(const char* label, bool& value, bool def, const std::string& tip) {
@@ -458,7 +521,7 @@ struct Page {
         return hit;
     }
 
-    static int Segments(const char* id, std::initializer_list<const char*> names, int chosen, float width,
+    static int Segments(const char* id, std::span<const char* const> names, int chosen, float width,
                         const std::string* tips = nullptr) {
         const float x0 = CursorX(), gap = 0.25f * Em();
         float used = 0.0f;
@@ -500,12 +563,20 @@ struct Page {
 
     template <class T, std::size_t N>
     void ChooseSet(const char* id, const T (&sets)[N], const char* mix) {
-        static_assert(N == 3);
         int now = Chosen(sets, c);
-        const std::string about[] = {sets[0].About(), sets[1].About(), sets[2].About()};
+        std::array<const char*, N + 1> names;
+        std::array<std::string, N + 1> about;
+        for (std::size_t i = 0; i < N; ++i) {
+            names[i] = sets[i].name;
+            about[i] = sets[i].About(c);
+        }
+        names[N] = "Author";
+        about[N] = kAuthorTip;
         if (!Hidden())
-            if (const int hit = Segments(id, {sets[0].name, sets[1].name, sets[2].name}, now, Avail(), about); hit >= 0) {
-                sets[now = hit].Into(c);
+            if (const int hit = Segments(id, names, now, Avail(), about.data()); hit >= 0) {
+                if (hit == int(N)) T::AuthorFields(c) = T::AuthorFields(Shipped());
+                else sets[hit].Into(c);
+                now = hit;
                 changed = true;
             }
         Quiet(now < 0 ? mix : about[now]);
@@ -569,7 +640,7 @@ struct Page {
             const Only on(c.enabled, kOff);
 
             Heading("Quality");
-            ChooseSet("quality", kQuality, "Your own mix, from the page NPCs and speed.");
+            ChooseSet("quality", kQuality, "Custom settings. Adjust them under Your hair and NPCs and speed.");
 
             Heading("Your character");
             if (!c.hairLength) {
@@ -604,6 +675,21 @@ struct Page {
             }
             Quiet(HasRaceMenu() ? "These sliders are part of your save game. RaceMenu has them too, on its Hair tab."
                                 : "These sliders are part of your save game.");
+
+            Heading("Added length");
+            Quiet("These settings apply to all characters with added length. 100% keeps the original shape.");
+            {
+                const Only onLength(c.hairLength, "Turn added length on first.");
+                Slide("Waviness", c.hang.waves, d.hang.waves, Percent(1.f, 0, 150),
+                      "Broad bends below the shoulders. Curl still controls tighter turns.");
+                Slide("Lock separation", c.hang.lockSeparation, d.hang.lockSeparation, Percent(1.f, 0, 150),
+                      "Leave gaps between groups of loose strands as they fall over the shoulders.");
+                Slide("Layered ends", c.hang.layeredEnds, d.hang.layeredEnds, Percent(1.f, 0, 150),
+                      "Stagger whole locks at the ends. Uneven ends changes individual strands.");
+                Slide("Length flyaways", c.hang.flyaways, d.hang.flyaways, Percent(1.f, 0, 150),
+                      "How far loose strands stray from the added length. Set Loose strands above zero under Movement.");
+            }
+            YourHair(d);
 
             if (Config::kSplitEndsReady) {
                 Heading("Near the camera");
@@ -666,8 +752,15 @@ struct Page {
         Status(Top::kMotion);
         const Only on(c.enabled, kOff);
         const Config& d = Shipped();
+        const auto& scale = NormalConfig().p;
 
         Heading("How much hair moves");
+        Check("Motion preview", p.motionPreview, d.p.motionPreview, "Reduce ripples while keeping the return swing. Switch off for the previous movement.");
+        {
+            const Only preview(p.motionPreview && p.guides, "Requires Motion preview and guides.");
+            Slide("Turn swing", p.turnSwing, d.p.turnSwing, Percent(1.f, 0, 125),
+                  "How far loose hair can swing when you turn or change speed. At 0% it keeps the previous bend limit.");
+        }
         ChooseSet("swing", kSwing, "Your own mix, from the sliders below.");
         {
             const Only longer(Longer(), kNoLength);
@@ -677,19 +770,19 @@ struct Page {
         if (Fold("Fine tuning##movement")) {
             Slide("How far strands can move", p.freedomTip, d.p.freedomTip, Cm(15),
                   "The most the tip of a strand can move away from the hairstyle.");
-            Slide("Trails behind", p.inertia, d.p.inertia, Percent(d.p.inertia, 0, 150), "When you start, stop or turn.");
-            Slide("Springs back", p.stiffness, d.p.stiffness, Percent(d.p.stiffness, 25, 300),
+            Slide("Trails behind", p.inertia, d.p.inertia, Percent(scale.inertia, 0, 150), "When you start, stop or turn.");
+            Slide("Springs back", p.stiffness, d.p.stiffness, Percent(scale.stiffness, 25, 300),
                   "Higher: strands go back to the hairstyle with more force.");
-            Slide("Stops sooner", p.damping, d.p.damping, Percent(d.p.damping, 25, 300), "Higher: less swinging back and forth.");
-            Slide("Weight", p.weight, d.p.weight, Percent(d.p.weight, 0, 200),
+            Slide("Stops sooner", p.damping, d.p.damping, Percent(scale.damping, 25, 300), "Higher: less swinging back and forth.");
+            Slide("Weight", p.weight, d.p.weight, Percent(scale.weight, 0, 200),
                   "Higher: hair hangs down more when you bend over or lie down.");
             Slide("Hits and shouts", p.impulseScale, d.p.impulseScale, Percent(d.p.impulseScale, 0, 300),
                   "How far hits, shouts and spells throw your hair.");
-            Quiet("100% is the default.");
+            Quiet("100% matches Normal. Reset restores Author.");
         }
         if (Fold("Messy and loose strands")) {
             Slide("Messy hair", p.messiness, d.p.messiness, Percent(1.0f, 0, 100), "How far strands lean away from their place.");
-            Slide("Loose strands", p.flyaway, d.p.flyaway, Percent(1.0f, 0, 50), "How many strands stand away from the rest.");
+            Slide("Loose strands", p.flyaway, d.p.flyaway, Percent(1.0f, 0, 50), "How many strands stand away from the rest, including GPU flyaways.");
             Slide("Moves in locks", p.lockClumping, d.p.lockClumping, Percent(1.0f, 0, 100), "Higher: neighbouring strands move together.");
         }
         if (Fold("Added length")) {
@@ -697,12 +790,13 @@ struct Page {
             const Only longer(Longer(), kNoLength);
             auto& h = c.hang;
             const auto& e = d.hang;
-            Slide("Trails behind##added", h.inertia, e.inertia, Percent(e.inertia, 0, 150), "When you start or stop.");
-            Slide("Stops sooner##added", h.damping, e.damping, Percent(e.damping, 25, 250), "Higher: less swinging back and forth.");
+            const auto& added = NormalConfig().hang;
+            Slide("Trails behind##added", h.inertia, e.inertia, Percent(added.inertia, 0, 150), "When you start or stop.");
+            Slide("Stops sooner##added", h.damping, e.damping, Percent(added.damping, 25, 250), "Higher: less swinging back and forth.");
             Slide("Weight##added", h.weight, e.weight, Percent(e.weight, 20, 200), "Higher: hair falls back down faster.");
             Slide("Stiffness##added", h.stiffness, e.stiffness, Percent(e.stiffness, 0, 500), "Higher: hair bends less.");
             Slide("Stays together##added", h.cohesion, e.cohesion, Percent(e.cohesion, 0, 300), "Lower: strands spread out more.");
-            Quiet("100% is the default.");
+            Quiet("100% matches Normal. Reset restores Author.");
         }
     }
 
@@ -743,9 +837,8 @@ struct Page {
                     c.wetDarkenVanilla = s * d.wetDarkenVanilla;
                     c.coatSky = s * d.coatSky;
                 }
-                if (float s = c.wetShine / d.wetShine; Slide("How shiny", s, 1.0f, Percent(1.0f, 0, 200), "")) {
-                    c.wetShine = s * d.wetShine;
-                    c.coatIntensity = s * d.coatIntensity;
+                if (Slide("How shiny", c.wetShine, d.wetShine, Percent(NormalConfig().wetShine, 0, 200), "")) {
+                    c.coatIntensity = c.wetShine * (NormalConfig().coatIntensity / NormalConfig().wetShine);
                 }
             }
             Check("Water drips from wet hair", c.drips, true, "");
@@ -846,14 +939,17 @@ struct Page {
         Status(Top::kPlain);
         const Only on(c.enabled, kOff);
         const Config& d = Shipped();
-        Quiet("Low, Normal and High on the page Hair set these together. If the game runs slowly, lower the number of NPCs first.");
+        Quiet("Quality presets on the Hair page set NPC limits. Adjust them here.");
 
         Heading("NPCs");
-        Quiet("Use NPC hair length to give individual NPCs longer hair.");
+        Quiet("Use NPC hair to find characters, try hairstyles and save individual settings.");
         Check("Serana's Dawnguard braids", c.seranaHair, d.seranaHair,
               "Keep her current face and give her the original braids. Works with NPC strands off. Turn off to keep her usual hair.");
         constexpr const char* kNpcs = "Strand hair on NPCs";
         Check(kNpcs, c.npcs, true, "If there is a strand version of their hairstyle.");
+        Check("Followers only", c.npcFollowersOnly, d.npcFollowersOnly,
+              "Only current followers can use Hair Strands. This includes saved hairstyles, Serana and NPC Hair files.");
+        if (c.npcFollowersOnly) Quiet("Everyone else keeps their usual hair. Saved styles stay in your save.");
         {
             const Only npcs(c.npcs, Needs(kNpcs));
             Slide("How many at once", c.npcMax, d.npcMax, Count(1, 16), "The nearest ones. The one you talk to comes first.");
@@ -864,21 +960,90 @@ struct Page {
         if (c.enabled && State() != Game::kNoSave)
             Quiet(g_stats.npcList.empty() ? "Nobody near you has strand hair now." : "Now: " + Names(g_stats.npcList));
 
+    }
+
+    void YourHair(const Config& d) {
         Heading("Your hair");
-        constexpr const char* kExtra = "Extra strands up close";
+        {
+            const Only asynchronous(c.async, "Turn on Use other CPU cores first.");
+            Steps("Physics guides", c.guideCount, d.guideCount, {256, 512, 1024, 0}, {"256", "512", "1024", "All"},
+                  "Experimental. Other strands follow nearby guides. Choose All to simulate each strand.");
+            const Only adaptive(c.p.fixedStep > 0.0f, "Requires adaptive physics.");
+            Steps("Physics rate", c.physicsHz, d.physicsHz, {30, 45, 60, 90, 0}, {"30 Hz", "45 Hz", "60 Hz", "90 Hz", "Auto"},
+                  "Experimental. Lower rates add some delay. Game FPS is independent. Added length, headgear and shaped hair can use Auto.");
+        }
+        if (g_vr) {
+            Quiet("Skyrim VR uses Classic. GPU hair is experimental and available on SE and AE only.");
+        } else {
+            if (const int hit = Choose("Hair renderer", {"Classic", "GPU"}, c.gpuHair, d.gpuHair,
+                                       "GPU draws extra strands that follow the simulated hair. Switching keeps your Classic settings.");
+                hit >= 0)
+                c.gpuHair = hit == 1;
+            Quiet("GPU hair is experimental (SE/AE only). Hair uses Classic if GPU rendering is unavailable.");
+            if (c.gpuHair) {
+                const Indent in;
+                Quiet("Added length, fitted helmets and wet hair use the same renderer.");
+                const auto index = [](int n) {
+                    const auto& counts = Config::kGpuFollowerCounts;
+                    return int(std::find(std::begin(counts), std::end(counts), n) - std::begin(counts));
+                };
+                if (const int hit = Choose("Extra strands", {"2", "4", "8", "12"}, index(c.gpuFollowers), index(d.gpuFollowers),
+                                           "Per simulated strand. More strands cost more GPU time.");
+                    hit >= 0)
+                    c.gpuFollowers = Config::kGpuFollowerCounts[hit];
+                Check("Smooth curves", c.gpuSmooth, d.gpuSmooth, "Round the bends between points on a strand.");
+                Check("Thinner tips", c.gpuTaper, d.gpuTaper, "Narrow each strand towards the tip.");
+                Check("Shade dense hair", c.gpuDensity, d.gpuDensity, "Darken areas where strands bunch together as the hair moves.");
+                Check("Strand texture", c.gpuStrandMaterial, d.gpuStrandMaterial,
+                      "Use strand lighting with grain from the original hair. Turn off to use the original material.");
+                {
+                    const Only maps(c.gpuStrandMaterial, "Turn Strand texture on first.");
+                    Slide("Classic grain", c.gpuGrain, d.gpuGrain, Percent(1.f, 0, 150),
+                          "Light and dark streaks from the hairstyle's own texture. Set to 0% to keep only its average color.");
+                }
+                Slide("Coarseness", c.gpuCoarseness, d.gpuCoarseness, Percent(1.f, 0, 100),
+                      "Lower for smoother hair. Raise it for more texture and softer reflections within each lock.");
+                Check("GPU reflections", c.gpuReflections, d.gpuReflections,
+                      "Switch off the four extra reflections without changing the sliders. The original lighting and wet hair effects stay on.");
+                {
+                    const Only light(c.gpuReflections, "Turn GPU reflections on first.");
+                    const Indent sub;
+                    constexpr auto strength = Percent(1.f, 0, 200);
+                    Slide("Sheen", c.gpuSheen, d.gpuSheen, strength, "Broad, soft reflection across a lock of hair.");
+                    Slide("Anisotropic highlight", c.gpuHighlight, d.gpuHighlight, strength,
+                          "Narrow band of light that follows the curve of the strands.");
+                    Slide("Luster", c.gpuLuster, d.gpuLuster, strength, "Smooth reflection along the length of the hair.");
+                    Slide("Rim light", c.gpuRimLight, d.gpuRimLight, strength,
+                          "Light along the edges of hair lit from behind or the side.");
+                }
+                Check("Nearby NPCs too", c.gpuNpcs, d.gpuNpcs, "Use the same strand texture and lighting on up to three nearby NPCs with strand hair. NPC filters still apply.");
+                Check("Fewer strands at a distance", c.gpuAdaptive, d.gpuAdaptive, "Draw fewer extra strands as the camera moves away.");
+            }
+        }
+        const char* kExtra = c.gpuHair && !g_vr ? "Classic extra strands up close" : "Extra strands up close";
         Check(kExtra, c.hairLayers, true,
-              "About three times as many strands while the camera is close, also on longer hair. Not in first person or under headgear. "
+              "About three times as many strands at 100% density up close, also on longer hair. Hidden in first person or under headgear. "
               "Some hairstyles have none.");
         {
             const Indent in;
             const Only extra(c.hairLayers, Needs(kExtra));
+            Slide("Extra strand density", c.layerDensity, d.layerDensity, Percent(1.0f, 0, 100),
+                  "Experimental. 0% hides the extra strands. RaceMenu previews 100% while extras are on.");
             Slide("Up to", c.layerDistance, d.layerDistance, NearMetres(0.5f, 10), "Distance from the camera.");
         }
         {
             const Only vanilla(!render::CommunityShadersLoaded(), "Only without Community Shaders.");
             Slide("Lighter hair shadows", c.shadeLight, d.shadeLight, Percent(1.0f, 0, 200), "0: as dark as the game makes them.");
         }
-        Check("Shine moves with the strands", c.liveTangents, true, "Off: it stays in place, which saves some CPU time.");
+        constexpr const char* kShine = "Shine moves with the strands";
+        Check(kShine, c.liveTangents, true, "Off: it stays in place, which saves some CPU time.");
+        {
+            const Indent in;
+            const Only shine(c.liveTangents, Needs(kShine));
+            Steps("Shine updates", c.tangentInterval, d.tangentInterval, {1, 2, 3, 4},
+                  {"Every pose", "Every 2nd pose", "Every 3rd pose", "Every 4th pose"},
+                  "Experimental. Fast turns can update shine sooner.");
+        }
         {
             const Only longer(Longer(), kNoLength);
             if (const int hit = Choose("Strands of added length", {"640", "1280", "1920", "2560"}, c.hairLengthSlots - 1,
@@ -893,64 +1058,288 @@ struct Page {
         if (const auto it = g_npcLabels.find(id); it != g_npcLabels.end()) return it->second;
         return std::format("NPC {:08X}", id);
     }
+    static RE::FormID NearbyBase(RE::FormID ref) {
+        for (const auto& n:g_npcChoices) if (n.id==ref) return n.base;
+        return 0;
+    }
+
+    static void SearchBox(const char* id, SearchResults& results) {
+        if (!g.inputText) { Quiet("Search requires a newer version of SKSE Menu Framework."); return; }
+        if (g.itemWidth) g.itemWidth(std::max(5.f*Em(), Avail()-ButtonWidth("Clear")-Em()));
+        if (g.inputText(id,results.query.data(),results.query.size(),0,nullptr,nullptr)) results.refresh=true;
+        SameLine();
+        if (Button(std::format("Clear{}",id).c_str(),"Clear this search.")) results.reset();
+    }
+    static void Pages(SearchResults& q, int limit) {
+        const int count=int(q.ids.size());
+        q.first=std::clamp(q.first,0,std::max(0,count-1));
+        if (!count) { Quiet("No matches."); return; }
+        if (count<=limit) { Quiet(std::format("{} result{}",count,count==1?"":"s")); return; }
+        {
+            const Only prev(q.first>0,"First page.");
+            if (Button("Previous##results","")) q.first=std::max(0,q.first-limit);
+        }
+        SameLine();
+        {
+            const Only next(q.first+limit<count,"Last page.");
+            if (Button("Next##results","")) q.first=std::min(count-1,q.first+limit);
+        }
+        SameLine();
+        Quiet(std::format("{}-{} of {}",q.first+1,std::min(count,q.first+limit),count));
+    }
+    static std::string Identity(const catalog::Person& npc) {
+        return std::format("{}   {}   {:08X}   {}",npc.name,npc.raceName,npc.id,npc.file);
+    }
+    static bool NpcRow(const catalog::Person& p) {
+        if (Button(std::format("Edit##npc{:08X}",p.id).c_str(),"Open a draft. Nothing changes until you save.")) {
+            g_editor.begin(p.id);
+            return true;
+        }
+        SameLine();
+        const auto saved=length::BaseStyle(p.id);
+        Text(Identity(p)+(saved ? (saved->disabled ? "   (off)" : "   (saved)") : "")+
+             (saved && !p.unique ? "   all copies" : ""));
+        return false;
+    }
+
+    void StylePicker(const catalog::Index& db, const catalog::Person& p) {
+        auto& e=g_editor;
+        auto& q=e.styles;
+        Heading("Choose a hairstyle");
+        Quiet("Search by hair name, FormID or plugin.");
+        SearchBox("##Find hairstyle",q);
+        if (g.checkbox("Match sex and race",&e.matching)) q.refresh=true;
+        if (!e.matching) Text("Other hairstyles may leave gaps or clip.",kWarn);
+        q.filter(db.hair,[&](const auto& h){return !e.matching || h.matches(p);});
+        Pages(q,6);
+        for (int i=q.first; i<std::min(q.first+6,int(q.ids.size())); ++i) {
+            const auto* h=db.style(q.ids[i]);
+            if (!h) continue;
+            if (Button(std::format("Try##hair{:08X}",h->id).c_str(),"Show this hairstyle in the preview.")) {
+                e.draft.hair=h->id;
+                e.picker=false;
+                return;
+            }
+            SameLine();
+            Text(std::format("{}   {:08X}   {}",h->name,h->id,h->file),h->matches(p) ? kGold : kWarn);
+        }
+    }
+
+    void Values(length::NpcStyle& x) {
+        if (Button("Reset sliders","Set all five sliders to 0% for this NPC. Keep the hairstyle.")) x.values.fill(0.f);
+        Slide("Length",x.values[0],0.f,Percent(1.f,0,100),"Only loose strands grow.",true);
+        {
+            const Only ends(x.values[0]>0.f || x.values[1]!=0.f || x.values[2]!=0.f,"Set Length above 0% first.");
+            Slide("Uneven ends",x.values[1],0.f,Percent(1.f,0,100),"Vary the length of added strands.",true);
+            Slide("Thin ends",x.values[2],0.f,Percent(1.f,0,100),"Thin the added strands towards the tips.",true);
+        }
+        Slide("Curl",x.values[3],0.f,Percent(1.f,0,100),"Strongest at the tips.",true);
+        Slide("Grease",x.values[4],0.f,Percent(1.f,0,100),"Darker hair that sticks together and lies flat.",true);
+    }
+    void EditNpc(const catalog::Index& db) {
+        auto& e=g_editor;
+        const auto* npc=e.individual ? nullptr : db.person(e.id);
+        if (npc) {
+            Text(Identity(*npc),kGold);
+            if (!npc->unique) Text("Shared NPC record. Changes apply to everyone using it.",kWarn);
+            const auto off=length::ActorExclusions();
+            if (std::any_of(off.begin(),off.end(),[&](const auto& row) {
+                    return (row.owner ? row.owner : NearbyBase(row.id))==npc->id;
+                })) Text("An individual switch is off. Restoring this style leaves it off. See Saved.",kWarn);
+        } else if (e.individual) {
+            Text(NpcLabel(e.id),kGold);
+            Quiet("Earlier assignment to one actor. The All NPCs tab edits the base NPC.");
+        } else Text("The NPC is no longer in the load order.",kWarn);
+        bool enabled=!e.draft.disabled;
+        if (Check("Use Hair Strands",enabled,true,"Off restores the usual hair and stops strand physics. Your settings stay saved.")) {
+            e.draft.disabled=!enabled;
+            e.picker=false;
+        }
+        if (!enabled) Quiet("Usual hair. This NPC keeps the saved hairstyle and sliders for later.");
+        else if (c.npcFollowersOnly) Quiet("Followers only is on. This style applies while the NPC follows you.");
+        const auto preview=npc ? catalog::RequestPortrait(e.id,e.draft.hair,c.seranaHair,!enabled) : nullptr;
+        auto actions=[&]() {
+            Space();
+            {
+                const bool canSave=e.individual || e.draft.defaults() || (npc && (!enabled ||
+                    (preview && preview->available && (!e.draft.hair || db.style(e.draft.hair)))));
+                const Only active(canSave,"Choose a strand hairstyle first.");
+                if (Button("Save","Apply this draft. Save your game to keep the change.") && canSave) {
+                    if (!length::SaveNpcStyle(e.id,e.individual,e.draft,e.generation,e.individual ? NearbyBase(e.id) : 0u)) {
+                        Text("Could not save this assignment. Your draft is still open.",kWarn); return true;
+                    }
+                    e.notice=std::format("{} for {}. Save your game to keep the change.",
+                        !enabled ? "Hair Strands off" : e.draft.defaults() ? "Restored defaults" : "Saved hair",
+                        npc?npc->name:NpcLabel(e.id));
+                    e.done();
+                    return true;
+                }
+            }
+            SameLine();
+            if (Button("Cancel","Discard this draft.")) { e.done(); return true; }
+            if (Avail()>=15.f*Em()) SameLine();
+            if (Button("Restore defaults","Reset this NPC's draft. Press Save to apply or Cancel to keep the saved settings.")) {
+                e.draft={};
+                e.picker=false;
+                e.angle=35.f;
+                return true;
+            }
+            return false;
+        };
+        if (e.individual) {
+            if (actions()) return;
+            if (enabled) Values(e.draft);
+        } else if (npc) {
+            if (enabled) {
+                const auto* selected=db.style(e.draft.hair);
+                const bool unavailable=e.draft.hair && !selected;
+                if (unavailable) Text("This hairstyle is missing. Choose a different one or the default.",kWarn);
+                else if (selected && !selected->matches(*npc)) Text("This style was made for a different sex or race.",kWarn);
+                const std::string shown=selected ? selected->name : (preview ? preview->originalName : "Default");
+                Text(std::format("Hair    {}{}",shown,e.draft.hair ? "" : "  (default)"));
+                if (Button(e.picker ? "Hide hairstyles" : "Choose hairstyle","Browse installed strand hairstyles.")) e.picker=!e.picker;
+                SameLine();
+                if (Button("Default hair","Keep the sliders and use the default hairstyle.")) { e.draft.hair=0; e.picker=false; return; }
+            }
+            if (actions()) return;
+            Space();
+            const float available=Avail();
+            const bool beside=available>=23.f*Em() && g.beginGroup && g.endGroup;
+            const float width=beside ? std::min(available*.355f,12.f*Em()) : std::min(available,8.f*Em());
+            bool shownPreview=false;
+            if (preview && preview->mesh && preview->nativeOnly==!enabled && (!enabled || e.draft.hair==preview->chosen)) {
+                portrait::View view{preview->mesh,preview->token,enabled ? e.draft.values : length::NpcStyle{}.values,
+                                    preview->hairTint,preview->skinTint,e.angle};
+                shownPreview=portrait::Draw(view,width,width*1.25f);
+                if (!shownPreview) Quiet("Preview unavailable for this head or menu version.");
+            } else Quiet("Loading preview...");
+            if (shownPreview && beside) { SameLine(.55f); g.beginGroup(); }
+            if (shownPreview) Slide("Rotate",e.angle,35.f,{"%.0f deg",1.f,-180.f,180.f,1.f},"0 faces forward. 180 shows the back.");
+            if (enabled) {
+                if (e.picker) StylePicker(db,*npc); else Values(e.draft);
+            }
+            if (shownPreview && beside) g.endGroup();
+            if (shownPreview) {
+                if (!enabled) Quiet("Preview of the original face and hair, where available.");
+                else if (!preview->face) Quiet("Face data unavailable. Showing the hair on a substitute head.");
+                else if (!preview->strands) Quiet("No strand model for this style.");
+                else Quiet("Preview uses simplified lighting and a still pose.");
+            }
+            if (enabled && preview && !preview->available)
+                Text("No strand hair for this style. Choose a converted hairstyle to use the sliders.",kWarn);
+        } else if (actions()) return;
+        if (!e.picker) Quiet("Press Save to apply, then save your game. A worn wig takes priority.");
+    }
 
     void NpcLength() {
         g_npcPageMs.store(NowMs(), std::memory_order_relaxed);
-        Heading("NPC hair length (experimental)");
-        if (State() == Game::kNoSave) {
-            Quiet("Load a save first.");
+        Heading("NPC hair");
+        if (State()==Game::kNoSave) { Quiet("Load a save first."); return; }
+        auto& e=g_editor;
+        const auto generation=length::GameGeneration();
+        if (e.generation!=generation) {
+            e.done();
+            e=NpcEditor{};
+            e.generation=generation;
+        }
+        if (!c.enabled) Text(kOff,kWarn);
+        else if (!c.hairLength) Text("Added length is off. Turn it on under Hair.",kWarn);
+        const auto db=catalog::RequestIndex();
+        if (!db) { Quiet("Reading NPCs and hairstyles from installed plugins..."); return; }
+        if (e.id) {
+            const bool before=changed;
+            EditNpc(*db);
+            changed=before;
             return;
         }
-        if (!c.enabled) Text(kOff, kWarn);
-        else if (!c.hairLength) Text("Added length is off. Turn it on under Hair.", kWarn);
-        if (g_editNpc && g_editNpc != kPlayer && length::HasOwn(g_editNpc)) {
-            const auto id = g_editNpc;
-            Text(NpcLabel(id), kGold);
-            Space();
-            Character("Length", length::Kind::kLength, 0.5f, "Only loose strands grow.", id);
-            {
-                const Only ends(length::OwnOr(id, length::Kind::kLength, 0.0f) > 0.0f, "Set Length above 0% first.");
-                Character("Uneven ends", length::Kind::kVariation, 0.0f, "Added strands end at different heights.", id);
-                Character("Thin ends", length::Kind::kTaper, 0.0f, "Added strands get thinner towards their ends.", id);
-            }
-            Character("Curl", length::Kind::kCurl, 0.0f, "Strongest at the tips.", id);
-            Character("Grease", length::Kind::kGrease, 0.0f, "Darker, shinier hair that sticks together and lies flat.", id);
-            Space();
-            Quiet("Save your game to keep these settings.");
-            if (Button("Back to list", "")) g_editNpc = 0;
-            SameLine();
-            if (Button("Remove NPC", "Clears all five sliders for this NPC.")) {
-                length::Clear(id);
-                g_editNpc = 0;
-            }
-            return;
+        if (!e.notice.empty()) Text(e.notice,kGold);
+        static constexpr const char* scopes[] = {"All NPCs", "Nearby", "Saved"};
+        if (const int hit=Segments("npcScope",scopes,e.list,Avail());hit>=0) {
+            e.list=hit;
+            e.notice.clear();
         }
-        g_editNpc = 0;
-        Quiet("Save your game to keep this list. Only loose strands grow.");
-        Quiet("Up to 16 saved NPCs can have longer hair at once. Those in view come first. The usual NPC count and distance limits do not apply.");
-        Heading("Saved NPCs");
-        auto saved = length::NpcIDs();
-        std::erase_if(saved, [](RE::FormID id) { return !id || id == kPlayer; });
-        std::sort(saved.begin(), saved.end());
-        if (saved.empty()) Quiet("No NPCs added.");
-        for (const auto id : saved) {
-            if (Button(std::format("Edit##{:08X}", id).c_str(), "Change the sliders or remove this NPC.")) g_editNpc = id;
-            SameLine();
-            Text(std::format("{}  {:.0f}%", NpcLabel(id), 100.0f * length::OwnOr(id, length::Kind::kLength, 0.0f)));
-        }
-        Heading("Nearby NPCs");
-        bool any = false;
-        for (const auto& npc : g_npcChoices) {
-            if (!npc.nearby || !npc.id || npc.id == kPlayer || std::binary_search(saved.begin(), saved.end(), npc.id)) continue;
-            any = true;
-            if (Button(std::format("Add##{:08X}", npc.id).c_str(), "Starts at 50% length.")) {
-                length::AddNpc(npc.id);
-                g_editNpc = npc.id;
+        Space();
+        if (e.list==0) {
+            Quiet("Search by name, base FormID or plugin.");
+            auto& q=e.people;
+            SearchBox("##Find NPC",q);
+            q.filter(db->people,[](const auto&){return true;});
+            Pages(q,9);
+            for (int i=q.first;i<std::min(q.first+9,int(q.ids.size()));++i) {
+                const auto id=q.ids[i];
+                if (const auto* p=db->person(id); p && NpcRow(*p)) break;
             }
-            SameLine();
-            Text(std::format("{}  {:.1f} m", NpcLabel(npc.id), npc.distance / 70.0f));
+        } else if (e.list==1) {
+            Quiet("Off affects one NPC immediately. Styles apply to all copies. Save your game to keep changes.");
+            const auto off=length::ActorExclusions();
+            std::unordered_set<RE::FormID> seen;
+            for (const auto& n:g_npcChoices) {
+                const auto* p=db->person(n.base);
+                if (!p || !n.id || n.id==kPlayer || !seen.insert(n.id).second) continue;
+                const auto it=std::lower_bound(off.begin(),off.end(),n.id,[](const auto& row, auto id){return row.id<id;});
+                bool disabled=it!=off.end() && it->id==n.id && (!it->owner || it->owner==n.base);
+                if (g.checkbox(std::format("Off##ref{:08X}",n.id).c_str(),&disabled)) {
+                    if (!length::SetActorOff(n.id,n.base,disabled,e.generation)) e.notice="Could not update this NPC.";
+                    else e.notice.clear();
+                }
+                Tip("Use the original hair and stop strand physics for this NPC only.");
+                SameLine();
+                if (Button(std::format("Style##ref{:08X}",n.id).c_str(),"Edit the shared hairstyle for this NPC record.")) {
+                    e.begin(n.base);
+                    break;
+                }
+                SameLine();
+                const auto style=length::BaseStyle(n.base);
+                Text(std::format("{}   {:.1f} m{}",NpcLabel(n.id),n.distance/70.f,
+                     style && style->disabled ? "   (all off)" : style ? "   (shared style)" : ""));
+            }
+            if (seen.empty()) Quiet("No nearby NPCs. Search All NPCs to find someone elsewhere.");
+        } else {
+            const auto bases=length::BaseIDs();
+            auto refs=length::NpcIDs();
+            const auto off=length::ActorExclusions();
+            if (bases.empty() && refs.empty() && off.empty()) Quiet("No saved NPCs.");
+            if (!bases.empty()) {
+                auto& q=e.saved;
+                const auto epoch=length::Epoch();
+                if (epoch!=e.savedEpoch) { e.savedEpoch=epoch; q.refresh=true; }
+                SearchBox("##Find saved NPC",q);
+                std::unordered_set<RE::FormID> ids(bases.begin(),bases.end());
+                q.filter(db->people,[&](const auto& p){return ids.contains(p.id);});
+                Pages(q,8);
+                for (int i=q.first;i<std::min(q.first+8,int(q.ids.size()));++i)
+                    if (const auto* p=db->person(q.ids[i]);p && NpcRow(*p)) break;
+            }
+            if (!off.empty()) {
+                Heading("Off for one NPC");
+                Quiet("Restore removes only this switch. Shared styles and Followers only still apply.");
+                std::unordered_set<RE::FormID> disabled;
+                for (const auto& row:off) {
+                    disabled.insert(row.id);
+                    const auto* p=db->person(row.owner);
+                    const auto label=p && !g_npcLabels.contains(row.id) ? std::format("{} ({:08X})",p->name,row.id) : NpcLabel(row.id);
+                    if (Button(std::format("Restore##ref{:08X}",row.id).c_str(),"Keep any saved sliders for this NPC.")) {
+                        if (!length::SetActorOff(row.id,row.owner,false,e.generation)) e.notice="Could not restore this NPC.";
+                        else e.notice=std::format("Restored {}. Save your game to keep the change.",label);
+                    }
+                    SameLine();
+                    Text(label);
+                }
+                std::erase_if(refs,[&](auto ref){return disabled.contains(ref);});
+            }
+            if (!refs.empty()) {
+                Heading("Earlier assignments");
+                for (auto ref:refs) {
+                    if (!ref || ref==kPlayer) continue;
+                    if (Button(std::format("Edit##old{:08X}",ref).c_str(),"Edit the earlier assignment to this actor."))
+                        e.old(ref);
+                    SameLine();
+                    Text(NpcLabel(ref)+(length::ActorStyle(ref).disabled?"   (off)":""));
+                }
+            }
         }
-        if (!any) Quiet(State() == Game::kPaused ? "Resume the game to update nearby NPCs." : "No other NPCs with strand hair nearby.");
+        Space();
+        Quiet("Up to 16 NPCs can have added length at once. Those in view come first.");
     }
 
     void Help() {
@@ -1028,7 +1417,8 @@ void OnWindow(int what) {
     {
         std::lock_guard lock(g_lock);
         g_answer.clear();
-        g_editNpc = 0;
+        g_editor.done();
+        g_editor=NpcEditor{};
         g_npcChoices.clear();
         g_npcLabels.clear();
         g_npcPageMs.store(0, std::memory_order_relaxed);
@@ -1097,6 +1487,7 @@ void Register(const Config& initial) {
     Find(m, "igGetContentRegionAvail", g.available);
     Find(m, "igCalcTextSize", g.textSize);
     Find(m, "igGetFontSize", g.fontSize);
+    Find(m, "igInputText", g.inputText);
     Find(m, "igGetFrameHeight", g.frameHeight);
     Find(m, "igGetCursorPosX", g.cursorX);
     Find(m, "igSetCursorPosX", g.setCursorX);
@@ -1126,7 +1517,7 @@ void Register(const Config& initial) {
     add("Hair Strands/Wind and water", &Frame<&Page::Weather>);
     add("Hair Strands/Helmets and clothes", &Frame<&Page::Gear>);
     add("Hair Strands/NPCs and speed", &Frame<&Page::Others>);
-    add("Hair Strands/NPC hair length", &Frame<&Page::NpcLength>);
+    add("Hair Strands/NPC hair", &Frame<&Page::NpcLength>);
     add("Hair Strands/Help", &Frame<&Page::Help>);
     std::uint32_t (*api)() = nullptr;
     Find(m, "GetMenuFrameworkAPIVersion", api);

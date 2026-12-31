@@ -165,6 +165,69 @@ inline V3 unitOr(const V3& v, const V3& fallback) {
     const float l2 = dot(v, v);
     return (l2 > 1e-12f && l2 < 1e30f) ? v * (1.0f / std::sqrt(l2)) : fallback;
 }
+
+struct DrySweep {
+    V3 side{};
+    float arch = 0.f, skew = 0.f, wave = 0.f;
+    float joinZ = 0.f, phase = 0.f, layer = 0.f, hem = 0.f;
+    float lockPhase = 0.f, lockTurn = 0.f, lockDepth = 0.f, lockHem = 0.f;
+
+    void measure(const V3* p, size_t last, float arc) {
+        if (last < 2 || !(arc > 1.f) || !std::isfinite(arc)) return;
+        const V3 axis = p[0] * .67f + p[last] * .33f;
+        side = unitOr(V3{-axis.y - 1.4f, axis.x, 0.f}, V3{1.f, 0.f, 0.f});
+        const V3 normal{side.y, -side.x, 0.f};
+
+        const float sector = std::atan2(axis.x, -axis.y - 1.4f);
+        joinZ = p[0].z;
+        phase = .90f * std::sin(2.f * sector - .43f) + .46f * std::sin(5.f * sector + .82f);
+        layer = .5f + .5f * std::cos(7.f * sector + .21f * axis.z);
+        const float towardsFace = smooth01((axis.y + 6.f) / 8.f);
+        const float edge = .5f + .5f * std::sin(9.f * sector + .17f * axis.z - .70f);
+        hem = .43f * towardsFace + .57f * edge * edge;
+        V3 bend[3];
+        size_t j = 1;
+        float start = 0.f;
+        for (int i = 0; i < 3; ++i) {
+            const float t = .25f * float(i + 1), s = t * arc;
+            float span = len(p[j] - p[j - 1]);
+            while (j < last && start + span < s) {
+                start += span;
+                ++j;
+                span = len(p[j] - p[j - 1]);
+            }
+            const V3 sample = p[j - 1] + (p[j] - p[j - 1]) * clamp01((s - start) / std::max(span, 1.e-5f));
+            bend[i] = sample - (p[0] + (p[last] - p[0]) * t);
+        }
+        const V3 bow = (bend[0] + bend[1] * 2.f + bend[2]) * (1.f / 3.5f);
+        const V3 turn = bend[2] - bend[0];
+        const float limit = std::min(1.15f, arc * .095f);
+        arch = std::clamp(dot(bow, side) * .86f, -limit, limit);
+        skew = std::clamp(dot(turn, side) * .85f, -.75f * limit, .75f * limit);
+        const float amount = std::abs(arch) * .8f + std::abs(skew) + .32f * std::abs(dot(turn, normal));
+        wave = smooth01(amount / (.48f + .036f * arc));
+    }
+};
+
+struct DryStyle {
+    float waves = 1.f, separation = 1.f, ends = 1.f, flyaways = 1.f;
+    bool advance(const HangParams& p, float dt, bool snap) {
+        bool changed = false;
+        const float step = snap || dt <= 0.f ? 1.5f : 9.f * dt;
+        auto move = [&](float& value, float target) {
+            target = std::isfinite(target) ? std::clamp(target, 0.f, 1.5f) : 1.f;
+            if (value == target) return;
+            changed = true;
+            const float delta = target - value;
+            value = std::abs(delta) <= step ? target : value + std::copysign(step, delta);
+        };
+        move(waves, p.waves);
+        move(separation, p.lockSeparation);
+        move(ends, p.layeredEnds);
+        move(flyaways, p.flyaways);
+        return changed;
+    }
+};
 inline V3 vmin(const V3& a, const V3& b) { return {std::min(a.x, b.x), std::min(a.y, b.y), std::min(a.z, b.z)}; }
 inline V3 vmax(const V3& a, const V3& b) { return {std::max(a.x, b.x), std::max(a.y, b.y), std::max(a.z, b.z)}; }
 inline bool finiteM(const M34& m) {
@@ -943,15 +1006,22 @@ struct Hang::Impl {
         float rS = 0.0f;
         float rV = 0.0f;
         float lenBase = 0.0f;
+        DrySweep sweep{};
+        float outerWisp = 0.f, dryWisp = 0.f, dryLayer = 0.f, dryMix = 0.f;
+        uint8_t endPoint = 0;
         float lenOver = 0.0f;
         float Lp = 1.0f;
         float tipZ = 0.0f, fall = 0.0f;
         float halfA = 0.0f;
         float patch = 1.0f;
+        wet::Lock lock{};
+        V3 wetSide{};
+        float wetSkew = 0.f, wetCrown = 0.f, wetHem = 0.f, wetPhase = 0.f;
 
         bool wetOk = false;
         V3 toWisp{}, cA{}, cB{}, mess{};
         float cPh = 0.0f, cLen = 7.0f;
+        StrandSim::Ringlet ring{};
         float cRJ = 1e30f;
         float uJ = 1.0f, uJ14 = 1.0f;
         uint32_t wc0 = 0, wc1 = 0;
@@ -1019,6 +1089,7 @@ struct Hang::Impl {
         V3 air{}, side{}, tieSide{}, tipMean{};
         float fanStrength = 0.0f, looseAir = 0.0f, flutter = 0.0f;
         float wl = 0.0f, windK = 0.0f, turb = 0.0f, wetCalmer = 0.0f, wetSag = 0.0f;
+        float wetBrake = 0.f, wetBond = 0.f;
         float weatherShare = 0.0f, weatherGain = 1.0f;
         V3 airDir{};
         float pressure[kMaxNodes]{}, gustLag[kMaxNodes]{}, trail[4]{};
@@ -1120,6 +1191,19 @@ struct Hang::Impl {
     std::vector<float> ctlTw;
     std::vector<float> ctlU;
     std::vector<float> tabWet;
+    struct RingStep {
+        V3 dry{};
+        float winding = 0.f;
+        float wetBend = 0.f, wetRoll = 0.f;
+    };
+    std::vector<RingStep> tabRing;
+    struct SweepPoint {
+        float across, lift, trim, taper;
+        float cross, rise, stagger, narrow;
+        float lockBend, lockOut, lockTrim, lockThin;
+    };
+    std::vector<SweepPoint> tabSweep;
+    float cutBend = 0.f;
     float wetDs0 = 2.0f;
     std::vector<uint8_t> tabC;
     std::vector<float> tabW;
@@ -1131,6 +1215,8 @@ struct Hang::Impl {
     uint32_t uvVer = 1;
 
     std::vector<V3> anc;
+    std::vector<V3> inherited;
+    float parentShare = 0.f;
     std::vector<V3> ancPrev;
     std::vector<uint8_t> rOK;
     std::vector<float> rWf;
@@ -1191,8 +1277,14 @@ struct Hang::Impl {
     bool evGuard = false;
     float evGuardAirX = 0.0f;
     float evAir = 0.0f, evWave = 0.0f;
+    float evSweep = 0.f, evShape = 0.f;
+    DryStyle dryStyle;
+    float evFlyaways = 1.f;
+    float evWaves = 1.f;
+    V3 evDryOrigin{}, evDryAxis{};
     float evCollapse = 0.0f, evCurl = 0.0f, evMess = 0.0f, evCalmer = 0.0f;
     float evCurlIn = 0.0f, evGrease = 0.0f;
+    float evWetGrip = 0.f, evWetThin = 0.f, evWetLock = 0.f;
 
     const TorsoShell* shell = nullptr;
     uint32_t shellId = 0;
@@ -1959,6 +2051,11 @@ bool Hang::init(const HangInit& in, const HangParams& p, std::string& why) {
     for (uint32_t k = 0; k < K; ++k) {
         Impl::Rib& R = d.rib[k];
         if (R.parent < 0) continue;
+
+        R.sweep.lockPhase = 6.2831853f * rnd01(in.seed, 37, R.c0);
+        R.sweep.lockTurn = rnd01(in.seed, 38, R.c0);
+        R.sweep.lockDepth = rnd01(in.seed, 39, R.c0);
+        R.sweep.lockHem = rnd01(in.seed, 40, R.c0);
         if (remap[R.c0] < 0) { remap[R.c0] = int32_t(cpos.size()); cpos.push_back(V3{}); ccount.push_back(0); }
         R.c0 = uint32_t(remap[R.c0]);
         cpos[R.c0] += in.skinToHead.point(rc[size_t(R.parent) * P + R.jb]);
@@ -2136,12 +2233,16 @@ bool Hang::init(const HangInit& in, const HangParams& p, std::string& why) {
         }
         R.lenOver = a;
         R.lenBase = 0.0f;
+        R.endPoint = uint8_t(rev ? P - 1 - m.last : m.last);
         for (size_t j = size_t(jbL) + 1; j <= m.last; ++j) R.lenBase += len(H[j] - H[j - 1]);
+        if (!d.stats.tailBundle && m.last > size_t(jbL) && !d.ch[R.c0].inverted)
+            R.sweep.measure(H + jbL, m.last - size_t(jbL), R.lenBase);
         R.Lp = std::max(m.lenAll, 1e-3f);
         R.tipZ = m.tip.z;
         R.fall = 1.0f;
         R.halfA = 0.5f * widthAt(s, R.ja) * d.unit;
         R.patch = sim.strandPatch(uint32_t(s));
+        R.lock = sim.wetLock(s);
         {
             R.uJ = P > 1 ? float(jbL) / float(P - 1) : 1.0f;
             R.uJ14 = std::pow(R.uJ, 1.4f);
@@ -2158,9 +2259,21 @@ bool Hang::init(const HangInit& in, const HangParams& p, std::string& why) {
                 R.cB = lin(in.skinToHead, wj.curlB);
                 R.mess = lin(in.skinToHead, wj.mess);
                 R.cLen = wj.curlLen;
+                R.ring = wj.ring;
+                R.outerWisp = smooth01((-std::sin(wj.curlPh) - .46f) / .49f);
                 R.cPh = 6.2831853f * wj.rootDist / wj.curlLen + wj.curlPh;
                 R.cRJ = wj.curlRMax;
                 const V3 wp = b + R.toWisp;
+
+                constexpr float pitch = 6.2831853f / 26.f;
+                const float angle = std::atan2(wp.x, 1.4f - wp.y);
+                const float sector = pitch * std::round(angle / pitch);
+                const float axis = sector + .042f * std::sin(7.f * sector + .55f);
+                R.wetSide = {std::cos(axis), std::sin(axis), 0.f};
+                R.wetSkew = .72f * std::sin(3.f * sector + .74f) + .28f * std::sin(9.f * sector + 1.72f);
+                R.wetHem = .5f + .5f * std::sin(7.f * sector - .93f);
+                R.wetPhase = 3.f * sector + .37f * std::sin(8.f * sector + .68f);
+                R.wetCrown = smooth01((b.z + 1.2f) / 4.f);
                 float e0 = 1e30f, e1 = 1e30f;
                 for (uint32_t g = 0; g < G; ++g) {
                     const float dd = len(wp - cpos[g]);
@@ -2229,6 +2342,17 @@ bool Hang::init(const HangInit& in, const HangParams& p, std::string& why) {
             for (int e = 0; e < 4; ++e) R.uvBox[e] = box[e];
         }
     }
+    if (!d.stats.tailBundle) {
+        float bend = 0.f;
+        uint32_t count = 0;
+        for (const auto& R : d.rib) {
+            if (dot(R.sweep.side, R.sweep.side) < .5f) continue;
+            bend += R.sweep.wave;
+            ++count;
+        }
+
+        if (count) d.cutBend = smooth01((bend / float(count) - .035f) / .45f);
+    }
     d.stats.chains = G;
     d.stats.ribbons = uint32_t(d.members.size());
     d.stats.maxLength = maxLen;
@@ -2252,6 +2376,7 @@ bool Hang::init(const HangInit& in, const HangParams& p, std::string& why) {
     d.ctlTw.assign(size_t(K) * (N - 1) * 2, 0.0f);
     d.ctlU.assign(size_t(K) * (N - 1), 1.0f);
     d.tabWet.assign(size_t(K) * Q * 4, 0.0f);
+    if (!d.stats.tailBundle) d.tabSweep.resize(size_t(K) * Q);
     d.tabC.assign(size_t(K) * Q * 4, 0);
     d.tabW.assign(size_t(K) * Q * 4, 0.0f);
     d.halfW.assign(size_t(K) * Q, 0.0f);
@@ -2381,6 +2506,28 @@ void Hang::Impl::rebuild(const HangParams& p) {
         float dden = 0.0f;
         for (uint32_t i = 0; i < nFree; ++i) reach[i] = dden += drawStep(i);
         const float sTip0 = R.lenOver + R.lenBase;
+
+        const DrySweep& sw = R.sweep;
+        const float group = ch[R.c0].rV;
+        const float stepMax = R.L * drawStep(nFree - 1) / dden;
+        const float tangentEnd = R.L * reach[0] / dden;
+        const float period = std::max(23.5f, 4.25f * stepMax);
+        const float rate = 6.2831853f / period;
+        const float phase = sw.phase + .23f * (group - .5f) + .13f * (R.rV - .5f);
+        const float carry = std::clamp(-4.f * (sw.arch + sw.skew) / (std::max(1.f, R.lenBase) * rate), -.87f, .87f);
+        const float energy = .80f * cutBend + .20f * sw.wave;
+        const float depth = (.19f + 1.58f * energy) * (.83f + .31f * sw.layer + .08f * R.rV);
+        const float growth = clamp01((R.L - R.lenBase) / std::max(.1f, R.L));
+        const float trim = growth * (.035f + .215f * sw.hem + .035f * R.rV) * (.55f + .45f * energy);
+        const float taper = .50f + .26f * sw.layer + .12f * sw.hem;
+
+        const float offset = 6.2831853f * R.lock.winding + .48f * (R.rV - .5f);
+        const float crossAt = .24f + .23f * R.lock.winding;
+        const float bendRate = 4.45f + 2.02f * sw.layer + .32f * R.rV;
+        const float endBias = std::sin(offset + 2.1f * sw.hem);
+        const float lockRate = 4.55f + 2.61f * sw.lockTurn;
+        const float lockSize = (.98f + 1.38f * sw.lockDepth) * smooth01((R.L - R.lenBase) / 20.f);
+        const float tier = .012f + .29f * sw.lockHem * sw.lockHem + .033f * R.rV;
         for (uint32_t i = 0; i < Q; ++i) {
             uint8_t* tc = &tabC[(size_t(k) * Q + i) * 4];
             float* tw = &tabW[(size_t(k) * Q + i) * 4];
@@ -2402,6 +2549,45 @@ void Hang::Impl::rebuild(const HangParams& p) {
                 splineWeights(t0, t1, t2, t3, std::clamp(s, t1, t2), tw);
             }
             arcQ[size_t(k) * Q + i] = s;
+            if (!tabSweep.empty() && i >= nO && R.lenBase > 1.f) {
+                const float u = s - R.lenOver, t = clamp01(u / R.lenBase);
+                const float tail = std::max(0.f, s - sTip0);
+                const float f = clamp01(u / std::max(.01f, R.L));
+                const float rise = smooth01((u - tangentEnd) / 5.f) *
+                    (R.face ? .35f + .65f * smooth01((u - 5.f) / 9.f) : 1.f);
+                const float cut = 4.f * t * (1.f - t) * (sw.arch + sw.skew * (2.f * t - 1.f));
+                const float follow = carry * std::sin(rate * tail) * (1.f - .78f * smooth01(tail / period));
+                const float height = u - .82f * sw.joinZ;
+                const float wave = phase + rate * height * (1.07f - .18f * f);
+                const float amp = depth * smooth01((u - 1.f) / 10.f) * (.79f + .31f * f);
+                const float x = cut + follow + amp * std::sin(wave);
+                const float roll = .5f + .5f * std::cos(wave + .64f * sw.layer);
+                const float lift = amp * (.07f + 1.14f * roll * roll);
+
+                const float rows = float(i - nO);
+                const float shorten = rows * trim * smooth01(f / .79f);
+                const float tip = taper * smooth01((f - .49f + .12f * sw.hem) / .60f);
+                const float free = rise * smooth01((u - 3.f) / 8.f);
+                const float over = smooth01((f - crossAt + .25f) / .34f) * (1.f - smooth01((f - crossAt - .16f) / .42f));
+                const float end = smooth01((f - .50f - .09f * endBias) / .48f);
+                const float across = std::sin(offset + bendRate * f) * (1.25f + .81f * over) + endBias * end;
+                const float out = .54f + .94f * over + .42f * R.rV * end;
+                const float stagger = std::max(-.70f * shorten, rows * growth * .077f * endBias * end);
+
+                const float body = free * smooth01((u - 1.f) / 13.f);
+                const float curve = sw.lockPhase + lockRate * f * (1.13f - .13f * f);
+                const float turn = std::sin(curve);
+                const float crest = .5f + .5f * std::cos(curve + .65f);
+                const float sweep = lockSize * body * (turn + .68f * (sw.lockTurn - .5f) * end);
+                const float relief = lockSize * body * (.11f + .59f * crest * crest);
+
+                const float cutRows = rows * growth * tier * smooth01(rows / (.83f * float(nFree - 1)));
+                const float fine = body * (.13f + .20f * sw.lockDepth + .18f * end);
+                tabSweep[size_t(k) * Q + i] = {rise * std::clamp(x, -2.38f, 2.38f),
+                    rise * lift, shorten, tip,
+                    free * (across - .31f * x), free * (out - .45f * lift), stagger,
+                    free * (.14f + .14f * over + .55f * end), sweep, relief, cutRows, fine};
+            }
             {
                 float* tw3 = &tabWet[(size_t(k) * Q + i) * 4];
                 tw3[0] = tw3[1] = tw3[2] = tw3[3] = 0.0f;
@@ -2422,6 +2608,35 @@ void Hang::Impl::rebuild(const HangParams& p) {
                     tw3[1] = a * std::sin(ph);
                     tw3[2] = R.patch * (U * std::sqrt(U) - R.uJ * std::sqrt(R.uJ));
                     tw3[3] = hs::wet::CurlRadiusMax(wetDs0 + gr * v, lam);
+                    if (!tabRing.empty() && R.ring.radius > 0.f) {
+                        const auto& ring = R.ring;
+                        const float spacing = 3.86f + .066f * ring.pitch;
+                        const float flat = std::max(0.f, (ring.pitch / spacing - wetDs0) / gr);
+                        float count = std::min(v, flat) / ring.pitch;
+                        if (v > flat) count += std::log((wetDs0 + gr * v) / (wetDs0 + gr * flat)) / (spacing * gr);
+                        const float start = ring.angle(R.uJ);
+                        const float theta = start + ring.spin * 6.2831853f * count;
+                        const float envelope = ring.envelope(R.uJ + (1.f - R.uJ) * smooth01(v / 9.f));
+                        const float flare = smooth01(v / 13.f);
+                        const float radius = ring.radius * envelope * (.94f + .51f * flare);
+                        const float retained = ring.radius * ring.envelope(R.uJ) * (1.f - smooth01(v / 7.f));
+                        const float ease = smooth01(v / 4.f) * (R.face ? .24f + .76f * smooth01((v - 5.f) / 10.f) : 1.f);
+                        auto& step = tabRing[size_t(k) * Q + i];
+                        step.dry = V3{radius * std::cos(theta) - retained * std::cos(start),
+                            radius * std::sin(theta) - retained * std::sin(start), radius * .77f * flare} * ease;
+                        step.winding = theta - ring.phase;
+
+                        const float period = 15.5f + 2.5f * R.wetHem;
+                        const float startStretch = std::max(0.f, (period / kWetWavePts - wetDs0) / gr);
+                        float wetTurns = std::min(v, startStretch) / period;
+                        if (v > startStretch)
+                            wetTurns += std::log((wetDs0 + gr * v) / (wetDs0 + gr * startStretch)) / (kWetWavePts * gr);
+                        const float angle = R.wetPhase + 6.2831853f * wetTurns;
+                        const float width = smooth01((v - 2.f) / 12.f) * (.82f + .18f * R.wetHem) *
+                            std::lerp(1.6f, 2.3f, smooth01(v / 26.f));
+                        step.wetBend = width * std::sin(angle);
+                        step.wetRoll = .28f * width * std::cos(angle);
+                    }
                 }
             }
 
@@ -2432,7 +2647,13 @@ void Hang::Impl::rebuild(const HangParams& p) {
             const float taper0 = R.Ltot - tLen;
             const float tipKeep = 0.30f - 0.25f * taperK;
             const float tx = (tLen > 1e-4f && R.Ltot > 1e-4f) ? clamp01((s - taper0) / tLen) : 0.0f;
-            if (tx > 0.0f) w *= 1.0f - (1.0f - tipKeep) * tx;
+            const float profile = 1.f - (1.f - tipKeep) * tx;
+            w *= profile;
+            if (!tabSweep.empty() && i >= nO && R.lenBase > 1.f) {
+                const float full = std::max({tLen0, .85f * R.L, 1.e-4f});
+                const float narrow = 1.f - .95f * clamp01((s - (R.Ltot - full)) / full);
+                tabSweep[size_t(k) * Q + i].taper *= clamp01(1.f - narrow / profile);
+            }
 
             if (R.wide > 1.0f && i >= nO) {
                 const float in = clamp01(float(i - nO + 1) / 3.0f);
@@ -2523,7 +2744,8 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
     V3* Xp = &xp[size_t(c) * N];
     V3* Cd = &cd[size_t(c) * N];
     const float* W = &wet[size_t(c) * N];
-    const float attraction = q.cohK * (1.0f - 0.42f * q.looseAir * (1.0f - C.clump));
+    const float join = q.wetBond * C.clump * clamp01((X[N - 1].z - q.waterZ) * .5f);
+    const float attraction = q.cohK * (1.0f - 0.42f * q.looseAir * (1.0f - C.clump)) * (1.f + .9f * join);
     const float* Ls = &segL[size_t(c) * N];
     const V3 root = C.rootPrev + (C.root - C.rootPrev) * q.rootA;
     X[0] = root;
@@ -2613,6 +2835,8 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
 
         if (q.dampRise != q.dampDry)
             v.z = vb.z + (xk.z - xpk.z - vb.z) * (q.dampRise * (1.0f - w * (1.0f - q.dampRise)));
+        if (q.wetBrake > 0.f && w > 0.f && deep < 1.f)
+            v -= (v - vb) * (q.wetBrake * w * (1.f - deep));
         if (deep > 0.0f) v *= 1.0f - deep * (1.0f - q.waterDamp);
         const float a = gK[k];
         V3 acc{0.0f, 0.0f, q.gravZ + (q.floatZ - q.gravZ) * deep};
@@ -3116,7 +3340,7 @@ void Hang::Impl::stepChain(uint32_t c, const Ctx& q, bool firstSub) {
             for (uint32_t a = 0; a < C.nNb; ++a) {
                 const V3* O = &xs[size_t(C.nb[a]) * N];
                 const float d0 = std::max(C.nbD[a], 0.2f);
-                const float dLo = 1.5f * d0;
+                const float dLo = (1.5f - .42f * join) * d0;
                 const float dMid = dLo + 1.0f;
                 const float dHi = 3.0f * d0 + 2.5f;
                 for (uint32_t k = 1; k < N; ++k) {
@@ -3480,9 +3704,12 @@ void Hang::Impl::drape(Ctx q, float wetGlobal) {
     for (Chain& C : ch) { C.quiet = 0; C.maxPush = 0.0f; }
 }
 
-static void roundCorners(V3* p, uint32_t Q, const V3* prev) {
-    constexpr float lo2 = kRoundLo * kRoundLo;
-    auto sharp = [&](const V3& u, const V3& v, float& uu, float& vv, float& d) {
+static void roundCorners(V3* p, uint32_t Q, const V3* prev, uint32_t freeFrom = kMaxQ, float ring = 0.f) {
+    const float freeLo = kRoundLo - .216f * ring;
+    float threshold = kRoundLo;
+    auto sharp = [&](uint32_t row, const V3& u, const V3& v, float& uu, float& vv, float& d) {
+        threshold = row >= freeFrom ? freeLo : kRoundLo;
+        const float lo2 = threshold * threshold;
         uu = dot(u, u);
         vv = dot(v, v);
         d = dot(u, v);
@@ -3492,21 +3719,21 @@ static void roundCorners(V3* p, uint32_t Q, const V3* prev) {
     uint64_t todo = 0;
     float uu, vv, d;
     for (uint32_t i = prev ? 0u : 1u; i + 1 < Q; ++i)
-        if (sharp(p[i] - (i ? p[i - 1] : *prev), p[i + 1] - p[i], uu, vv, d)) {
+        if (sharp(i, p[i] - (i ? p[i - 1] : *prev), p[i + 1] - p[i], uu, vv, d)) {
             first = std::min(first, i);
             last = i;
             todo |= 1ull << i;
         }
     if (first == Q) return;
-    auto share = [&]() { return kRoundMove * std::min((kRoundLo - d / std::sqrt(uu * vv)) * (1.0f / (kRoundLo - kRoundHi)), 1.0f); };
+    auto share = [&]() { return kRoundMove * std::min((threshold - d / std::sqrt(uu * vv)) * (1.0f / (kRoundLo - kRoundHi)), 1.0f); };
     auto one = [&](uint32_t i) {
         if (!i) {
-            if (!prev || !sharp(p[0] - *prev, p[1] - p[0], uu, vv, d)) return;
+            if (!prev || !sharp(0, p[0] - *prev, p[1] - p[0], uu, vv, d)) return;
             p[1] += (p[0] + (p[0] - *prev) * std::sqrt(vv / uu) - p[1]) * (0.5f * share());
             todo |= 7ull;
             return;
         }
-        if (!sharp(p[i] - p[i - 1], p[i + 1] - p[i], uu, vv, d)) return;
+        if (!sharp(i, p[i] - p[i - 1], p[i + 1] - p[i], uu, vv, d)) return;
         const float la = std::sqrt(uu), lb = std::sqrt(vv);
         p[i] += (p[i - 1] + (p[i + 1] - p[i - 1]) * (la / (la + lb)) - p[i]) * share();
         todo |= 7ull << (i - 1);
@@ -3559,12 +3786,45 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store, V3* curl) const {
     for (uint32_t i = 0; i < nO; ++i) near[i] = uint8_t(CA[1] | CB[1]);
 
     const float wetAmt = ch[R.c0].clump;
+    const bool spiral = evCurlIn > .001f && R.wetOk && !R.rev && !tabRing.empty() && R.ring.radius > 0.f;
+    const auto curlLoad = spiral ? wet::CurlLoad::forStyle(evCurlIn, wetAmt, evCurl) : wet::CurlLoad{};
+    const float ring = curlLoad.radius(1.f) * (1.f - parentShare);
+    const float closeRing = curlLoad.gather() * (1.f - parentShare) * (1.f - wetAmt) * (.70f - .35f * R.lock.escape);
 
     const float lookAmt = hs::wet::LookWet(wetAmt, evGrease);
+    const float shapeWet = smooth01(lookAmt);
+    const float shapeShare = evShape * (1.f - .25f * shapeWet);
+    const float sweepGain = evShape * (1.f - .82f * shapeWet) * evSweep;
+    const bool sweepOn = shapeShare > .001f && !tabSweep.empty() && dot(R.sweep.side, R.sweep.side) > .5f;
+    const float dryLayer = sweepOn ? R.dryLayer : 0.f;
+    const float separation = dryLayer * dryStyle.separation;
+    const float looseShare = std::min(1.08f, R.dryWisp);
+    const float bundlePull = std::min(.975f, separation * (.84f - .62f * looseShare));
+    V3 sweepNormals[kMaxCtl];
+    const V3* secondaryNormals = &nrm[size_t(R.c1) * N];
+    if (sweepOn) std::fill_n(sweepNormals, nO, NA[0]);
     const bool wetOn = R.wetOk && lookAmt > 1e-3f;
     const float wetK = evCollapse * lookAmt;
-    const float clJ = std::min(wetK * R.uJ14, 1.0f);
-    const bool lean = wetOn && wetK > 1e-3f;
+    const float freeWet = wetOn && wetAmt > 0.f && !stats.tailBundle && !R.rev ?
+        (helm ? 1.f - curlLoad.wave : 1.f) : 0.f;
+    const float grip = evWetGrip * wetAmt * freeWet;
+    const float cap = std::max(R.wetCrown, wet::Lock::cap(R.uJ));
+    const float clJ = std::min(wetK * R.lock.closure(R.uJ, R.uJ14, grip) * (1.f - .86f * grip * cap), 1.f);
+    const bool lean = (wetOn && wetK > 1e-3f) || closeRing > .001f;
+
+    const float gather = grip * evCollapse * (.92f - .36f * R.lock.escape);
+    if (gather > 0.f) extra *= 1.f - gather;
+
+    const float collect = gather > 0.f && evWayOn ? evWetLock * wetAmt * evCollapse * freeWet *
+        smooth01((R.L - R.lenBase) / 9.f) * (1.f - .68f * R.lock.escape) : 0.f;
+    const float wetGroup = curlLoad.load * curlLoad.size * smooth01(collect / .90f);
+    V3 wetAxis{};
+    float across = 0.f;
+    if (collect > 0.f) {
+        const V3 anchor = evWayIn.point(A[nO - 1]) - V3{0.f, 1.4f, 0.f};
+        across = std::clamp(-dot(anchor, R.wetSide), -1.6f, 1.6f);
+        wetAxis = lin(evHead, R.wetSide);
+    }
     V3 ownW{};
     const V3* XC = XA;
     const V3* XD = XB;
@@ -3583,10 +3843,28 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store, V3* curl) const {
         const V3 ab = pb - pa;
         const float sep2 = dot(ab, ab);
         if (sep2 > R.part0) w1 *= 1.0f - smooth01((sep2 - R.part0) * R.partK);
+        if (sweepOn) {
+            const V3 na = NA[k0] + (NA[k0 + 1] - NA[k0]) * ctlT[ci * 2];
+            const V3 nb = secondaryNormals[k1] + (secondaryNormals[k1 + 1] - secondaryNormals[k1]) * ctlT[ci * 2 + 1];
+            sweepNormals[nO - 1 + m] = na + (nb - na) * w1;
+        }
         const float loose = helm ? 1.0f : 1.0f + (1.0f - ch[R.c0].clump) * 0.55f * gK[m];
-        ctl[nO - 1 + m] = pa + ab * w1 + own * ctlF[ci] + extra * (g * loose) + NA[k0 + 1] * (R.lay * g);
+        const float lay = R.lay * (1.f - gather);
+        ctl[nO - 1 + m] = pa + ab * w1 + own * ctlF[ci] + extra * (g * loose) + NA[k0 + 1] * (lay * g);
+        if (bundlePull > 0.f) {
+            V3& point = ctl[nO - 1 + m];
+            V3 toward = pa - point;
+            const V3 dir = XA[k0 + 1] - XA[k0];
+            toward -= dir * (dot(toward, dir) / std::max(1.e-6f, dot(dir, dir)));
+            const V3 no = unitOr(sweepNormals[nO - 1 + m], NA[k0 + 1]);
+            toward -= no * std::min(0.f, dot(toward, no));
+            const float close = smooth01((R.L * gK[m] - 3.f) / 12.f);
+            const float local = 1.f - smooth01((dot(toward, toward) - 1.96f) / 7.f);
+            point += toward * (bundlePull * close * local);
+        }
         if (lean) {
-            const float cl = std::min(wetK * ctlU[ci], 1.0f);
+            const float u = R.uJ + (1.f - R.uJ) * gK[m];
+            const float cl = std::min(wetK * R.lock.closure(u, ctlU[ci], grip), 1.f);
             const float c = clJ < 0.999f ? clamp01(1.0f - (1.0f - cl) / (1.0f - clJ)) : 1.0f;
             const uint32_t j0 = ctlKw[ci * 2], j1 = ctlKw[ci * 2 + 1];
             const V3 qa = XC[j0] + (XC[j0 + 1] - XC[j0]) * ctlTw[ci * 2];
@@ -3598,7 +3876,27 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store, V3* curl) const {
             V3 to = qa + cd2 * v1 + ownW * ctlF[ci] - ctl[nO - 1 + m];
             const float to2 = dot(to, to);
             if (to2 > kWetLeanMax * kWetLeanMax) to *= kWetLeanMax / std::sqrt(to2);
-            ctl[nO - 1 + m] += to * c;
+            const float coil = closeRing * smooth01((R.L * gK[m] - 1.f) / 8.f);
+            ctl[nO - 1 + m] += to * (c + (1.f - c) * coil);
+        }
+        if (collect > 0.f) {
+            const float t = gK[m];
+            const float close = smooth01((R.L * t - 2.f - 3.f * cap) / (13.f + 4.f * R.wetHem));
+            const V3 point = evWayIn.point(ctl[nO - 1 + m]) - V3{0.f, 1.4f, 0.f};
+            const float pull = -dot(point, R.wetSide);
+            const float nearLock = 1.f - smooth01((std::abs(pull - across) - 3.6f) / 6.f);
+            const float bend = smooth01((t - .20f - .13f * R.wetHem) / .44f);
+            const float tipBend = smooth01((t - .64f + .08f * R.wetSkew) / .35f);
+            const float wave = R.wetSkew * (2.44f * bend - .68f - 1.59f * tipBend) +
+                               (.5f - R.wetHem) * (5.2f * t * (1.f - t) - 1.28f * tipBend);
+            const float target = std::lerp(across, std::clamp(pull, -3.6f, 3.6f), (.80f + .065f * tipBend + .10f * wetGroup) * nearLock);
+            const float dist = std::clamp(target + wave * evCurl * curlLoad.wave, -3.8f, 3.8f);
+            V3 shift = wetAxis * (dist * collect * close);
+            const V3 tangent = XA[k0 + 1] - XA[k0];
+            shift -= tangent * (dot(shift, tangent) / std::max(dot(tangent, tangent), 1e-6f));
+            const V3 no = NA[k0 + 1];
+            shift -= no * std::min(0.f, dot(shift, no));
+            ctl[nO - 1 + m] += shift;
         }
         near[nO - 1 + m] = uint8_t(CA[k0] | CA[k0 + 1] | CB[k1] | CB[k1 + 1]);
         if (lean) {
@@ -3622,6 +3920,14 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store, V3* curl) const {
                 c += (A[nO - 1] + tP * u - c) * w;
             }
     }
+
+    if ((rOK[r] & 16) && parentShare > 0.f && !helm) {
+        for (uint32_t m = 1; m < N; ++m) {
+            const uint32_t j = nO - 1 + m;
+            ctl[j] += (inherited[cb + m - 1] - ctl[j]) * parentShare;
+            near[j] = 1;
+        }
+    }
     const uint8_t* tc = &tabC[size_t(r) * Q * 4];
     const float* tw = &tabW[size_t(r) * Q * 4];
     bool fin = true;
@@ -3630,10 +3936,58 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store, V3* curl) const {
         fin = fin && std::fabs(v.x) < 1e30f && std::fabs(v.y) < 1e30f && std::fabs(v.z) < 1e30f;
         out[i] = v;
     }
+    if (sweepOn && fin) {
+        const V3 side = unitOr(lin(evHead, R.sweep.side), V3{});
+        const float waves = 1.f + R.dryMix * (dryStyle.waves - 1.f);
+        const float lockWaves = std::min(1.5f, separation * waves);
+        V3 previous = out[nO - 1];
+        const SweepPoint* offsets = &tabSweep[size_t(r) * Q];
+        const uint8_t* indices = &tabC[(size_t(r) * Q + nO) * 4];
+        const float* weights = &tabW[(size_t(r) * Q + nO) * 4];
+        for (uint32_t i = nO; i < Q; ++i, indices += 4, weights += 4) {
+            const V3 tangent = out[i + (i + 1 < Q ? 1 : 0)] - previous;
+            previous = out[i];
+            const V3 no = unitOr(sweepNormals[indices[0]] * weights[0] + sweepNormals[indices[1]] * weights[1] +
+                                 sweepNormals[indices[2]] * weights[2] + sweepNormals[indices[3]] * weights[3], NA[0]);
+            const SweepPoint& sample = offsets[i];
+            V3 bend = side * (waves * sample.across + R.dryWisp * sample.cross) +
+                      no * (waves * sample.lift + R.dryWisp * sample.rise);
+            if (separation > 0.f) {
+                const V3 around = cross(previous - evDryOrigin, evDryAxis);
+                const V3 lateral = around * (1.f / std::sqrt(4.f + dot(around, around)));
+                const V3 radial = cross(evDryAxis, lateral);
+                bend *= 1.f - separation * (.48f - .37f * looseShare);
+                bend += (lateral * sample.lockBend + radial * sample.lockOut) * lockWaves;
+            }
+            bend -= tangent * (dot(bend, tangent) / std::max(1.e-6f, dot(tangent, tangent)));
+            bend -= no * std::min(0.f, dot(bend, no));
+            out[i] += bend * sweepGain;
+        }
+
+        const float lockCut = collect * shapeShare * (.017f + .127f * R.wetHem);
+        const float lockSpanInv = 1.f / float(std::max(1u, Q - nO));
+        const float ends = 1.f + R.dryMix * (dryStyle.ends - 1.f);
+
+        const float spacing = .26f * R.dryMix * smooth01(4.f * (std::max(dryStyle.ends, dryStyle.flyaways) - 1.f));
+        float next = float(Q);
+        for (uint32_t i = Q - 1; i > nO; --i) {
+            const float rows = float(i - nO);
+            const float tier = offsets[i].trim + (offsets[i].lockTrim - offsets[i].trim) * (.85f * dryLayer);
+            const float trim = ends * std::max(0.f, tier + offsets[i].stagger * R.dryWisp) * shapeShare * (1.f - .62f * collect) +
+                               rows * lockCut * smooth01(rows * lockSpanInv * 1.22f);
+            const float row = std::max(float(nO), std::min(float(i) - trim, next - spacing));
+            next = row;
+            const uint32_t j = std::min(i - 1, uint32_t(row));
+            out[i] = out[j] + (out[j + 1] - out[j]) * (row - float(j));
+        }
+    }
 
     const bool curlOn = R.wetOk && (wetAmt > 1e-3f || evCurlIn > 1e-3f);
     if (curlOn && fin && (evCurl > 1e-3f || evMess > 1e-3f || evCurlIn > 1e-3f)) {
-        const float kc = hs::wet::CurlAmount(evCurl, wetAmt, evCurlIn), km = evMess * wetAmt;
+        const float legacy = spiral ? 0.f : evCurlIn;
+        const float kc = hs::wet::CurlAmount(evCurl, wetAmt, legacy) * curlLoad.wave;
+        const float km = evMess * wetAmt * (1.f - .46f * grip) * (1.f - .60f * wetGroup);
+        const float waterCurl = freeWet * std::max(0.f, kc - hs::wet::CurlAmount(0.f, 0.f, legacy));
         const V3 a = lin(evHead, R.cA), b = lin(evHead, R.cB), mv = lin(evHead, R.mess) * km;
 
         V3 tq[kMaxQ];
@@ -3662,7 +4016,8 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store, V3* curl) const {
         const float* tww = &tabW[size_t(r) * Q * 4];
         const float* t3 = &tabWet[(size_t(r) * Q + nO) * 4];
 
-        const float kJ = std::min(kc * R.patch * R.uJ, R.cRJ);
+        const float joinCurl = kc + waterCurl * (R.lock.wave(R.uJ) - 1.f);
+        const float kJ = std::min(joinCurl * R.patch * R.uJ, R.cRJ);
         const float jx = kJ * std::cos(R.cPh), jy = kJ * std::sin(R.cPh);
 
         V3 e1 = unitOr(a, V3{1.0f, 0.0f, 0.0f});
@@ -3677,7 +4032,15 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store, V3* curl) const {
             const V3 e2 = cross(T, e1);
             tPrev = T;
             const float ar = std::sqrt(t3[0] * t3[0] + t3[1] * t3[1]);
-            const float kr = ar > 1e-6f ? std::min(kc, t3[3] / ar) : kc;
+            float amplitude = kc;
+            if (waterCurl > 0.f && R.L > 1e-4f) {
+                const float t = clamp01((arcQ[size_t(r) * Q + i] - R.lenOver) / R.L);
+
+                const float u = R.uJ + (1.f - R.uJ) * t * t;
+                const float coherent = 1.f - (.84f - .21f * smooth01((t - .74f) / .26f)) * collect * smooth01(t / .52f);
+                amplitude += waterCurl * (R.lock.wave(u) * coherent - 1.f);
+            }
+            const float kr = ar > 1e-6f ? std::min(amplitude, t3[3] / ar) : amplitude;
             V3 off = e1 * (t3[0] * kr - jx) + e2 * (t3[1] * kr - jy);
             if (curl) curl[i] = e1 * (t3[0] * kr) + e2 * (t3[1] * kr);
             const uint8_t* tci = tcw + size_t(i) * 4;
@@ -3687,6 +4050,39 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store, V3* curl) const {
                 return nCtl[m];
             };
             const V3 no = unitOr(nAt(tci[0]) * twi[0] + nAt(tci[1]) * twi[1] + nAt(tci[2]) * twi[2] + nAt(tci[3]) * twi[3], V3{});
+            if (ring > 0.f) {
+                const size_t row = size_t(r) * Q + i;
+                const auto& step = tabRing[row];
+                V3 radial = step.dry;
+                float gain = curlLoad.size * (1.f - parentShare);
+                if (curlLoad.load > 0.f) {
+                    const float v = std::max(0.f, arcQ[row] - R.lenOver);
+                    const float t = clamp01(v / std::max(R.L, .001f));
+
+                    const float advance = -curlLoad.unwind() * step.winding;
+                    const float sn = std::sin(advance), cs = std::cos(advance);
+                    radial.x = step.dry.x * cs - step.dry.y * sn;
+                    radial.y = step.dry.x * sn + step.dry.y * cs;
+                    radial.z *= 1.f - .68f * curlLoad.load;
+                    const float along = std::lerp(R.uJ, 1.f, t);
+                    const float fall = std::lerp(.22f * R.uJ, 1.f, t);
+                    gain = curlLoad.radius(std::lerp(along, fall, smooth01(v / 7.f))) * (1.f - parentShare);
+                }
+                float room = 1.f;
+                if (helm) {
+                    const float clear = helmF.sh->zBottom() - helmF.in.point(out[i]).z;
+                    room = smooth01((clear - kHelmUnder) / 3.f);
+                }
+                radial *= gain * room * (1.f - .72f * wetGroup);
+                V3 coil = e1 * radial.x + e2 * radial.y;
+                if (wetGroup > 0.f) {
+                    const V3 side = wetAxis - T * dot(wetAxis, T);
+                    coil += (side * step.wetBend + cross(T, side) * step.wetRoll) *
+                        (room * wetGroup * (1.f - parentShare));
+                }
+                off += coil + (no - T * dot(no, T)) * radial.z;
+                if (curl) curl[i] += coil;
+            }
             const float dn = dot(off, no), n2 = dot(no, no);
             if (n2 > 1e-6f) {
                 const float eps = 0.4f * kr * ar + 1e-3f;
@@ -3765,7 +4161,7 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store, V3* curl) const {
             }
         }
     }
-    if (fin && !helm) roundCorners(out, Q, rOK[r] & 8 ? &ancPrev[r] : nullptr);
+    if (fin && !helm) roundCorners(out, Q, rOK[r] & 8 ? &ancPrev[r] : nullptr, nO + 2, ring);
 
     if (fin && !helm && !evShRib && colN) {
         uint32_t mask = ch[R.c0].bodyMask | ch[R.c1].bodyMask;
@@ -4229,10 +4625,16 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store, V3* curl) const {
             }
         }
     }
-    if (bend > 0.0f) {
-        uint32_t from = nO - 1;
+    uint32_t lastHeld = nO - 1;
+    if (bend > 0.f || (hm && ring > 0.f)) {
         for (uint32_t i = Q; i-- > nO;)
-            if (hst[i] || hbx[i]) { from = i; break; }
+            if (hst[i] || hbx[i]) { lastHeld = i; break; }
+    }
+
+    const float contactRing = hm ? ring : ring * wetGroup;
+    const uint32_t freeCoil = contactRing > 0.f ? lastHeld + 3 : kMaxQ;
+    if (bend > 0.0f) {
+        const uint32_t from = lastHeld;
 
         auto strength = [&](float move) { return hm ? smooth01(move * 2.0f) : 1.0f; };
         auto smooth = [&](float weight) {
@@ -4245,7 +4647,7 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store, V3* curl) const {
                 const float d2 = dot(way, way);
                 if (d2 > room * room) out[i] = pre[i] + way * (room / std::sqrt(d2));
             }
-            if (from + 2 < Q) roundCorners(out + from, Q - from, from ? &out[from - 1] : nullptr);
+            if (from + 2 < Q) roundCorners(out + from, Q - from, from ? &out[from - 1] : nullptr, freeCoil - from, contactRing);
             if (weight < 1.0f)
                 for (uint32_t i = from + 1; i < Q; ++i) out[i] = raw[i] + (out[i] - raw[i]) * weight;
         };
@@ -4392,7 +4794,7 @@ bool Hang::Impl::evalRibbon(uint32_t r, V3* out, bool store, V3* curl) const {
         if (Q > nO + 1) {
             V3 soft[kMaxQ];
             std::copy_n(out, Q, soft);
-            roundCorners(soft, Q, nullptr);
+            roundCorners(soft, Q, nullptr, freeCoil, ring);
             for (uint32_t j = 1; j + 1 < Q; ++j) {
                 const V3 d = soft[j] - out[j];
                 if (dot(d,d) < 1.e-9f) continue;
@@ -4647,6 +5049,9 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
     d.parallel = p.parallel;
     const bool fresh = d.needDrape || !d.stepped;
 
+    const bool styleMoved = d.dryStyle.advance(p, dtIn, fresh || !d.pPrevSet) &&
+        !d.stats.tailBundle && !d.helm && !sim.helmetActive() && std::max(in.wetness, in.grease) < .42f;
+
     const float target = clamp01(std::isfinite(p.length) ? p.length : 0.0f);
     const float varTarget = clamp01(std::isfinite(p.variation) ? p.variation : 0.0f);
     if (fresh) {
@@ -4658,6 +5063,10 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
         d.variationNow += std::clamp(varTarget - d.variationNow, -mv, mv);
     }
     const float taperIn = clamp01(std::isfinite(p.taper) ? p.taper : 0.0f);
+    if (d.tabRing.empty() && !d.stats.tailBundle && std::isfinite(in.curl) && in.curl > .001f) {
+        d.tabRing.resize(size_t(K) * d.Q);
+        d.built = false;
+    }
     bool tablesMoved = false;
     if (!d.built || d.lengthNow != d.keyLen || p.endZ != d.keyEndZ || p.ragged != d.keyRagged || p.width != d.keyWidth ||
         p.spread != d.keySpread || d.variationNow != d.keyVar || taperIn != d.keyTaper) {
@@ -4691,6 +5100,18 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
     const bool capeTurn = capeNow != d.capeOn;
     const uint32_t shId = sh ? sh->id() : 0;
 
+    d.parentShare = 0.f;
+    constexpr float kTransferEnd = .16f;
+    if (sp.motionPreview && d.lengthNow < kTransferEnd && !d.split && !d.stats.tailBundle &&
+        !sim.helmetActive() && sim.stats().resting < .01f && !sim.hasHelmetShell() &&
+        L.points <= kMaxQ && (!std::isfinite(in.waterZ) || trans(pose.head).z > in.waterZ + 24.f) &&
+        std::isfinite(in.wetness) && std::isfinite(in.grease)) {
+        const float cut = .5f * kFadeIn;
+        d.parentShare = (1.f - smooth01((d.lengthNow - cut) / (kTransferEnd - cut))) *
+            clamp01(1.f - 10.f * std::max(in.wetness, in.grease));
+        if (d.parentShare > 0.f) d.inherited.resize(size_t(K) * (N - 1));
+    }
+
     {
         const std::vector<uint8_t>& ms = sim.shellSides();
         const size_t mainP = sim.layout().points;
@@ -4703,8 +5124,11 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
 
             const int jp = R.rev ? int(R.ja) + 1 : int(R.ja) - 1;
             const bool before = jp >= 0 && jp < int(sim.layout().points);
-            V3 pts[kMaxOver + 1];
-            sim.drawnCentresWorld(uint32_t(R.parent), before ? uint32_t(jp) : uint32_t(R.ja), R.jb, pts);
+            const bool inherit = d.parentShare > 0.f && R.lenBase > .1f && R.endPoint < mainP &&
+                (R.rev ? R.endPoint < R.jb : R.endPoint > R.jb);
+            V3 pts[kMaxQ];
+            sim.drawnCentresWorld(uint32_t(R.parent), before ? uint32_t(jp) : uint32_t(R.ja),
+                inherit ? R.endPoint : R.jb, pts);
             for (uint32_t i = 0; i < R.nO; ++i) {
                 A[i] = pts[i + (before ? 1 : 0)];
                 R.crown[i] = sim.crownWidth(size_t(R.parent), R.rev ? R.ja - i : R.ja + i);
@@ -4725,6 +5149,41 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
             if ((f & 2) && before && finite(pts[0]) && sim.pointDrawn(uint32_t(R.parent), uint32_t(jp))) {
                 d.ancPrev[r] = pts[0];
                 f |= 8;
+            }
+            if (inherit && (f & 2)) {
+                const V3* path = pts + (before ? 1 : 0) + R.nO - 1;
+                const uint32_t last = R.rev ? R.jb - R.endPoint : R.endPoint - R.jb;
+                float arc[kMaxQ];
+                arc[0] = 0.f;
+                bool valid = true;
+                for (uint32_t j = 1; j <= last; ++j) {
+                    const auto point = R.rev ? R.jb - j : R.jb + j;
+                    if (!finite(path[j]) || !sim.pointDrawn(uint32_t(R.parent), point)) {
+                        valid = false;
+                        break;
+                    }
+                    arc[j] = arc[j-1] + len(path[j] - path[j-1]);
+                }
+                if (valid && arc[last] > .1f && std::isfinite(arc[last])) {
+                    const V3 down{0,0,-1};
+                    const V3 tail = unitOr(path[last] - path[last-1], down);
+                    uint32_t j = 1;
+                    for (uint32_t m = 1; m < N; ++m) {
+                        const float s = R.L * d.gK[m];
+                        auto& target = d.inherited[size_t(r) * (N - 1) + m - 1];
+                        if (s > R.lenBase) {
+                            const float extra = s - R.lenBase;
+                            const float bend = .5f * smooth01(extra / 3.f);
+                            target = path[last] + unitOr(tail + (down - tail) * bend, down) * extra;
+                        } else {
+                            const float at = s * (arc[last] / R.lenBase);
+                            while (j < last && arc[j] < at) ++j;
+                            const float mix = clamp01((at - arc[j-1]) / std::max(arc[j] - arc[j-1], 1.e-5f));
+                            target = path[j-1] + (path[j] - path[j-1]) * mix;
+                        }
+                    }
+                    f |= 16;
+                }
             }
             d.rOK[r] = f;
             d.rSide[r] = mainSides ? mainSides[size_t(R.parent) * mainP + R.jb] : uint8_t(0);
@@ -4758,7 +5217,7 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
         rootsSame = rootsSame && nr.x == C.root.x && nr.y == C.root.y && nr.z == C.root.z;
     }
 
-    if (!fresh && sp.holdRepeatedPoses && rootsSame && !tablesMoved && dtIn > 0.0f && d.staleRun < 2 &&
+    if (!fresh && sp.holdRepeatedPoses && rootsSame && !tablesMoved && !styleMoved && dtIn > 0.0f && d.staleRun < 2 &&
         std::memcmp(&pose.head, &d.headPrev, sizeof(M34)) == 0) {
         d.pendDt += dtIn;
         ++d.staleRun;
@@ -4904,7 +5363,18 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
         travelWind.x *= runFactor;
         travelWind.y *= runFactor;
     }
-    const V3 ambient = finite(in.wind) ? in.wind : V3{};
+    V3 ambient = finite(in.wind) ? in.wind : V3{};
+
+    if (sp.motionPreview && !d.helm && !sim.helmetActive() && !d.stats.tailBundle && !d.split &&
+        sim.stats().resting < .01f && std::isfinite(in.wetness) &&
+        (!std::isfinite(in.waterZ) || trans(pose.head).z > in.waterZ + 24.f)) {
+        const float dry = clamp01(1.f - 10.f * in.wetness);
+        const float ordinary = 1.f - smooth01((p.wind - 1.f) / 3.f);
+        const float horizontal = std::sqrt(ambient.x * ambient.x + ambient.y * ambient.y);
+        const float exposure = 1.f - dry * clamp01(p.weight) * ordinary * (165.f / (165.f + horizontal));
+        ambient.x *= exposure;
+        ambient.y *= exposure;
+    }
     V3 air = p.wind > 0.0f ? ambient - travelWind * moveAir : V3{};
     float wl = len(air);
     if (wl > sp.maxAirSpeed && wl > 1e-4f) { air *= sp.maxAirSpeed / wl; wl = sp.maxAirSpeed; }
@@ -5262,7 +5732,7 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
     q.shLeft = shLeft;
     q.helm = d.helm ? &d.helmF : nullptr;
     q.guard = p.faceGuard && invertAffine(pose.head, q.gIn);
-    q.guardAirX = q.guard && !q.helm && finite(in.wind) ? lin(q.gIn, in.wind).x * clamp01(p.wind) : 0.0f;
+    q.guardAirX = q.guard && !q.helm ? lin(q.gIn, ambient).x * clamp01(p.wind) : 0.0f;
     q.gOut = pose.head;
     d.lift.active = false;
     if (capeNow && running && !q.helm)
@@ -5272,6 +5742,8 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
     q.easeStep = easing && !d.gearOnly ? kEaseSpeed * h : 0.0f;
 
     const bool bundle = d.stats.tailBundle && !q.helm;
+    const bool wetMotion = sp.motionPreview && !q.helm && !in.inScene && !in.tailBundle && !bundle;
+    if (wetMotion) q.wetBond = clamp01(sp.wetClump);
     q.lag = clamp01(p.inertia) * hitchK * (bundle ? 0.55f : 1.0f);
     q.share = 1.0f - q.lag;
 
@@ -5320,6 +5792,8 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
     }
     auto setH = [&](float hh, float dampMul) {
         q.h = hh;
+        if (wetMotion)
+            q.wetBrake = 1.f - std::exp(-8.f * q.wetCalmer * hh);
         q.dampDry = std::exp(-(std::max(p.damping, 0.0f) + (bundle ? 3.5f : 0.0f)) * dampMul * hh);
         q.dampRise = bundle ? std::exp(-std::max(p.damping, 0.0f) * dampMul * hh) : q.dampDry;
         q.waterDamp = std::exp(-std::max(sp.waterDrag, 0.0f) * hh);
@@ -5704,14 +6178,36 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
     const float thr = fade * (1.0f + layers::kRankBand);
     const float fadeIn = smooth01(d.lengthNow / kFadeIn);
     const float thinK = clamp01(sp.wetThin);
+    const float styling = clamp01(std::isfinite(in.curl) ? in.curl : 0.f);
+    const bool looseLength = !d.helm && !sim.helmetActive() && !d.stats.tailBundle;
+    const float layersDry = looseLength ?
+        smooth01((d.lengthNow - .08f) / .24f) * (1.f - smooth01(styling / .91f)) : 0.f;
+    const float loosen = clamp01(sp.flyaway * 10.f) * (.50f + .58f * clamp01(sp.messiness));
+    const float separate = .58f + .42f * smooth01(float(G) / 36.f);
+
+    const float dryFollowers = looseLength ? 1.f - smooth01(std::max(wetGlobal, greaseIn) / .42f) : 0.f;
+    d.evFlyaways = 1.f + dryFollowers * (d.dryStyle.flyaways - 1.f);
+    d.evWaves = 1.f + dryFollowers * layersDry * (d.dryStyle.waves - 1.f);
     float ownMax2 = 0.0f;
     V3 aLo = d.ch[0].root, aHi = aLo;
     for (uint32_t r = 0; r < K; ++r) {
-        const Impl::Rib& R = d.rib[r];
+        Impl::Rib& R = d.rib[r];
         float wf = 0.0f;
         if (R.parent >= 0 && (d.rOK[r] & 2) && R.Ltot >= kMinLength) wf = layers::widthFactor(R.rank, thr) * fadeIn;
         d.rWf[r] = wf;
         if (R.parent < 0) continue;
+        R.dryWisp = R.dryLayer = R.dryMix = 0.f;
+        if (!R.rev && dot(R.sweep.side, R.sweep.side) > .5f) {
+            const auto& carrier = d.ch[R.c0];
+            const float damp = std::max({wetGlobal, greaseIn, carrier.wetMean, carrier.clump});
+            R.dryMix = 1.f - smooth01(damp / .42f);
+            const float dry = layersDry * R.dryMix;
+            R.dryLayer = dry * separate;
+            if (dry > 0.f && loosen > 0.f && R.wetOk) {
+                const float edge = sim.looseness(uint32_t(R.parent), sp);
+                R.dryWisp = loosen * dry * clamp01(.91f * R.outerWisp + .76f * edge) * d.dryStyle.flyaways;
+            }
+        }
         d.rThin[r] = 1.0f - thinK * hs::wet::LookWet(std::max(wetGlobal, d.ch[R.c0].wetMean), greaseIn) * R.patch;
         if (d.rOK[r] & 1) {
             const V3* A = &d.anc[size_t(r) * kMaxOver];
@@ -5724,6 +6220,8 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
 
     d.evBed = bedOf(in.planes);
     d.evHead = pose.head;
+    d.evDryOrigin = q.axisP;
+    d.evDryAxis = q.axisD;
     d.evGuard = q.guard;
     d.evGuardAirX = q.guardAirX;
     d.evHeadIn = q.gIn;
@@ -5735,7 +6233,15 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
     else if (running)
         d.fanRelease = std::lerp(q.looseAir, d.fanRelease, std::exp(-dtc * 10.0f));
     d.evWave = std::max(p.strandWave, 0.0f);
+    const float relax = clamp01(d.evAir / 85.f) * (1.f - clamp01(sp.keepWaves));
+    d.evShape = (d.helm || sim.helmetActive() || d.stats.tailBundle) ? 0.f :
+        smooth01((d.lengthNow - .025f) / .135f);
+    d.evSweep = (1.f - .46f * relax) * (1.f - smooth01(clamp01(std::isfinite(in.curl) ? in.curl : 0.f)));
     d.evCollapse = clamp01(sp.wetCollapse);
+    d.evWetGrip = clamp01(sp.wetClump);
+    d.evWetThin = d.stats.tailBundle ? 0.f : d.helm ? thinK * smooth01(styling / .82f) : thinK;
+    const float lockJoin = clamp01(sp.wetLockClump);
+    d.evWetLock = std::min(.975f, 1.24f * std::sqrt(d.evWetGrip) * lockJoin / (lockJoin + .065f));
     d.evCurl = std::clamp(sp.wetCurl, 0.0f, 3.0f);
     d.evMess = std::clamp(sp.wetMess, 0.0f, 3.0f);
     d.evCurlIn = clamp01(std::isfinite(in.curl) ? in.curl : 0.0f);
@@ -5752,7 +6258,7 @@ void Hang::stepAt(const StrandSim& sim, const std::vector<M34>& mats, float dt, 
     d.evBody = dTorso;
     {
         const float s = smooth01((d.stillT - kStillFrom) / (kStillLong - kStillFrom));
-        d.evHold = s > 0.01f ? kStillMove * std::min(dtAll, 0.02f) / (s * s) + 1.5f * stir : 0.0f;
+        d.evHold = !styleMoved && s > 0.01f ? kStillMove * std::min(dtAll, 0.02f) / (s * s) + 1.5f * stir : 0.0f;
     }
     d.evShSlack = d.gearOnly ? 0.0f : shLeft * (d.shHoldMax + 1.0f);
     d.evGearSlack = shLeft * (d.shHoldMax + 1.0f);
@@ -6075,7 +6581,8 @@ void Hang::write(const HangPose& poseNow, const layers::ShapeOut& out, const Rib
     const uint8_t* const forkRow = forks && forks->row.size() == K ? forks->row.data() : nullptr;
     const float* const forkWidth = forks ? forks->factors(K, Q) : nullptr;
     M34 inv;
-    if (!d.stepped || !finiteM(pose.shapeBone) || !finiteM(pose.head) || !invertAffine(pose.shapeBone, inv)) {
+
+    if (!d.stepped || d.needDrape || !finiteM(pose.shapeBone) || !finiteM(pose.head) || !invertAffine(pose.shapeBone, inv)) {
         for (size_t v = 0; v < size_t(K) * Q * 2; ++v) out.dyn4[v * 4] = out.dyn4[v * 4 + 1] = out.dyn4[v * 4 + 2] = 0.0f;
         if (hand) {
             for (V3* rows : {hand->own, hand->side, hand->centre, hand->line, hand->curl})
@@ -6149,7 +6656,16 @@ void Hang::write(const HangPose& poseNow, const layers::ShapeOut& out, const Rib
         if (wf > 0.0f) {
             const V3 sd = unitOr(lin(inv, lin(pose.head, R.side0)), V3{1.0f, 0.0f, 0.0f});
             const float ws = d.rThin[r] * widthScale * invScale;
+            const float water = R.wetOk && !R.rev ? d.ch[R.c0].clump : 0.f;
+            const float thin = d.evWetThin * water * water;
             const float* hw = &d.halfW[size_t(r) * Q];
+            const float dryShare = d.evShape * (1.f - .68f * smooth01(hs::wet::LookWet(d.ch[R.c0].clump, d.evGrease)));
+
+            const float ends = 1.f + R.dryMix * (d.dryStyle.ends - 1.f);
+            const float endShare = dryShare * (ends > 1.f ? 1.f + .25f * (ends - 1.f) : ends);
+            const float lockShare = R.dryLayer * d.dryStyle.separation;
+            const auto* taper = dryShare > .001f && !d.tabSweep.empty() && dot(R.sweep.side, R.sweep.side) > .5f
+                ? &d.tabSweep[size_t(r) * Q] : nullptr;
 
             V3 tPrev{0.0f, 0.0f, 0.0f};
             V3 prev = sd;
@@ -6176,6 +6692,22 @@ void Hang::write(const HangPose& poseNow, const layers::ShapeOut& out, const Rib
                     prev = hd;
                 }
                 H[i] = hd * (hw[i] * ws);
+                if (taper && i >= R.nO)
+                    H[i] *= (1.f - endShare * taper[i].taper) * (1.f - std::min(.90f, R.dryWisp * taper[i].narrow)) *
+                            (1.f - lockShare * taper[i].lockThin);
+                if (thin > 0.f && R.L > 1e-4f) {
+                    const float t = clamp01((d.arcQ[size_t(r) * Q + i] - R.lenOver) / R.L);
+                    const float u = i < R.nO ? R.uJ * float(R.ja + i) / float(std::max(1u, uint32_t(R.jb))) :
+                                    R.uJ + (1.f - R.uJ) * t;
+                    const float cover = std::max(R.wetCrown, wet::Lock::cap(u)) *
+                                        (1.f - smooth01(t * R.L / 9.f));
+                    const float restore = (.88f * water * cover) * (1.f / std::max(.15f, d.rThin[r]) - 1.f);
+                    H[i] *= (1.f + restore) * R.lock.width(u, thin * (1.f - cover));
+                    if (R.wide > 1.f && i >= R.nO) {
+                        const float wide = smooth01(float(i + 1 - R.nO) / 3.f) * smooth01((1.f - t) / .12f);
+                        H[i] *= 1.f - (1.f - 1.f / R.wide) * wide * std::min(1.f, 2.f * thin);
+                    }
+                }
             }
             if (forkWidth)
                 for (uint32_t i = 0; i < Q; ++i) H[i] *= forkWidth[size_t(r) * Q + i];
@@ -6301,6 +6833,8 @@ uint32_t Hang::strands() const { return d_->K; }
 uint32_t Hang::points() const { return d_->Q; }
 uint32_t Hang::uvVersion() const { return d_->uvVer; }
 float Hang::lengthNow() const { return d_->lengthNow; }
+float Hang::flyawayScale() const { return d_->evFlyaways; }
+float Hang::waveScale() const { return d_->evWaves; }
 bool Hang::anythingShown() const { return d_->stats.shown > 0; }
 bool Hang::bounds(V3& lo, V3& hi) const {
     if (!d_->ok || !d_->stepped || !d_->hasBounds) return false;

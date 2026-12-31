@@ -11,6 +11,7 @@
 #include <memory>
 #include <utility>
 #include <vector>
+#include "wet_rules.h"
 
 namespace hs {
 class HeadSDF;
@@ -103,6 +104,7 @@ struct Params {
     float fillFreedomScale = 0.5f;
     float stiffness = 180.0f;
     float damping = 9.0f;
+    bool motionPreview = true;
     float inertia = 0.06f;
 
     float limitSoftness = 4.0f;
@@ -191,12 +193,15 @@ struct Params {
     bool parallel = true;
 
     uint32_t strandStride = 1;
+    uint32_t guideBudget = 0;
+    uint32_t maxPhysicsHz = 0;
 
     bool headSDF = true;
 
     bool earRule = true;
 
     float earOverHide = 1.5f;
+    float turnSwing = 1.f;
 };
 
 struct Layout {
@@ -287,14 +292,17 @@ struct FrameInput {
     const HangPose* tiePose = nullptr;
     std::shared_ptr<const PartnerHair> partnerHair;
     bool inScene = false;
+    bool lateBones = false;
 };
 
+struct TangentCadence;
 struct TangentOut {
     uint8_t* bytes = nullptr;
     size_t stride = 8;
     uint8_t* dirty = nullptr;
 
     bool ownSide = false;
+    TangentCadence* cadence = nullptr;
 };
 
 struct ViewInput {
@@ -369,6 +377,7 @@ void dirtyRuns(const uint8_t* dirty, uint32_t n, uint32_t maxRuns, std::vector<s
 
 struct Stats {
     float resting = 0.0f;
+    float keepSolvedPose = 0.0f;
     float maxTipOffset = 0;
     float airSpeed = 0;
     float underwater = 0;
@@ -376,6 +385,7 @@ struct Stats {
     uint32_t wisps = 0;
     uint32_t locks = 0;
     uint32_t guides = 0;
+    uint32_t motionPairs = 0;
     uint32_t pinned = 0;
     float guidePeak = 0;
     uint32_t repeatedPoses = 0;
@@ -460,7 +470,8 @@ public:
 
     const StepPlan& stepPlan() const { return plan_; }
     const std::vector<Capsule>* stepColliders() const { return stepCols_; }
-    void reset() { needReset_ = true; }
+    void reset() { needReset_ = true; rateValid_ = false; }
+    bool rateBlend() const { return rateValid_; }
 
     void addImpulse(const V3& velocity) { pendingKick_ += velocity; }
 
@@ -488,16 +499,25 @@ public:
     bool setCards(const std::vector<uint16_t>& strandCard, uint32_t cards, std::string& err);
 
     void setBoneMobility(const std::vector<float>& mobility, const std::vector<float>& bend);
+    static constexpr uint8_t kCoveredCrown = 1u;
+    static constexpr uint8_t kHoodBrow = 2u;
 
     void setHelmetFit(const std::vector<V3>& deltaSkin, const std::vector<float>& tuck,
                       const std::vector<uint8_t>& hide, const V3& originSkin,
-                      const std::vector<uint32_t>& braidTufts = {});
+                      const std::vector<uint32_t>& braidTufts = {}, std::vector<uint8_t> coveredCrown = {});
 
     void setKeptHelmetFit(const std::vector<V3>& deltaSkin, const std::vector<float>& tuck,
                           const std::vector<uint8_t>& hide);
     void clearHelmetFit();
     bool helmetActive() const { return helmetActive_; }
     bool hasHelmetFit() const { return helmetWanted_; }
+
+    uint32_t helmetRevision() const { return helmetRevision_; }
+    float helmetSpread(uint32_t strand, uint32_t point) const {
+        if (!helmetWanted_) return 1.0f;
+        const size_t i = size_t(strand) * layout_.points + point;
+        return point < layout_.points && i < helmetSpread_.size() ? float(helmetSpread_[i]) * (1.0f / 255.0f) : 0.0f;
+    }
 
     void setHeadSDF(std::shared_ptr<const HeadSDF> sdf, const M34& sdfToHeadSkin);
     void clearHeadSDF();
@@ -562,16 +582,38 @@ public:
 
     StretchStats drawnStretch(const float* dyn4, const std::vector<M34>& mats, uint32_t first = 0, uint32_t stride = 1) const;
     const std::vector<V3>& restCenters() const { return restC_; }
+    const std::vector<M34>& solvedMatrices() const { return lastMats_; }
     const std::vector<V3>& restVerts() const { return rest_; }
     float strandMobility(uint32_t s) const { return s < mob_.size() ? mob_[s] : 1.0f; }
 
     float strandPatch(uint32_t s) const { return s < patch_.size() ? patch_[s] : 1.0f; }
+    wet::Lock wetLock(size_t s) const {
+        if (s >= curlWisp_.size() || curlWisp_[s] < 0) return {};
+        const size_t w = size_t(curlWisp_[s]);
+        if (w >= curlPh_.size() || w >= messW_.size()) return {};
+        const float edge = s < edgeRank_.size() ? edgeRank_[s] : 0.f;
+        return {curlPh_[w] * (1.f / 6.2831853f), .5f + .5f * messW_[w].z,
+                wet::Lock::ease((edge - .953f) * 24.f)};
+    }
 
+    struct Ringlet {
+        float phase = 0.f, spin = 1.f, turns = 0.f, radius = 0.f, pitch = 1.f;
+        float angle(float u) const { return phase + spin * 6.2831853f * turns * u; }
+        float envelope(float u) const {
+            return wet::Lock::ease((u - .095f) / .47f) * (.72f + .28f * u);
+        }
+    };
     struct WetJoin {
         V3 toWisp{}, curlA{}, curlB{}, mess{};
         float rootDist = 0.0f, curlLen = 7.0f, curlPh = 0.0f, curlRMax = 1e30f;
+        Ringlet ring{};
         bool ok = false;
     };
+    V3 dryWispOffset(uint32_t s, uint32_t j) const {
+        if (s >= layout_.strands || j >= layout_.points) return {};
+        const size_t i = size_t(s) * layout_.points + j;
+        return i < dWisp_.size() ? dWisp_[i] : V3{};
+    }
     WetJoin wetJoin(uint32_t s, uint32_t j) const {
         WetJoin w;
         const size_t P = layout_.points, i = size_t(s) * P + j;
@@ -587,6 +629,7 @@ public:
         w.rootDist = rootDist_[i];
         w.curlLen = curlLen_[k];
         w.curlPh = curlPh_[k];
+        if (k < ringlets_.size()) w.ring = ringlets_[k];
         if (k < curlRMax_.size()) w.curlRMax = curlRMax_[k];
         w.ok = true;
         return w;
@@ -603,11 +646,7 @@ public:
         const size_t P = layout_.points, i = size_t(s) * P + j;
         const float freeK = helmetActive_ ? (1.0f - helmetTuck_[i]) : 1.0f;
         if (!drawsWaves() || (s < submerged_.size() && submerged_[s]) || !(freeK > 0.01f) || s >= curlWisp_.size() || curlWisp_[s] < 0) return {};
-        const size_t w = size_t(curlWisp_[s]);
-        const float u = float(j) / float(P - 1);
-        const float pt = s < patch_.size() ? patch_[s] : 1.0f;
-        const float ph = 6.2831853f * rootDist_[i] / curlLen_[w] + curlPh_[w];
-        return (curlA_[i] * std::cos(ph) + curlB_[i] * std::sin(ph)) * std::min(wetCurl_ * pt * u, curlRMax_[w]) * freeK;
+        return curlWave(s, i, float(j) / float(P - 1), wetLock(s), freeK) * freeK;
     }
     const std::vector<PointSkin>& pointSkin() const { return skin_; }
     float wetness() const { return wet_; }
@@ -684,12 +723,29 @@ private:
     size_t idx(uint32_t s, uint32_t j) const { return size_t(s) * layout_.points + j; }
     struct Ctx {
         float resting = 0.0f;
+        float ripple = 0.0f;
+        float contactKeep = .80f;
+        V3 weatherAxis{};
+        float weatherSpeed = 0;
+        float hanging = 0.0f;
+        float wetCalm = 0.f, wetBond = 0.f;
+        float travelShare = 0.0f;
+        float motion = 0.0f;
+        float swing = 0.0f;
+        float headScale = 1.0f;
         float historyScale = 1.0f;
         V3 air{};
         V3 gravAcc{};
         V3 floatAcc{};
         V3 kick{};
-        struct Col { Capsule cap; V3 mid; float reach2; V3 lo, hi; };
+        struct Col {
+            Capsule cap;
+            V3 mid;
+            float reach2;
+            V3 lo, hi;
+            V3 stepA{}, stepB{};
+            bool shoulder = false;
+        };
         const std::vector<Col>* cols = nullptr;
         const std::vector<Plane>* planes = nullptr;
         float waterZ = -1e30f;
@@ -715,6 +771,10 @@ private:
 
     void followFrame(size_t s, int n, bool reset, float ease, const Params& p, const Ctx& c);
     void buildLeads(uint32_t stride);
+    void budgetLeads(uint32_t budget);
+    struct PairGuide { uint32_t second = 0; float blend = 0; float scale = 1; };
+    std::vector<PairGuide> pairGuide_;
+    uint32_t lastBudget_ = 0;
     void stepGuides(int n, float h, bool reset, const Params& p, const Ctx& c);
     void gripGuides(const std::vector<V3>& Gnew, float dt);
     void computeMobility(const std::vector<float>& mobB, const std::vector<float>& bendB);
@@ -803,8 +863,16 @@ private:
     std::vector<float> mob_, bendS_;
     std::vector<float> mobB_, bendB_;
     std::vector<V3> tBone_;
+    std::vector<V3> boneBias_;
+    bool usedLateBones_ = false;
+    float turnSwing_ = 0.f;
 
     std::vector<uint32_t> guideStart_, guideMembers_;
+    struct MotionPair { uint32_t a, b; };
+    std::vector<MotionPair> motionPairs_;
+    bool motionPairsReady_ = false;
+    void pairNeighbors();
+    void shareSideVelocity(const Params& p, float dt);
 
     struct StrandGuide {
         int16_t root = -1, adjacent = -1;
@@ -845,6 +913,7 @@ private:
     std::vector<V3> curlA_, curlB_;
     std::vector<V3> messW_;
     std::vector<float> curlPh_, curlLen_;
+    std::vector<Ringlet> ringlets_;
     std::vector<float> curlRMax_;
     std::vector<int32_t> curlWisp_;
     uint32_t mobVersion_ = 0, rMobVersion_ = ~0u;
@@ -863,6 +932,24 @@ private:
     float wetCollapse_ = 0;
     float wetCurl_ = 0, wetMess_ = 0;
     float wetTwist_ = 0, wetLockC_ = 0;
+    float wetGrip_ = 0, waterCurl_ = 0;
+    float curlStyle_ = 0.f;
+    wet::CurlLoad curlLoad_{};
+    bool styled(size_t s) const {
+        return curlStyle_ > .001f && !(s < reversed_.size() && reversed_[s]) &&
+               !(tieCuts_ && s < tieCuts_->size() && (*tieCuts_)[s] < layout_.points);
+    }
+    float curlSpace(size_t i) const {
+        if (!helmetWanted_) return 1.f;
+        return i < helmetSpread_.size() ? float(helmetSpread_[i]) * (1.f / 255.f) : 0.f;
+    }
+    bool looseWet(size_t s) const {
+        return wet_ > 0.f && !(s < reversed_.size() && reversed_[s]) &&
+               !(tieCuts_ && s < tieCuts_->size() && (*tieCuts_)[s] < layout_.points);
+    }
+    V3 curlWave(size_t s, size_t i, float u, const wet::Lock& lock, float freeK) const;
+    V3 wetOffset(size_t s, size_t i, float u, const wet::Lock& lock, float wk, float freeK,
+                 bool collapse, bool wetLines) const;
     std::vector<V3> wetFull_;
     std::vector<V3> wetEff_;
     std::vector<float> rootR_;
@@ -896,6 +983,9 @@ private:
     float fixH_ = 0.0f;
     int fixStale_ = 0;
     bool fixHave_ = false;
+    std::vector<V3> rateHistory_, rateLo_, rateHi_;
+    V3 rateHead_{};
+    bool rateValid_ = false;
     float aheadK_ = 0.0f;
 
     static constexpr float kAheadCap = 0.25f;
@@ -912,6 +1002,10 @@ private:
     int staleRun_ = 0;
     bool helmetActive_ = false;
     bool helmetWanted_ = false;
+    uint32_t helmetRevision_ = 0;
+    std::vector<uint8_t> helmetSpread_;
+    std::vector<uint8_t> helmetCrown_;
+    void fitHelmetSpread(bool shellReady);
     V3 helmetOriginSkin_{};
     std::vector<V3> helmetDelta_;
     std::vector<float> helmetTuck_;

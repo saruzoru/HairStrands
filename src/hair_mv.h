@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Saruzoru
 
 #pragma once
+#include "gpu_fibers.h"
 
 #include <d3d11.h>
 
@@ -85,6 +86,7 @@ struct Frame {
 
 struct Item {
     Hair* hair = nullptr;
+    gpu::Overlay expanded{};
 };
 
 class Pass {

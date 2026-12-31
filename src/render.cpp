@@ -7,6 +7,8 @@
 #include <utility>
 
 #include "hair_mv.h"
+#include "gpu_game.h"
+#include "gpu_overlay_shaders.h"
 
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -57,6 +59,7 @@ struct State {
     std::vector<std::uint64_t> seenPasses;
 
     CoatMesh mesh;
+    std::uintptr_t coatKey = 0;
     bool meshBuilt = false, meshOk = false;
     ID3D11ShaderResourceView* diffuse = nullptr;
     std::vector<float> frameVerts, frameBones;
@@ -394,121 +397,7 @@ void CaptureViewScale() {
     }
 }
 
-const char* kCoatShader = R"(
-cbuffer CB : register(b0) {
-    row_major float4x4 VP;
-    float4 camPos;
-    float4 sunDir;
-    float4 sunCol;
-    float4 skyCol;
-    float4 prm;
-    float4 head;
-    float4 film;
-    float4 skyHue;
-    float4 tintNow;
-    float4 fade;
-};
-Buffer<float4> Verts : register(t0);
-Buffer<float2> UVs : register(t1);
-Buffer<uint4> SkinIdx : register(t2);
-Buffer<float4> SkinW : register(t3);
-Buffer<float4> Bones : register(t4);
-Buffer<float> Coat : register(t5);
-Texture2D Diffuse : register(t6);
-Texture2D<float4> Scene : register(t7);
-SamplerState Samp : register(s0);
-float3 SkinP(float3 p, uint pt) {
-    const uint4 bi = SkinIdx[pt];
-    const float4 w = SkinW[pt];
-    float3 r = 0;
-    [unroll] for (int k = 0; k < 4; ++k) {
-        const float4 q = float4(p, 1);
-        r += w[k] * float3(dot(Bones[bi[k] * 3], q), dot(Bones[bi[k] * 3 + 1], q), dot(Bones[bi[k] * 3 + 2], q));
-    }
-    return r;
-}
-struct VSOut { float4 pos : SV_Position; float3 wp : TEXCOORD0; float3 T : TEXCOORD1; float2 uv : TEXCOORD2; float coat : TEXCOORD3; nointerpolation float seed : TEXCOORD4; float3 Nr : TEXCOORD5; };
-VSOut VS(uint vid : SV_VertexID) {
-    const uint P = (uint)camPos.w;
-    const uint pt = vid >> 1, s = pt / P, j = pt % P;
-    float3 wp = SkinP(Verts[vid].xyz, pt);
-    const uint pn = (j + 1 < P) ? pt + 1 : pt - 1;
-    const float3 c0 = SkinP(0.5 * (Verts[pt * 2].xyz + Verts[pt * 2 + 1].xyz), pt);
-    const float3 c1 = SkinP(0.5 * (Verts[pn * 2].xyz + Verts[pn * 2 + 1].xyz), pn);
-    const float3 T = normalize(((j + 1 < P) ? c1 - c0 : c0 - c1) + float3(1e-6, 0, 0));
-    const float3 other = SkinP(Verts[vid ^ 1].xyz, pt);
-    const float3 Nr = normalize(cross(T, other - wp) + float3(0, 0, 1e-6));
-    const float3 V = normalize(camPos.xyz - wp);
-    wp += V * prm.w;
-    VSOut o;
-    o.pos = mul(float4(wp, 1), VP);
-    o.wp = wp; o.T = T; o.uv = UVs[vid]; o.coat = Coat[s]; o.Nr = Nr;
-    const float sid = prm.z > 0.5 ? Coat[(uint)prm.z + s] : float(s);
-    o.seed = frac(sin(sid * 12.9898) * 43758.5453);
-    return o;
-}
-float4 PS(VSOut i) : SV_Target {
-    if (i.coat <= 0.002) discard;
-    if (Diffuse.Sample(Samp, i.uv).a < prm.y) discard;
-    const float3 V = normalize(camPos.xyz - i.wp);
-    if (dot(i.wp - head.xyz, normalize(camPos.xyz - head.xyz)) < -head.w) discard;
-    const float3 T = normalize(i.T);
-    float3 Nh = i.wp - head.xyz;
-    Nh = normalize(Nh - T * dot(Nh, T) + float3(0, 0, 1e-5));
-    float3 Nr = normalize(i.Nr);
-    Nr = dot(Nr, V) < 0 ? -Nr : Nr;
-    const float3 N = normalize(lerp(Nh, Nr, 0.35));
-    const float3 L = sunDir.xyz;
-    const float3 H = normalize(L + V);
-    const float NoH = saturate(dot(N, H)), NoL = saturate(dot(N, L)), VoH = saturate(dot(V, H));
-    const float F = saturate((0.04 + 0.96 * pow(1 - VoH, 5)) / 0.04) * 0.25;
-    const float band = pow(NoH, prm.x) * NoL * sunDir.w;
-    const float glint = 0.35 + 0.65 * i.seed;
-    const float3 tint = sunCol.rgb / max(max(sunCol.r, sunCol.g), max(sunCol.b, 1e-3));
-    const float3 darken = (1.0 - skyCol.w * i.coat) * pow(max(skyCol.rgb, 0.05), 0.6 * i.coat);
-    const float3 lift = 1.0 + tint * (sunCol.w * i.coat * band * F * glint * 24.0);
-    return float4(darken * lift, 1);
-}
-float4 PSFilm(VSOut i) : SV_Target {
-    if (i.coat <= 0.002) discard;
-    const float4 tex = Diffuse.Sample(Samp, i.uv);
-    if (tex.a < prm.y) discard;
-    if (dot(i.wp - head.xyz, normalize(camPos.xyz - head.xyz)) < -head.w) discard;
-    const float4 sc = Scene.Load(int3(int2(i.pos.xy) - int2(film.xy), 0));
-    const float3 V = normalize(camPos.xyz - i.wp);
-    const float3 T = normalize(i.T);
-    float3 Nh = i.wp - head.xyz;
-    Nh = normalize(Nh - T * dot(Nh, T) + float3(0, 0, 1e-5));
-    const float3 lw = float3(0.2126, 0.7152, 0.0722);
-    const float lumS = max(dot(sc.rgb, lw), 0.0);
-    const float lumA = max(dot(pow(max(tex.rgb * tintNow.rgb, 1e-4), skyHue.w), lw), 0.003);
-    const float light = min(lumS / lumA, lumS * 60.0);
-    const float3 L = sunDir.xyz;
-    const float3 Hs = normalize(L + V);
-    const float th = dot(T, Hs);
-    const float sinS = sqrt(saturate(1.0 - th * th));
-    const float F0 = tintNow.w;
-    const float Fs = F0 + (1.0 - F0) * pow(1.0 - saturate(dot(V, Hs)), 5.0);
-    const float wrapL = saturate(dot(Nh, L) * 0.7 + 0.3);
-    const float sunSpec = (prm.x + 2.0) / 6.2831853 * pow(sinS, prm.x) * wrapL * Fs * sunDir.w;
-    const float3 Hk = normalize(float3(0, 0, 1) + V);
-    const float tk = dot(T, Hk);
-    const float sinK = sqrt(saturate(1.0 - tk * tk));
-    const float Fk = F0 + (1.0 - F0) * pow(1.0 - saturate(dot(V, Hk)), 5.0);
-    const float skyVis = saturate(Nh.z * 0.6 + 0.4);
-    const float skySpec = (prm.x * 0.25 + 2.0) / 6.2831853 * pow(sinK, prm.x * 0.25) * skyVis * Fk * film.w;
-    const float glint = 0.35 + 0.65 * i.seed;
-    const float3 sunTint = sunCol.rgb / max(max(sunCol.r, sunCol.g), max(sunCol.b, 1e-3));
-    float3 add = light * i.coat * film.z * glint * (sunTint * sunSpec + skyHue.rgb * skySpec);
-    add = min(add, light * 1.5);
-    float3 darken = (1.0 - skyCol.w * i.coat) * pow(max(skyCol.rgb, 0.05), 0.6 * i.coat);
-    if (fade.y > 0) {
-        const float u = lumS / (fade.x * fade.y);
-        darken = lerp(1.0, min(max(darken * fade.x, fade.z), 1.0), u * u / (1.0 + u * u)) / fade.x;
-    }
-    return float4(sc.rgb * darken + add, sc.a);
-}
-)";
+using gpu::kCoatShader;
 
 bool CreateCoat(State& g, ID3D11Device* dev) {
     g.coatTried = true;
@@ -617,6 +506,7 @@ bool EnsureCoatMesh(State& g, ID3D11Device* dev) {
 }
 
 struct CoatDraw {
+    std::uintptr_t key = 0;
     std::uint32_t strands = 0, points = 0;
     const std::vector<std::uint32_t>* boneIdx = nullptr;
     const std::vector<float>* weights = nullptr;
@@ -761,12 +651,15 @@ bool CopySceneUnderHair(State& g, ID3D11Device* dev, ID3D11DeviceContext* ctx, I
 
 bool DrawCoatMesh(State& g, ID3D11Device* dev, ID3D11DeviceContext* ctx, const DirectX::SimpleMath::Matrix& M, const RE::NiPoint3& pa,
                   ID3D11RenderTargetView* rtv, const CoatDraw& d, float& sunOut, float& outdoorsOut) {
+    gpu::Overlay e;
+    const bool expanded = gpu::GetOverlay(d.key, ctx, d.strands, d.points, std::uint32_t(d.bones->size() / 12), false, e);
     float cb[56]{};
     for (int r = 0; r < 4; ++r)
         for (int k = 0; k < 4; ++k) cb[r * 4 + k] = g.convention == 0 ? M.m[r][k] : M.m[k][r];
     RE::NiPoint3 cam{};
     if (auto* c = RE::Main::WorldRootCamera()) cam = c->world.translate;
-    cb[16] = cam.x - pa.x; cb[17] = cam.y - pa.y; cb[18] = cam.z - pa.z; cb[19] = float(d.points);
+    cb[16] = cam.x - pa.x; cb[17] = cam.y - pa.y; cb[18] = cam.z - pa.z; cb[19] = float(expanded ? e.points : d.points);
+    if (expanded) cb[55] = float(((e.carrier + 1) << 8) | e.group);
     RE::NiPoint3 sd{0.3f, 0.3f, 0.9f};
     RE::NiColor sc{1, 1, 1}, sky{0.5f, 0.6f, 0.8f};
     float outdoors = 0;
@@ -816,7 +709,7 @@ bool DrawCoatMesh(State& g, ID3D11Device* dev, ID3D11DeviceContext* ctx, const D
         if (!cs) {
             const float dry = d.hue[0] + d.hue[1] + d.hue[2], now = d.tint[0] + d.tint[1] + d.tint[2];
             cb[52] = std::clamp(dry > 0.01f ? now / dry : 1.0f, std::max(1.0f - g.coatCfg.darkenVanilla, 0.05f), 1.0f);
-            cb[53] = hs::wet::kDarkFade;
+            cb[53] = hs::wet::WetShadowThreshold(g.coatCfg.extraAmbient);
             cb[54] = 1.0f / 9.0f;
         }
     }
@@ -832,16 +725,19 @@ bool DrawCoatMesh(State& g, ID3D11Device* dev, ID3D11DeviceContext* ctx, const D
     ctx->OMSetBlendState(film ? nullptr : g.cblend, bf, 0xFFFFFFFFu);
     ctx->IASetInputLayout(nullptr);
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ctx->IASetIndexBuffer(d.index, DXGI_FORMAT_R32_UINT, 0);
+    ctx->IASetIndexBuffer(expanded ? e.indices.Get() : d.index, DXGI_FORMAT_R32_UINT, 0);
     ctx->VSSetShader(g.cvs, nullptr, 0);
     ctx->PSSetShader(film ? g.cpsFilm : g.cps, nullptr, 0);
     ctx->VSSetConstantBuffers(0, 1, &g.ccb);
     ctx->PSSetConstantBuffers(0, 1, &g.ccb);
-    ctx->VSSetShaderResources(0, 6, d.srv);
-    ctx->PSSetShaderResources(6, 1, &d.diffuse);
+    ID3D11ShaderResourceView* views[]{e.positions.Get(), nullptr, e.attributes.Get(), nullptr, d.srv[4], d.srv[5]};
+    ctx->VSSetShaderResources(0, 6, expanded ? views : d.srv);
+    auto* diffuse = expanded && e.diffuse ? e.diffuse.Get() : d.diffuse;
+    ctx->PSSetShaderResources(6, 1, &diffuse);
     if (film) ctx->PSSetShaderResources(7, 1, &g.sSceneCopy);
     ctx->PSSetSamplers(0, 1, &g.csamp);
-    ctx->DrawIndexed(d.indexCount, 0, 0);
+    if (expanded) e.Draw(ctx,6);
+    else ctx->DrawIndexed(d.indexCount, 0, 0);
     sunOut = sc.red + sc.green + sc.blue;
     outdoorsOut = outdoors;
     if (d.extPts) { g.coatCall = film ? 2 : 1; g.coatOx = ox; g.coatOy = oy; }
@@ -874,6 +770,7 @@ void DrawCoat(State& g, ID3D11Device* dev, ID3D11DeviceContext* ctx, const Direc
         return;
 
     CoatDraw d;
+    d.key = g.coatKey;
     d.strands = m.strands;
     d.points = m.points;
     d.boneIdx = &m.boneIdx;
@@ -1013,7 +910,13 @@ void Draw() {
         ID3D11Resource* r = nullptr;
         if (sceneRTV) sceneRTV->GetResource(&r);
         const int idx = FindTarget(rd, r);
-        const bool full = nvp && md.Width && vp.Width >= 0.3f * float(md.Width) && vp.Height >= 0.3f * float(md.Height);
+
+        const auto& mainDS = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
+        const auto* mainDepth = reinterpret_cast<ID3D11Resource*>(mainDS.texture);
+        const bool sceneDepth = g.entryValid && mainDepth && g.entryDepthTex == mainDepth;
+        const bool sceneColor = r && r == mainTex;
+        const bool scene = sceneDepth ? (!r || sceneColor || idx<0) : (sceneColor && (!mainDepth || !g.entryValid));
+        const bool full = scene && nvp && md.Width && vp.Width >= 0.3f * float(md.Width) && vp.Height >= 0.3f * float(md.Height);
 
         const bool useMain = full && !sceneRTV && rd.renderTargets[RE::RENDER_TARGETS::kMAIN].RTV;
 
@@ -1129,6 +1032,7 @@ struct MVHair {
     std::vector<float> curBones, prevBones;
     std::vector<float> relCur, relPrev;
     bool submitted = false, changed = false;
+    bool expanded = false;
     std::uint64_t lastPass = 0;
     std::uint32_t lastCounter = 0;
     std::uint64_t seenPass = 0;
@@ -1412,7 +1316,8 @@ void RunMotionPass(MVState& s) {
     const RE::NiPoint3 pa = sd.posAdjust.getEye(0), ppa = sd.previousPosAdjust.getEye(0);
     const float camMove = (pa - ppa).Length();
 
-    std::vector<MVHair*> draw;
+    struct Candidate { MVHair* hair; gpu::Overlay geometry; };
+    std::vector<Candidate> draw;
     for (auto& hp : s.hairs) {
         MVHair& h = *hp;
         if (!h.submitted) continue;
@@ -1437,11 +1342,15 @@ void RunMotionPass(MVState& s) {
                 ok = false;
             }
         }
+        gpu::Overlay geometry;
+        const bool expanded = ok && gpu::GetOverlay(h.key, ctx, h.mesh.strands, h.mesh.points,
+                                                     std::uint32_t(h.curBones.size() / 12), true, geometry);
+        const bool switchPath = std::exchange(h.expanded, expanded) != expanded;
         if (!ok) {
-        } else if (!prevOk) {
+        } else if (!prevOk || switchPath || (expanded && !geometry.previous)) {
             ++s.skipNoPrev;
             ok = false;
-        } else if (!h.changed) {
+        } else if (!h.changed && !expanded) {
             ++s.skipUnchanged;
             ok = false;
         } else if (camMove > kMVJump || BoneJump(h) > kMVJump) {
@@ -1455,7 +1364,7 @@ void RunMotionPass(MVState& s) {
                 h.relCur[b * 12 + 3] -= pa.x; h.relCur[b * 12 + 7] -= pa.y; h.relCur[b * 12 + 11] -= pa.z;
                 h.relPrev[b * 12 + 3] -= ppa.x; h.relPrev[b * 12 + 7] -= ppa.y; h.relPrev[b * 12 + 11] -= ppa.z;
             }
-            draw.push_back(&h);
+            draw.push_back({&h, std::move(geometry)});
         }
         h.prevBones = h.curBones;
     }
@@ -1475,7 +1384,8 @@ void RunMotionPass(MVState& s) {
     const auto view = sd.cameraData.getEye(0);
     RE::NiPoint3 probe{}, probePrev{};
     MVHair* ph = nullptr;
-    for (auto* h : draw) {
+    for (const auto& candidate : draw) {
+        auto* h = candidate.hair;
         RE::NiPoint3 p{};
         if (!SkinProbe(*h, h->lastVerts, h->curBones, p)) continue;
         if (g.convention >= 0 && !(ProjectD(view.viewProjMat, g.convention, p.x - pa.x, p.y - pa.y, p.z - pa.z).w > 1e-3)) continue;
@@ -1534,11 +1444,12 @@ void RunMotionPass(MVState& s) {
     fr.cb.dbg[0] = kMVDebug; fr.cb.dbg[1] = kMVDebug;
 
     std::vector<hsp::mv::Item> items;
-    for (auto* h : draw) {
+    for (auto& candidate : draw) {
+        auto* h = candidate.hair;
         const std::uint32_t nb = std::uint32_t(h->relCur.size() / 12);
         if (nb <= h->maxBone) { MVOff(s, std::format("hair {:X}: {} bones submitted, the mesh uses bone {}", h->key, nb, h->maxBone)); ++s.skipOther; continue; }
         if (!h->gpu.SetBones(dev, ctx, h->relCur.data(), h->relPrev.data(), nb)) { ++s.skipOther; continue; }
-        items.push_back({&h->gpu});
+        items.push_back({&h->gpu, std::move(candidate.geometry)});
     }
     const int drawn = s.pass.Draw(ctx, fr, items);
     s.hairDraws += std::uint64_t(drawn);
@@ -1622,6 +1533,7 @@ bool DrawNpcCoat(State& g, MVState& s, MVHair& h, ID3D11Device* dev, ID3D11Devic
         !Upload(ctx, h.cbFilm, filmUp.data(), filmUp.size() * 4))
         return false;
     CoatDraw d;
+    d.key = h.key;
     d.strands = h.mesh.strands;
     d.points = h.mesh.points;
     d.boneIdx = &h.mesh.boneIdx;
@@ -1954,10 +1866,11 @@ void ClearSubmitted() {
 void SetFrameCallback(void (*fn)()) { g_frameCb = fn; }
 void SetHookGate(bool (*fn)()) { g_hookGate = fn; }
 
-void SetCoatMesh(const CoatMesh& m) {
+void SetCoatMesh(const CoatMesh& m, std::uintptr_t key) {
     State& g = G();
     std::lock_guard lock(g.m);
     g.mesh = m;
+    g.coatKey = key;
     g.meshBuilt = false;
     g.frameReady = false;
     if (g.diffuse) g.diffuse->Release();
@@ -2026,6 +1939,10 @@ void SetTestLines(bool on) {
 void SetMotionVectors(const MotionVectorSettings& c) {
     MVState& s = MV();
     std::lock_guard lock(s.m);
+    if (s.cfg.on != c.on) {
+        gpu::ResetMotion();
+        for (auto& h : s.hairs) h->lastPass = 0;
+    }
     if (!s.cfgLogged || c.on != s.cfg.on || c.debug != s.cfg.debug)
         spdlog::info("renderer: hair motion vectors {}{}", c.on ? "ON" : "off", c.on && c.debug ? " (DEBUG: constant vector, the hair smears)" : "");
     s.cfgLogged = true;

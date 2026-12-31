@@ -294,6 +294,7 @@ void FineRibbons::clear(size_t k) {
 void FineRibbons::build(const FineIn& in, uint32_t k) {
     const Rib& r = rib_[k];
     const size_t P = in.points, b = size_t(r.strand) * P, M = points_, n1 = r.to;
+    const size_t rim = in.from && size_t(r.strand) < in.from->size() ? (*in.from)[size_t(r.strand)] : 0;
 
     __m128 c[64], h[64], dir[64];
     __m128 F0[128], F1[128];
@@ -369,7 +370,8 @@ void FineRibbons::build(const FineIn& in, uint32_t k) {
     auto put = [&](size_t j, float t) {
         const __m128 y = _mm_sub_ps(c[j + 1], c[j]), tt = all(t);
         __m128 p = mad(y, tt, c[j]);
-        if (w > 0.0f && t > 0.0f && t < 1.0f) {
+
+        if (j >= rim && w > 0.0f && t > 0.0f && t < 1.0f) {
             const float t2 = t * t, t3 = t2 * t;
             p = mad(y, all(w * (3.0f * t2 - 2.0f * t3 - t)), mad(dir[j], all(w * L[j] * (t3 - 2.0f * t2 + t)), mad(dir[j + 1], all(w * L[j] * (t3 - t2)), p)));
         }

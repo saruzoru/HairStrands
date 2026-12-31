@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(HairStrands VERSION 0.14.10 LANGUAGES CXX)
+project(HairStrands VERSION 0.14.11.8 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -46,8 +46,11 @@ if(HS_BUILD_PLUGIN)
               src/length_ui.cpp
               src/shell_game.cpp
               src/cape_link.cpp
-              src/hair_report.cpp)
-  target_link_libraries(HairStrands PRIVATE strand_sim CommonLibSSE::CommonLibSSE version)
+              src/hair_report.cpp
+              src/npc_catalog.cpp src/npc_portrait_mesh.cpp src/npc_portrait_dds.cpp src/npc_portrait.cpp
+              src/gpu_fibers.cpp src/gpu_game.cpp)
+  find_library(HS_TEX_LIB NAMES DirectXTex REQUIRED)
+  target_link_libraries(HairStrands PRIVATE strand_sim CommonLibSSE::CommonLibSSE version d3d11 d3dcompiler "${HS_TEX_LIB}")
   target_precompile_headers(HairStrands PRIVATE src/pch.h)
   target_compile_definitions(HairStrands PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
   if(MSVC)

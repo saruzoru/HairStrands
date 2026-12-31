@@ -767,9 +767,7 @@ EvalStats Evaluator::run(const V3* Gd, const EvalParams& p, const ShapeOut* out,
             }
         }
     }
-    std::atomic<uint32_t> nEval{0}, nVis{0}, nClamp{0}, nBad{0}, nCut{0};
-
-    auto one = [&](uint32_t c) {
+    auto one = [&](uint32_t c, EvalStats& counts) {
         if (c >= b.N) return;
         const ChildRec& ch = b.children[c];
         const ShapeOut& so = out[ch.shape];
@@ -922,7 +920,7 @@ EvalStats Evaluator::run(const V3* Gd, const EvalParams& p, const ShapeOut* out,
                 H[j] = {};
             }
             H[last] = {};
-            nCut.fetch_add(1, std::memory_order_relaxed);
+            ++counts.cut;
         }
         if (earHide_.size() == size_t(b.N) * P)
             for (size_t j = 0; j < P; ++j)
@@ -1208,10 +1206,10 @@ EvalStats Evaluator::run(const V3* Gd, const EvalParams& p, const ShapeOut* out,
         if (!ok) {
             const V3 r = Gd[size_t(ch.guide[0]) * P0];
             for (size_t j = 0; j < P; ++j) { C[j] = fin(A[j]) ? A[j] : (fin(r) ? r : V3{}); H[j] = {}; }
-            nBad.fetch_add(1, std::memory_order_relaxed);
+            ++counts.nonFinite;
         }
-        if (clamped) nClamp.fetch_add(1, std::memory_order_relaxed);
-        nEval.fetch_add(1, std::memory_order_relaxed);
+        if (clamped) ++counts.clamped;
+        ++counts.children;
         if (centresOut) for (size_t j = 0; j < P; ++j) centresOut[size_t(c) * P + j] = C[j];
         if (!so.dyn4) return;
         const float wf = ok ? widthFactor(ch.rank, thr) : 0.0f;
@@ -1220,7 +1218,7 @@ EvalStats Evaluator::run(const V3* Gd, const EvalParams& p, const ShapeOut* out,
         V3 eyeDir[kMaxP];
         bool haveEye = false;
         if (wf > 0.0f) {
-            nVis.fetch_add(1, std::memory_order_relaxed);
+            ++counts.visible;
             if (viewOn && faceK > 0.0f && so.tan.ownSide && so.tanRest && so.tan.bytes) {
                 std::copy(H, H + P, Hown);
                 haveOwn = true;
@@ -1259,13 +1257,32 @@ EvalStats Evaluator::run(const V3* Gd, const EvalParams& p, const ShapeOut* out,
                                haveOwn ? Hown : nullptr, haveEye ? eyeDir : nullptr);
     };
     const std::vector<uint32_t>& list = only ? *only : order_;
-    if (p.parallel && list.size() > 64) std::for_each(std::execution::par, list.begin(), list.end(), one);
-    else for (uint32_t c : list) one(c);
-    st.children = nEval.load();
-    st.visible = nVis.load();
-    st.clamped = nClamp.load();
-    st.nonFinite = nBad.load();
-    st.cut = nCut.load();
+    size_t count = list.size();
+    if (!only && !centresOut) {
+        for (size_t k = b.K; k && !out[k - 1].dyn4; --k)
+            count = b.shapes[k - 1].firstChild;
+    }
+    if (p.parallel && count > 64) {
+        constexpr size_t kChunks = 128;
+        const size_t chunks = std::min({count, order_.size(), kChunks});
+        EvalStats sums[kChunks];
+        std::for_each(std::execution::par, order_.begin(), order_.begin() + chunks, [&](uint32_t chunk) {
+            EvalStats local{};
+            const size_t stop = (size_t(chunk) + 1) * count / chunks;
+            for (size_t i = size_t(chunk) * count / chunks; i < stop; ++i)
+                one(list[i], local);
+            sums[chunk] = local;
+        });
+        for (size_t k = 0; k < chunks; ++k) {
+            st.children += sums[k].children;
+            st.visible += sums[k].visible;
+            st.clamped += sums[k].clamped;
+            st.nonFinite += sums[k].nonFinite;
+            st.cut += sums[k].cut;
+        }
+    } else {
+        for (size_t i = 0; i < count; ++i) one(list[i], st);
+    }
     return st;
 }
 
